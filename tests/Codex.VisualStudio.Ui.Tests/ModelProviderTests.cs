@@ -512,6 +512,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         await WaitForAsync(() => vm.InteractionAuthStatus?.StatusText == "OAuth status for openai");
         vm.SelectedModelProviderId = "azure";
         await WaitForAsync(() => vm.InteractionAuthStatus?.StatusText == "OAuth status for azure");
@@ -542,6 +543,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         vm.SelectedModelProviderId = "azure";
 
         await RunCommandAsync(vm.SetDefaultModelProviderCommand);
@@ -568,6 +570,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         vm.SelectedModelProviderId = "azure";
 
         await RunCommandAsync(vm.SetDefaultModelProviderCommand);
@@ -596,6 +599,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         vm.SelectedModelProviderId = "azure";
 
         await RunCommandAsync(vm.SetDefaultModelProviderCommand);
@@ -621,6 +625,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         vm.SelectedModelProviderId = "azure";
 
         await RunCommandAsync(vm.SetDefaultModelProviderCommand);
@@ -646,6 +651,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         vm.SelectedModelProviderId = "azure";
 
         await RunCommandAsync(vm.SetDefaultModelProviderCommand);
@@ -673,6 +679,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         vm.SelectedModelProviderId = "azure";
 
         await RunCommandAsync(vm.SetDefaultModelProviderCommand);
@@ -704,6 +711,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         vm.SelectedModelProviderId = "azure";
 
         await RunCommandAsync(vm.SetDefaultModelProviderCommand);
@@ -723,6 +731,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         vm.SelectedModelProviderId = "azure";
 
         await RunCommandAsync(vm.SetDefaultModelProviderCommand);
@@ -833,6 +842,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         ModelProviderInfo openAiProvider = vm.ModelProviders.Single(provider => provider.Id == "openai");
         ModelProviderInfo azureProvider = vm.ModelProviders.Single(provider => provider.Id == "azure");
         vm.SelectedModelProviderId = "azure";
