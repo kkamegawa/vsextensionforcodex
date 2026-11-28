@@ -206,6 +206,29 @@ public sealed partial class CodexSessionService
         }
 
         EnsureCurrent(context);
+        if (context.IsLocal)
+        {
+            // A default-provider write changes the identity used by unscoped gateway OAuth
+            // checks. ReadGatewayOAuthCoreAsync invalidates the old status before awaiting the
+            // server, so a failed or canceled read cannot leave the previous default authorized.
+            try
+            {
+                await ReadGatewayOAuthCoreAsync(context, null, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                EnsureCurrent(context);
+                WorkerDiagnostics.Write("gateway OAuth status refresh canceled after default provider change");
+            }
+            catch (Exception exception)
+            {
+                EnsureCurrent(context);
+                WorkerDiagnostics.Write("gateway OAuth status refresh failed after default provider change", exception);
+            }
+
+            EnsureCurrent(context);
+        }
+
         try
         {
             return await ListModelProvidersAsync(context, cancellationToken).ConfigureAwait(false);

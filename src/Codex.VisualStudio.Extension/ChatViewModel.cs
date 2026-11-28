@@ -663,6 +663,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             long previousOwnerGeneration = observedOwnerGeneration;
             if (SetProperty(ref status, value))
             {
+                NotifyModelProviderPresentationChanged();
                 OnPropertyChanged(nameof(ShowWorkspaceSwitcherButton));
                 OpenWorkspacePickerCommand?.RaiseCanExecuteChanged();
                 RefreshWorkspacesCommand?.RaiseCanExecuteChanged();

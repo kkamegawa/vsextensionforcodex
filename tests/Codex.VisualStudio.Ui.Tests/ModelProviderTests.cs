@@ -428,6 +428,7 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
 
         vm.SelectedModelProviderId = "azure";
         bool sawProviderMove = false;
@@ -451,6 +452,36 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(vm.ModelProviders.Single(provider => provider.Id == "azure").IsDefault);
         Assert.IsFalse(vm.CanSetDefaultModelProvider);
         Assert.IsTrue(vm.ShowModelProviderStatus);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_SetDefaultModelProviderRequiresReadyWorkerAndTracksStatusChanges()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await vm.PopulateModelsAsync();
+
+        vm.SelectedModelProviderId = "azure";
+        await WaitForAsync(() => bridge.LastListModelsRequest?.ModelProviderId == "azure");
+        Assert.IsFalse(vm.CanSetDefaultModelProvider, "Disconnected workers cannot change the default provider.");
+
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        Assert.IsTrue(vm.CanSetDefaultModelProvider);
+
+        foreach (WorkerConnectionState state in new[] { WorkerConnectionState.Connecting, WorkerConnectionState.Degraded })
+        {
+            await bridge.PublishStateAsync(new WorkerStatus { State = state });
+
+            Assert.IsFalse(vm.CanSetDefaultModelProvider, $"The default-provider action must be disabled while the worker is {state}.");
+            await RunCommandAsync(vm.SetDefaultModelProviderCommand);
+            Assert.AreEqual(0, bridge.SetDefaultModelProviderCallCount);
+        }
+
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        Assert.IsTrue(vm.CanSetDefaultModelProvider, "A ready worker re-enables the explicit action.");
     }
 
     [TestMethod]

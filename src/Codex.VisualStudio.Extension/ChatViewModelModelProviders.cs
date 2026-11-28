@@ -119,8 +119,7 @@ public sealed partial class ChatViewModel
 
     [DataMember]
     public bool CanSetDefaultModelProvider
-        => SelectedThread is null
-            && Volatile.Read(ref isChangingDefaultModelProvider) == 0
+        => IsModelProviderSelectorEnabled
             && modelProviderCanChangeDefault
             && !string.IsNullOrWhiteSpace(selectedModelProviderId)
             && ModelProviders.Any(provider =>

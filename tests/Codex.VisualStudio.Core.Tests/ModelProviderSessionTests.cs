@@ -423,6 +423,7 @@ public sealed partial class CodexSessionServiceTests
     public async Task SetDefaultModelProviderUsesTypedMethodOn0171WithoutGatewayCredentials()
     {
         int catalogReads = 0;
+        int defaultOAuthReads = 0;
         var connection = new RecordingConnection
         {
             AsyncHandler = (method, _, _) => method switch
@@ -442,6 +443,17 @@ public sealed partial class CodexSessionServiceTests
             required = true,
             status = "notReady",
         });
+        connection.GatewayOAuthReadHandler = (_, _) =>
+        {
+            bool isPreviousDefault = Interlocked.Increment(ref defaultOAuthReads) == 1;
+            return Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                providerId = isPreviousDefault ? "openai" : "azure",
+                providerName = isPreviousDefault ? "OpenAI" : "Azure",
+                required = true,
+                status = isPreviousDefault ? "succeeded" : "notReady",
+            }));
+        };
         await using var service = CreateService();
         await service.InitializeAsync(connection, Options(), CancellationToken.None);
 
@@ -453,9 +465,109 @@ public sealed partial class CodexSessionServiceTests
         Assert.AreEqual("azure", ParametersFor(connection, "modelProvider/default/set").GetProperty("providerId").GetString());
         Assert.AreEqual(1, connection.Requests.Count(request => request.Method == "modelProvider/default/set"));
         Assert.AreEqual(0, connection.Requests.Count(request => request.Method == "config/value/write"));
-        Assert.AreEqual(gatewayOAuthRequestCountBeforeChange,
-            connection.Requests.Count(request => request.Method is "account/gatewayOAuth/read" or "account/gatewayOAuth/login"),
-            "Changing the default provider must not require gateway credentials.");
+        Assert.AreEqual(gatewayOAuthRequestCountBeforeChange + 1,
+            connection.Requests.Count(request => request.Method == "account/gatewayOAuth/read"),
+            "Changing the default must refresh unscoped gateway readiness for the new default provider.");
+        Assert.AreEqual(0, connection.Requests.Count(request => request.Method == "account/gatewayOAuth/login"),
+            "Changing the default provider must not require completing gateway authorization.");
+        JsonElement refreshedOAuthReadParameters = JsonSerializer.SerializeToElement(
+            connection.Requests.Last(request => request.Method == "account/gatewayOAuth/read").Parameters);
+        Assert.IsFalse(refreshedOAuthReadParameters.TryGetProperty("modelProvider", out _),
+            "The post-mutation status read must follow the new default provider.");
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.StartThreadAsync(CancellationToken.None));
+        Assert.IsFalse(connection.Requests.Any(request => request.Method == "thread/start"),
+            "The previous default's ready status must not authorize a new thread for the unauthorized new default.");
+    }
+
+    [TestMethod]
+    public async Task SetDefaultModelProviderOAuthRefreshFailureKeepsCatalogResultAndBlocksDefaultThread()
+    {
+        int catalogReads = 0;
+        int defaultOAuthReads = 0;
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" })),
+                "modelProvider/list" => Task.FromResult(ProviderCatalogResponse(
+                    catalogReads++ == 0 ? "openai" : "azure",
+                    canChangeDefault: true)),
+                "modelProvider/default/set" => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        connection.GatewayOAuthReadHandler = (_, _) => Interlocked.Increment(ref defaultOAuthReads) == 1
+            ? Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                providerId = "openai",
+                providerName = "OpenAI",
+                required = true,
+                status = "succeeded",
+            }))
+            : Task.FromException<JsonElement>(new InvalidOperationException("simulated gateway status failure"));
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        ListModelProvidersResult result = await service.SetDefaultModelProviderAsync("azure", CancellationToken.None);
+
+        Assert.AreEqual("azure", result.DefaultProviderId);
+        Assert.IsFalse(result.DefaultCatalogRefreshFailed, "A failed OAuth status read must not hide a successful catalog refresh.");
+        Assert.IsFalse(result.DefaultWriteOutcomeUnknown);
+        Assert.AreEqual(2, connection.Requests.Count(request => request.Method == "modelProvider/list"));
+        Assert.AreEqual(2, defaultOAuthReads);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.StartThreadAsync(CancellationToken.None));
+        Assert.IsFalse(connection.Requests.Any(request => request.Method == "thread/start"),
+            "A failed refresh must leave the old default's ready status invalidated.");
+    }
+
+    [TestMethod]
+    public async Task SetDefaultModelProviderOAuthRefreshCancellationInvalidatesOldReadinessAndPreservesOutcome()
+    {
+        using var cancellation = new CancellationTokenSource();
+        int catalogReads = 0;
+        int defaultOAuthReads = 0;
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" })),
+                "modelProvider/list" => Task.FromResult(ProviderCatalogResponse(
+                    catalogReads++ == 0 ? "openai" : "azure",
+                    canChangeDefault: true)),
+                "modelProvider/default/set" => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        connection.GatewayOAuthReadHandler = (_, _) =>
+        {
+            if (Interlocked.Increment(ref defaultOAuthReads) == 1)
+            {
+                return Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    providerId = "openai",
+                    providerName = "OpenAI",
+                    required = true,
+                    status = "succeeded",
+                }));
+            }
+
+            cancellation.Cancel();
+            return Task.FromCanceled<JsonElement>(cancellation.Token);
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        ListModelProvidersResult result = await service.SetDefaultModelProviderAsync("azure", cancellation.Token);
+
+        Assert.AreEqual("azure", result.DefaultProviderId);
+        Assert.IsTrue(result.DefaultCatalogRefreshFailed, "Cancellation after the successful write follows the existing catalog-refresh failure outcome.");
+        Assert.IsFalse(result.DefaultWriteOutcomeUnknown);
+        Assert.AreEqual(1, connection.Requests.Count(request => request.Method == "modelProvider/default/set"));
+        Assert.AreEqual(2, defaultOAuthReads);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.StartThreadAsync(CancellationToken.None));
+        Assert.IsFalse(connection.Requests.Any(request => request.Method == "thread/start"),
+            "Cancellation during refresh must leave the old default's ready status invalidated.");
     }
 
     [TestMethod]

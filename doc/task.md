@@ -1099,4 +1099,6 @@ Tracking: Issue #302 under Issue #272. Approved plan: plan/2026-11-15/vs2026-dot
 - [x] Serialized default-provider writes, preserved unknown outcomes without replay, and captured the provider at the start of a new-conversation operation.
 - [x] Displayed unknown provider errors after Worker-side secret and endpoint redaction plus UI SafeMarkdown sanitization; recognized provider errors and Gateway OAuth failures use localized guidance.
 - [x] #302 Release validation: solution build 0 warnings/0 errors; Core 759 passed with 5 filesystem-link skips (764 total); UI 702 passed with 1 filesystem-link skip (703 total). `git diff --check` and UTF-8 BOM/CRLF checks passed.
+- [x] Addressed PR review follow-up: refresh local unscoped Gateway OAuth readiness after a successful default-provider change; keep the old readiness invalidated if that refresh fails or is canceled; gate the default-provider action on the same live worker states as the selector.
+- [x] Review-fix checks: Core focused provider mutation tests passed 3/3; UI readiness tests passed 2/2; `git diff --check` and UTF-8 BOM/CRLF checks passed. Full suites and Visual Studio disabled-state screenshots were not rerun for this follow-up.
 - [ ] Visual Studio 2026 Experimental Instance acceptance on real CLI 0.169.0 remains pending; see the PR checklist.
