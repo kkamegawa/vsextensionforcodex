@@ -3661,7 +3661,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     ResetSelectedHistoryState(thread);
                 }
 
-                thread.Preview = read.Thread.Preview;
+                thread.Preview = string.IsNullOrWhiteSpace(read.Thread.Preview) ? thread.Preview : read.Thread.Preview;
                 thread.Cwd = read.Thread.Cwd;
                 thread.UpdatedAt = read.Thread.UpdatedAt;
                 lock (threadHistoryStateGate)

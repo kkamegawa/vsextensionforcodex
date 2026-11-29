@@ -185,7 +185,6 @@ public sealed partial class ChatViewModel
                     && !IsThreadRunning(thread.Id)
                     && linkedForkIndexComplete
                     && !HasLinkedChildren(thread.Id)
-                    && !HasLinkedParent(thread.Id)
                     && Status.State == WorkerConnectionState.Ready;
             }
         }
@@ -200,9 +199,50 @@ public sealed partial class ChatViewModel
         && Status.State == WorkerConnectionState.Ready;
 
     [DataMember]
-    public string ThreadManagementDeleteUnavailableText => IsJapaneseUi
-        ? "実行中の会話、リンクされたフォーク、または親会話があるフォークは削除できません。"
-        : "A running conversation, a linked fork, or a parent with linked forks cannot be deleted.";
+    public string ThreadManagementDeleteUnavailableText
+    {
+        get
+        {
+            if (SelectedThread is not { } thread)
+            {
+                return string.Empty;
+            }
+
+            if (Status.State != WorkerConnectionState.Ready)
+            {
+                return IsJapaneseUi
+                    ? "アプリサーバーがReady状態ではないため、会話を削除できません。"
+                    : "The conversation cannot be deleted while the app server is not ready.";
+            }
+
+            if (IsThreadRunning(thread.Id))
+            {
+                return IsJapaneseUi
+                    ? "この会話のターン実行中は削除できません。"
+                    : "This conversation cannot be deleted while a turn is running.";
+            }
+
+            lock (linkedForkIndexStateGate)
+            {
+                EnsureLinkedForkIndexOwner();
+                if (!linkedForkIndexComplete)
+                {
+                    return IsJapaneseUi
+                        ? "フォーク関係の確認が完了していないため、会話を削除できません。"
+                        : "The conversation cannot be deleted until linked-fork relationships are verified.";
+                }
+
+                if (linkedForkParentByChildId.Values.Contains(thread.Id, StringComparer.Ordinal))
+                {
+                    return IsJapaneseUi
+                        ? "リンクされた子会話が残っている親会話は削除できません。"
+                        : "A parent conversation cannot be deleted while linked child conversations remain.";
+                }
+            }
+
+            return string.Empty;
+        }
+    }
 
     [DataMember]
     public bool ShowThreadManagementDeleteUnavailable => SelectedThread is not null && !CanDeleteSelectedThread;
@@ -231,12 +271,16 @@ public sealed partial class ChatViewModel
 
     private bool IsJapaneseUi => isJapaneseUi;
 
-    private string SafeThreadTitle(string? threadId)
+    private string SafeThreadTitle(string? threadId, string? fallbackTitle = null)
     {
         string? title = ThreadRows.FirstOrDefault(row => row.Id == threadId)?.Preview;
         if (string.IsNullOrWhiteSpace(title))
         {
             title = Threads.FirstOrDefault(thread => thread.Id == threadId)?.Preview;
+        }
+        if (string.IsNullOrWhiteSpace(title))
+        {
+            title = fallbackTitle;
         }
         if (string.IsNullOrWhiteSpace(title) && SelectedThread is { } selected && selected.Id == threadId)
         {
@@ -279,15 +323,6 @@ public sealed partial class ChatViewModel
             {
                 updates[thread.Id] = thread.LinkedParentThreadId;
             }
-        }
-    }
-
-    private bool HasLinkedParent(string threadId)
-    {
-        lock (linkedForkIndexStateGate)
-        {
-            EnsureLinkedForkIndexOwner();
-            return linkedForkParentByChildId.ContainsKey(threadId);
         }
     }
 
@@ -1343,7 +1378,7 @@ public sealed partial class ChatViewModel
         pendingThreadMutation = "delete";
         pendingMutationOwner = CaptureOwnerSnapshot();
         pendingMutationThreadId = thread.Id;
-        pendingMutationThreadTitle = SafeThreadTitle(thread.Id);
+        pendingMutationThreadTitle = SafeThreadTitle(thread.Id, thread.Preview);
         pendingMutationBeforeTurnId = null;
         IsHistoryDetailsExpanded = false;
         NotifyThreadMutationConfirmationChanged();
@@ -1360,7 +1395,7 @@ public sealed partial class ChatViewModel
         pendingThreadMutation = "revert";
         pendingMutationOwner = CaptureOwnerSnapshot();
         pendingMutationThreadId = thread.Id;
-        pendingMutationThreadTitle = SafeThreadTitle(thread.Id);
+        pendingMutationThreadTitle = SafeThreadTitle(thread.Id, thread.Preview);
         pendingMutationBeforeTurnId = SelectedRevertTurnId;
         IsHistoryDetailsExpanded = false;
         NotifyThreadMutationConfirmationChanged();
@@ -1491,6 +1526,7 @@ public sealed partial class ChatViewModel
         SearchHistoryCommand.RaiseCanExecuteChanged();
         OnPropertyChanged(nameof(CanDeleteSelectedThread));
         OnPropertyChanged(nameof(CanRevertSelectedThread));
+        OnPropertyChanged(nameof(ThreadManagementDeleteUnavailableText));
         OnPropertyChanged(nameof(ShowThreadManagementDeleteUnavailable));
         OnPropertyChanged(nameof(HasSelectedThread));
         OnPropertyChanged(nameof(ShowThreadRevertControls));
