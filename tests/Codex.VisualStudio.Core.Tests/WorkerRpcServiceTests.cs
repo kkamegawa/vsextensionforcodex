@@ -1594,6 +1594,112 @@ public sealed class WorkerRpcServiceTests
     }
 
     [TestMethod]
+    public async Task GetAccountStatusRpcSnapshotIncludesTheSecuritySetupNotice()
+    {
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" }),
+                "account/read" => JsonSerializer.SerializeToElement(new
+                {
+                    account = new { type = "chatgpt", email = "owner@example.test", planType = "plus", workspaceName = "Workspace" },
+                    userId = "user-1",
+                    workspaceRouting = new { chatgptAccountId = "account-1" },
+                }),
+                "account/securitySetup/read" => JsonSerializer.SerializeToElement(new
+                {
+                    notice = new
+                    {
+                        accountId = "account-1",
+                        userId = "user-1",
+                        title = "Secure this account",
+                        description = "Review your security settings.",
+                        action = new { label = "Review security", url = "https://security.example.test/setup" },
+                    },
+                }),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), new FakeProcessHost(connection), session);
+
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await session.WaitForAccountSecuritySetupReadCompletionAsync(timeout.Token);
+        AccountStatus status = await worker.GetAccountStatusAsync(CancellationToken.None);
+
+        Assert.AreEqual(AccountState.SignedIn, status.State);
+        Assert.AreEqual("Workspace", status.WorkspaceName);
+        Assert.AreEqual("account-1", status.SecuritySetupNotice?.AccountId);
+        Assert.AreEqual("user-1", status.SecuritySetupNotice?.UserId);
+        Assert.AreEqual("Secure this account", status.SecuritySetupNotice?.Title);
+        Assert.AreEqual("https://security.example.test/setup", status.SecuritySetupNotice?.ActionUrl);
+    }
+
+    [TestMethod]
+    public async Task GetAccountStatusRpcDoesNotExposeADelayedNoticeAfterStatusBecomesUnavailable()
+    {
+        int accountReads = 0;
+        var noticeReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new StubConnection
+        {
+            AsyncHandler = async (method, _, _) => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" }),
+                "account/read" => Interlocked.Increment(ref accountReads) == 1
+                    ? JsonSerializer.SerializeToElement(new
+                    {
+                        account = new { type = "chatgpt", email = "owner@example.test", planType = "plus", workspaceName = "Workspace" },
+                        userId = "user-1",
+                        workspaceRouting = new { chatgptAccountId = "account-1" },
+                    })
+                    : throw new IOException("temporary account read failure"),
+                "account/securitySetup/read" => await WaitForNoticeAsync(),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        Task<JsonElement> WaitForNoticeAsync()
+        {
+            noticeReadStarted.TrySetResult();
+            return noticeResponse.Task;
+        }
+
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), new FakeProcessHost(connection), session);
+
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+        AccountStatus signedIn = await worker.GetAccountStatusAsync(CancellationToken.None);
+        await noticeReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        AccountStatus unavailable = await session.GetAccountStatusAsync(CancellationToken.None);
+        AccountStatus unavailableRpc = await worker.GetAccountStatusAsync(CancellationToken.None);
+        noticeResponse.SetResult(JsonSerializer.SerializeToElement(new
+        {
+            notice = new
+            {
+                accountId = "account-1",
+                userId = "user-1",
+                title = "Secure this account",
+                description = "Review your security settings.",
+                action = new { label = "Review security", url = "https://security.example.test/setup" },
+            },
+        }));
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await session.WaitForAccountSecuritySetupReadCompletionAsync(timeout.Token);
+
+        AccountStatus afterNotice = await worker.GetAccountStatusAsync(CancellationToken.None);
+        Assert.AreEqual(AccountState.SignedIn, signedIn.State);
+        Assert.AreEqual(AccountState.Unavailable, unavailable.State);
+        Assert.IsNull(unavailable.SecuritySetupNotice);
+        Assert.AreEqual(AccountState.Unavailable, unavailableRpc.State);
+        Assert.IsNull(unavailableRpc.SecuritySetupNotice);
+        Assert.AreEqual(AccountState.Unavailable, afterNotice.State);
+        Assert.IsNull(afterNotice.SecuritySetupNotice, "An unavailable Worker RPC snapshot must not retain a delayed security notice.");
+    }
+
+    [TestMethod]
     public async Task WatchdogRetiresOnlyTheCapturedSocketAfterTwoSilentProbes()
     {
         bool silent = false;

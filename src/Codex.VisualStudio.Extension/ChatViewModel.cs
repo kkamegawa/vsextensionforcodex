@@ -47,6 +47,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly IExtensionSettingsStore settingsStore;
     private readonly IExternalLinkOpener externalLinkOpener;
     private readonly string accountSecuritySetupAutomationName = LocalizedStrings.Get("Account.SecurityNotice.AutomationName");
+    private readonly Lock accountStatusUpdateGate = new();
+    private long accountStatusUpdateRevision;
     private readonly TimeProvider timeProvider;
     private readonly ReentrantSemaphore usageRefreshGate = ExtensionConcurrency.CreateSemaphore();
     private int reviewThreadStartInFlight;
@@ -3379,6 +3381,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private async Task<bool> RefreshReadyCatalogsAsync()
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        long accountStatusRevision = Interlocked.Read(ref accountStatusUpdateRevision);
         AccountStatus accountStatus = await bridge.GetAccountStatusAsync(lifetime.Token).ConfigureAwait(false);
         if (!IsCurrentOwner(owner))
         {
@@ -3402,11 +3405,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return false;
         }
 
+        bool isSignedIn = false;
         await OnUiAsync(() =>
         {
             if (IsCurrentOwner(owner))
             {
-                UpdateAccount(accountStatus);
+                UpdateAccountIfRevision(accountStatus, accountStatusRevision);
+                isSignedIn = Account.IsSignedIn;
             }
         }).ConfigureAwait(false);
         if (!IsCurrentOwner(owner))
@@ -3414,7 +3419,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return false;
         }
 
-        if (accountStatus.State == AccountState.SignedIn)
+        if (isSignedIn)
         {
             await RefreshUsageAsync(force: false).ConfigureAwait(false);
         }
@@ -10530,6 +10535,34 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     }
 
     private void UpdateAccount(AccountStatus value)
+    {
+        lock (accountStatusUpdateGate)
+        {
+            if (value.State != AccountState.Checking)
+            {
+                accountStatusUpdateRevision++;
+            }
+
+            UpdateAccountCore(value);
+        }
+    }
+
+    private bool UpdateAccountIfRevision(AccountStatus value, long expectedRevision)
+    {
+        lock (accountStatusUpdateGate)
+        {
+            if (accountStatusUpdateRevision != expectedRevision)
+            {
+                return false;
+            }
+
+            accountStatusUpdateRevision++;
+            UpdateAccountCore(value);
+            return true;
+        }
+    }
+
+    private void UpdateAccountCore(AccountStatus value)
     {
         bool wasSignedIn = Account.IsSignedIn;
         string? previousWorkspaceId = Account.WorkspaceId;

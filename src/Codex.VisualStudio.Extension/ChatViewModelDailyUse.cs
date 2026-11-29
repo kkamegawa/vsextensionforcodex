@@ -297,6 +297,11 @@ public sealed partial class ChatViewModel
                     item.Text = markdown.ToSafeText(value.Text);
                 }
 
+                if (value.IsAgentMessage && value.Kind == ConversationEventKind.ItemCompleted)
+                {
+                    item.ApplyContentTokenCount(value.ContentTokenCount);
+                }
+
                 item.IsHistoryCompleted = value.Kind == ConversationEventKind.ItemCompleted;
                 return true;
             }

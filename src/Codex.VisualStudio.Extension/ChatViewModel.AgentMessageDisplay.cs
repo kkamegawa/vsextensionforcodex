@@ -353,6 +353,10 @@ public sealed partial class ChatViewModel
         bool firstCompletion = MarkAgentMessageCompleted(value);
         string agentRawKey = GetAgentRawKey(value);
         ChatItemViewModel? existing = FindCurrentTranscriptItem(value, notification);
+        if (existing is not null)
+        {
+            existing.ApplyContentTokenCount(value.ContentTokenCount);
+        }
         OwnerSnapshot owner = NotificationOwner(notification);
         AgentMessageDisplayDecision? decision = ResolveAgentMessageDisplayDecision(
             existing?.AgentDisplayDecision,
@@ -453,6 +457,7 @@ public sealed partial class ChatViewModel
                 OverflowFile = restrictive ? null : value.OverflowFile,
             };
             item.ApplyTiming(value.StartedAtMs, value.CompletedAtMs);
+            item.ApplyContentTokenCount(value.ContentTokenCount);
             item.UpdateBlocks(rendered.Blocks);
             ApplyAgentMessageParts(item, value, notification, mayDisplayParts);
             Items.Add(item);

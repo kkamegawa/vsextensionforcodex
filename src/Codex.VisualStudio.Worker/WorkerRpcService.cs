@@ -2382,5 +2382,16 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         Message = accountStatus.Message,
         WorkspaceId = accountStatus.WorkspaceId,
         WorkspaceName = accountStatus.WorkspaceName,
+        SecuritySetupNotice = accountStatus.SecuritySetupNotice is { } notice
+            ? new AccountSecuritySetupNotice
+            {
+                AccountId = notice.AccountId,
+                UserId = notice.UserId,
+                Title = notice.Title,
+                Description = notice.Description,
+                ActionLabel = notice.ActionLabel,
+                ActionUrl = notice.ActionUrl,
+            }
+            : null,
     };
 }

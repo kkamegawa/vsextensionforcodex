@@ -158,6 +158,139 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task CompletedAssistantItem_UpdatesContentTokenCountOnTheLegacyDailyUsePath()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Baseline,
+        });
+        var thread = new ThreadSummary { Id = "thread-token-count-legacy" };
+        vm.Threads.Add(thread);
+        vm.SelectedThread = thread;
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ThreadId = "thread-token-count-legacy",
+            TurnId = "turn-token-count-legacy",
+            ItemId = "assistant-token-count-legacy",
+            IsAgentMessage = true,
+            ContentTokenCount = 23,
+            Parts = [new ArtifactPart { Kind = ArtifactPartKind.Text, Text = "legacy answer" }],
+        });
+
+        ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "assistant-token-count-legacy");
+        Assert.IsTrue(item.HasContentTokenCount);
+        Assert.AreEqual(LocalizedStrings.Format("Diagnostics.ContentTokenCount", 23), item.ContentTokenCountText);
+    }
+
+    [TestMethod]
+    public async Task CompletedAssistantItem_UpdatesContentTokenCountOnTheBufferedDisplayPath()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Tier170,
+        });
+        var thread = new ThreadSummary { Id = "thread-token-count-buffered" };
+        vm.Threads.Add(thread);
+        vm.SelectedThread = thread;
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ThreadId = "thread-token-count-buffered",
+            TurnId = "turn-token-count-buffered",
+            ItemId = "assistant-token-count-buffered",
+            IsAgentMessage = true,
+            ContentTokenCount = 37,
+            Text = "buffered answer",
+        });
+
+        ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "assistant-token-count-buffered");
+        Assert.IsTrue(item.HasContentTokenCount);
+        Assert.AreEqual(LocalizedStrings.Format("Diagnostics.ContentTokenCount", 37), item.ContentTokenCountText);
+    }
+
+    [TestMethod]
+    public async Task ReadyCatalogRefreshDoesNotOverwriteANewerAccountNotification()
+    {
+        int modelCalls = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, WorkspaceName = "Older workspace" },
+        };
+        var modelRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var modelResponse = new TaskCompletionSource<ListModelsResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.ListModelsHandler = async (_, cancellationToken) =>
+        {
+            Interlocked.Increment(ref modelCalls);
+            modelRequestStarted.TrySetResult();
+            return await modelResponse.Task.WaitAsync(cancellationToken);
+        };
+
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Baseline,
+        });
+        Assert.AreEqual(0, modelCalls, "Publishing Ready does not start an additional catalog refresh in this fixture.");
+        Task refreshTask = vm.RefreshReadyStateAsync(reloadThreads: false);
+        await modelRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await bridge.PublishAccountAsync(new AccountStatus
+        {
+            State = AccountState.Unavailable,
+            Message = "The current account status could not be read.",
+        });
+        Assert.AreEqual(AccountState.Unavailable, vm.Account.State,
+            "The newer account notification must be applied before the delayed catalog response is released.");
+        modelResponse.SetResult(new ListModelsResult());
+        await refreshTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual(1, modelCalls, "The Ready-state synchronization performs one catalog refresh.");
+        Assert.AreEqual(AccountState.Unavailable, vm.Account.State,
+            "A catalog response must not restore account status captured before a newer account notification.");
+    }
+
+    [TestMethod]
+    public async Task ReadyCatalogRefreshAllowsCheckingNotificationBeforeSignedInAccountResult()
+    {
+        int accountReads = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, WorkspaceName = "Current workspace" },
+        };
+        bridge.GetAccountStatusHandler = async cancellationToken =>
+        {
+            Interlocked.Increment(ref accountReads);
+            await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.Checking });
+            cancellationToken.ThrowIfCancellationRequested();
+            return bridge.AccountStatusResult;
+        };
+
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Baseline,
+        });
+        Assert.AreEqual(0, accountReads, "Publishing Ready updates the connection status but does not start a second account refresh in this fixture.");
+
+        await vm.RefreshReadyStateAsync(reloadThreads: false).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(1, accountReads, "The normal Ready-state synchronization performs exactly one account refresh.");
+        Assert.AreEqual(AccountState.SignedIn, vm.Account.State);
+        Assert.AreEqual("Current workspace", vm.Account.WorkspaceName);
+        Assert.AreEqual(1, bridge.RateLimitCallCount, "The signed-in catalog result must still refresh usage after the transient Checking notification.");
+    }
+
+    [TestMethod]
     public void ChatToolWindowXaml_ContentTokenCountIsBoundAndHiddenWhenMissing()
     {
         using Stream stream = typeof(ChatViewModel).Assembly.GetManifestResourceStream("Codex.VisualStudio.Extension.ToolWindows.ChatToolWindowContent.xaml")!;

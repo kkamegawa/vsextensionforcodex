@@ -170,6 +170,716 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task AccountSecuritySetupNoticeMergesIntoTheLatestAccountReadSnapshot()
+    {
+        int accountReads = 0;
+        int checkingNotifications = 0;
+        var firstAccountReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstAccountResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticePublished = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => ReadAccountAsync(),
+                "account/securitySetup/read" => WaitForNoticeAsync(),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> ReadAccountAsync()
+        {
+            int read = Interlocked.Increment(ref accountReads);
+            if (read == 1)
+            {
+                firstAccountReadStarted.TrySetResult();
+                return firstAccountResponse.Task;
+            }
+
+            return Task.FromResult(AccountRead(read));
+        }
+        Task<JsonElement> WaitForNoticeAsync()
+        {
+            noticeReadStarted.TrySetResult();
+            return noticeResponse.Task;
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        service.AccountStatusChanged += (value, _) =>
+        {
+            if (value.State == AccountState.Checking && Interlocked.Increment(ref checkingNotifications) == 2)
+            {
+                secondReadStarted.TrySetResult();
+            }
+
+            if (value.SecuritySetupNotice is not null)
+            {
+                noticePublished.TrySetResult(value);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        Task<AccountStatus> firstRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await firstAccountReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<AccountStatus> secondRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await secondReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        firstAccountResponse.SetResult(AccountRead(1));
+        AccountStatus first = await firstRead.WaitAsync(TimeSpan.FromSeconds(5));
+        AccountStatus latest = await secondRead.WaitAsync(TimeSpan.FromSeconds(5));
+        await noticeReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        noticeResponse.SetResult(CreateNoticeResponse("account-1", "user-1", "https://security.example.test/setup"));
+        AccountStatus published = await noticePublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitForSecuritySetupReadCompletionAsync(service, expectedAttempts: 1);
+
+        Assert.AreNotEqual("Workspace 1", first.WorkspaceName,
+            "A superseded first read must not return its older workspace after the newer request has started.");
+        Assert.AreEqual("Workspace 2", latest.WorkspaceName);
+        Assert.AreEqual("Workspace 2", published.WorkspaceName,
+            "A delayed security notice must be merged into the latest account snapshot, not the snapshot captured when the notice request started.");
+        Assert.AreEqual("https://security.example.test/setup", published.SecuritySetupNotice?.ActionUrl);
+    }
+
+    [TestMethod]
+    public async Task OlderAccountReadResultIsNotPublishedAfterANewerRead()
+    {
+        int accountReads = 0;
+        int checkingNotifications = 0;
+        int olderStatusPublications = 0;
+        var olderCheckingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOlderChecking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newerStatusPublished = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => Task.FromResult(AccountRead(Interlocked.Increment(ref accountReads) == 1 ? 2 : 1)),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        service.AccountStatusChanged += async (value, _) =>
+        {
+            if (value.State == AccountState.Checking && Interlocked.Increment(ref checkingNotifications) == 1)
+            {
+                olderCheckingStarted.TrySetResult();
+                await releaseOlderChecking.Task;
+            }
+
+            if (value.State == AccountState.SignedIn && value.WorkspaceName == "Workspace 2")
+            {
+                newerStatusPublished.TrySetResult(value);
+            }
+
+            if (value.State == AccountState.SignedIn && value.WorkspaceName == "Workspace 1")
+            {
+                Interlocked.Increment(ref olderStatusPublications);
+            }
+        };
+
+        Task<AccountStatus> olderRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await olderCheckingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        AccountStatus newerRead = await service.GetAccountStatusAsync(CancellationToken.None);
+        AccountStatus published = await newerStatusPublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        releaseOlderChecking.TrySetResult();
+        AccountStatus staleReadResult = await olderRead.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual("Workspace 2", newerRead.WorkspaceName);
+        Assert.AreEqual("Workspace 2", published.WorkspaceName);
+        Assert.AreEqual("Workspace 2", staleReadResult.WorkspaceName,
+            "A superseded read returns the latest committed status rather than its older snapshot.");
+        Assert.AreEqual(0, olderStatusPublications,
+            "The older read must not publish its signed-in workspace after the newer status has been published.");
+    }
+
+    [TestMethod]
+    public async Task AccountStatusObserverDoesNotHoldTheReadGateWhileAwaitingCompletion()
+    {
+        int accountReads = 0;
+        int checkingNotifications = 0;
+        var olderPublicationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOlderPublication = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondCheckingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newerPublicationCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publishedWorkspaces = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => Task.FromResult(AccountRead(Interlocked.Increment(ref accountReads))),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        service.AccountStatusChanged += async (value, _) =>
+        {
+            if (value.State == AccountState.Checking && Interlocked.Increment(ref checkingNotifications) == 2)
+            {
+                secondCheckingStarted.TrySetResult();
+            }
+
+            if (value.State == AccountState.SignedIn && value.WorkspaceName == "Workspace 1")
+            {
+                publishedWorkspaces.Enqueue(value.WorkspaceName);
+                olderPublicationStarted.TrySetResult();
+                await releaseOlderPublication.Task;
+            }
+            else if (value.State == AccountState.SignedIn && value.WorkspaceName == "Workspace 2")
+            {
+                publishedWorkspaces.Enqueue(value.WorkspaceName);
+                newerPublicationCompleted.TrySetResult();
+            }
+        };
+
+        Task<AccountStatus> olderRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await olderPublicationStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<AccountStatus> newerRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await secondCheckingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        AccountStatus latest = await newerRead.WaitAsync(TimeSpan.FromSeconds(5));
+        await newerPublicationCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(2, Volatile.Read(ref accountReads), "The newer account read must proceed while the older observer is still running.");
+        Assert.IsFalse(olderRead.IsCompleted, "The older call still awaits its observer, but it must not block a newer read.");
+
+        releaseOlderPublication.TrySetResult();
+        _ = await olderRead.WaitAsync(TimeSpan.FromSeconds(5));
+
+        CollectionAssert.AreEqual(new[] { "Workspace 1", "Workspace 2" }, publishedWorkspaces.ToArray());
+        Assert.AreEqual("Workspace 2", latest.WorkspaceName);
+    }
+
+    [TestMethod]
+    public async Task SecurityNoticeObserverDoesNotHoldTheReadGateWhileAwaitingCompletion()
+    {
+        int accountReads = 0;
+        int checkingNotifications = 0;
+        var noticeReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeObserverStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseNoticeObserver = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondCheckingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newerPublicationCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publicationOrder = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => Task.FromResult(AccountRead(Interlocked.Increment(ref accountReads))),
+                "account/securitySetup/read" => WaitForNoticeAsync(),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> WaitForNoticeAsync()
+        {
+            noticeReadStarted.TrySetResult();
+            return noticeResponse.Task;
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        service.AccountStatusChanged += async (value, _) =>
+        {
+            if (value.State == AccountState.Checking && Interlocked.Increment(ref checkingNotifications) == 2)
+            {
+                secondCheckingStarted.TrySetResult();
+            }
+
+            if (value.State == AccountState.SignedIn && value.WorkspaceName == "Workspace 1" && value.SecuritySetupNotice is not null)
+            {
+                noticeObserverStarted.TrySetResult();
+                publicationOrder.Enqueue("notice");
+                await releaseNoticeObserver.Task;
+            }
+            else if (value.State == AccountState.SignedIn && value.WorkspaceName == "Workspace 2")
+            {
+                publicationOrder.Enqueue("Workspace 2");
+                newerPublicationCompleted.TrySetResult();
+            }
+        };
+
+        _ = await service.GetAccountStatusAsync(CancellationToken.None);
+        await noticeReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        noticeResponse.SetResult(CreateNoticeResponse("account-1", "user-1", "https://security.example.test/setup"));
+        await noticeObserverStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Task<AccountStatus> newerRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await secondCheckingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        AccountStatus latest = await newerRead.WaitAsync(TimeSpan.FromSeconds(5));
+        await newerPublicationCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(2, Volatile.Read(ref accountReads), "A newer account read must proceed while the delayed-notice observer is still running.");
+        Assert.IsFalse(releaseNoticeObserver.Task.IsCompleted, "The delayed-notice observer is deliberately still blocked.");
+
+        releaseNoticeObserver.TrySetResult();
+        await WaitForSecuritySetupReadCompletionAsync(service, expectedAttempts: 1);
+
+        CollectionAssert.AreEqual(new[] { "notice", "Workspace 2" }, publicationOrder.ToArray());
+        Assert.AreEqual("Workspace 2", latest.WorkspaceName);
+    }
+
+    [TestMethod]
+    public async Task AccountStatusObserverCanSynchronouslyReenterAccountStatusRead()
+    {
+        int accountReads = 0;
+        int reentrantReadStarted = 0;
+        AccountStatus? nestedStatus = null;
+        var secondReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReadResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => ReadAccountAsync(),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> ReadAccountAsync()
+        {
+            int read = Interlocked.Increment(ref accountReads);
+            if (read == 2)
+            {
+                secondReadStarted.TrySetResult();
+                return secondReadResponse.Task;
+            }
+
+            return Task.FromResult(AccountRead(read));
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        service.AccountStatusChanged += (value, cancellationToken) =>
+        {
+            if (value.State == AccountState.SignedIn
+                && value.WorkspaceName == "Workspace 1"
+                && Interlocked.Exchange(ref reentrantReadStarted, 1) == 0)
+            {
+                nestedStatus = service.GetAccountStatusAsync(cancellationToken)
+                    .WaitAsync(TimeSpan.FromSeconds(5), cancellationToken)
+                    .GetAwaiter()
+                    .GetResult();
+            }
+
+            return Task.CompletedTask;
+        };
+
+        Task releaseSecondRead = Task.Run(async () =>
+        {
+            await secondReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            secondReadResponse.TrySetResult(AccountRead(2));
+        });
+        AccountStatus outerStatus = await Task.Run(() => service.GetAccountStatusAsync(CancellationToken.None))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        await releaseSecondRead.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual(2, Volatile.Read(ref accountReads));
+        Assert.AreEqual("Workspace 2", nestedStatus?.WorkspaceName);
+        Assert.AreEqual("Workspace 2", outerStatus.WorkspaceName,
+            "A reentrant newer read must become the returned latest snapshot after its observer completes.");
+    }
+
+    [TestMethod]
+    public async Task CanceledNewerAccountReadPreservesTheLatestCompletedRead()
+    {
+        int accountReads = 0;
+        int checkingNotifications = 0;
+        var secondReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReadResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceledReadCheckingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var latestStatusPublished = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => ReadAccountAsync(),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> ReadAccountAsync()
+        {
+            int read = Interlocked.Increment(ref accountReads);
+            if (read == 2)
+            {
+                secondReadStarted.TrySetResult();
+                return secondReadResponse.Task;
+            }
+
+            return Task.FromResult(AccountRead(read));
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        AccountStatus initial = await service.GetAccountStatusAsync(CancellationToken.None);
+        Assert.AreEqual("Workspace 1", initial.WorkspaceName);
+
+        service.AccountStatusChanged += (value, _) =>
+        {
+            if (value.State == AccountState.Checking && Interlocked.Increment(ref checkingNotifications) == 2)
+            {
+                canceledReadCheckingStarted.TrySetResult();
+            }
+
+            if (value.State == AccountState.SignedIn && value.WorkspaceName == "Workspace 2")
+            {
+                latestStatusPublished.TrySetResult(value);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        Task<AccountStatus> activeRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await secondReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var cancellation = new CancellationTokenSource();
+        Task<AccountStatus> canceledRead = service.GetAccountStatusAsync(cancellation.Token);
+        await canceledReadCheckingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await canceledRead);
+        Assert.IsFalse(activeRead.IsCompleted, "The canceled caller must finish without waiting for the active account read.");
+        secondReadResponse.TrySetResult(AccountRead(2));
+
+        AccountStatus activeResult = await activeRead.WaitAsync(TimeSpan.FromSeconds(5));
+        AccountStatus latestPublished = await latestStatusPublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual("Workspace 1", activeResult.WorkspaceName,
+            "The active call returns the previously committed snapshot while the newer read remains pending.");
+        Assert.AreEqual("Workspace 2", latestPublished.WorkspaceName);
+        Assert.AreEqual(2, Volatile.Read(ref accountReads));
+    }
+
+    [TestMethod]
+    public async Task CanceledNewerAccountReadPreservesAnInFlightSecurityNotice()
+    {
+        int accountReads = 0;
+        int noticeReads = 0;
+        int checkingNotifications = 0;
+        var secondAccountReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondAccountResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var canceledReadCheckingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticePublished = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => ReadAccountAsync(),
+                "account/securitySetup/read" => ReadSecurityNoticeAsync(),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> ReadAccountAsync()
+        {
+            int read = Interlocked.Increment(ref accountReads);
+            if (read == 2)
+            {
+                secondAccountReadStarted.TrySetResult();
+                return secondAccountResponse.Task;
+            }
+
+            return Task.FromResult(AccountRead(read));
+        }
+        Task<JsonElement> ReadSecurityNoticeAsync()
+        {
+            if (Interlocked.Increment(ref noticeReads) == 1)
+            {
+                noticeReadStarted.TrySetResult();
+                return noticeResponse.Task;
+            }
+
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { notice = (object?)null }));
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        _ = await service.GetAccountStatusAsync(CancellationToken.None);
+        await noticeReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        service.AccountStatusChanged += (value, _) =>
+        {
+            if (value.State == AccountState.Checking && Interlocked.Increment(ref checkingNotifications) == 2)
+            {
+                canceledReadCheckingStarted.TrySetResult();
+            }
+
+            if (value.State == AccountState.SignedIn
+                && value.WorkspaceName == "Workspace 2"
+                && value.SecuritySetupNotice is not null)
+            {
+                noticePublished.TrySetResult(value);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        Task<AccountStatus> activeRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await secondAccountReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        using var cancellation = new CancellationTokenSource();
+        Task<AccountStatus> canceledRead = service.GetAccountStatusAsync(cancellation.Token);
+        await canceledReadCheckingStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        noticeResponse.SetResult(CreateNoticeResponse("account-1", "user-1", "https://security.example.test/setup"));
+        cancellation.Cancel();
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(async () => await canceledRead);
+        Assert.IsFalse(activeRead.IsCompleted, "The canceled caller must not wait for the active account read.");
+
+        secondAccountResponse.TrySetResult(AccountRead(2));
+        AccountStatus activeResult = await activeRead.WaitAsync(TimeSpan.FromSeconds(5));
+        await service.WaitForAccountSecuritySetupReadCompletionAsync(CancellationToken.None);
+        AccountStatus published = await noticePublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        AccountStatus latest = await service.GetAccountStatusAsync(CancellationToken.None);
+
+        Assert.AreEqual("Workspace 1", activeResult.WorkspaceName);
+        Assert.AreEqual("Workspace 2", published.WorkspaceName);
+        Assert.AreEqual("https://security.example.test/setup", published.SecuritySetupNotice?.ActionUrl);
+        Assert.AreEqual("https://security.example.test/setup", latest.SecuritySetupNotice?.ActionUrl);
+        Assert.AreEqual(1, Volatile.Read(ref noticeReads), "A canceled read must preserve the successful notice cache and avoid a duplicate lookup.");
+        Assert.AreEqual(3, Volatile.Read(ref accountReads));
+    }
+
+    [TestMethod]
+    public async Task ClosedConnectionDoesNotReturnCachedSignedInAccountStatus()
+    {
+        int accountReads = 0;
+        var secondReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReadResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => ReadAccountAsync(),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> ReadAccountAsync()
+        {
+            int read = Interlocked.Increment(ref accountReads);
+            if (read == 2)
+            {
+                secondReadStarted.TrySetResult();
+                return secondReadResponse.Task;
+            }
+
+            return Task.FromResult(AccountRead(read));
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        AccountStatus initial = await service.GetAccountStatusAsync(CancellationToken.None);
+        Assert.AreEqual(AccountState.SignedIn, initial.State);
+
+        Task<AccountStatus> staleRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await secondReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        connection.EmitClosed();
+        secondReadResponse.TrySetException(new IOException("The app-server connection closed during account/read."));
+
+        AccountStatus result = await staleRead.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(AccountState.Unavailable, result.State,
+            "A retired connection must return its failed-read status instead of its cached signed-in snapshot.");
+    }
+
+    [TestMethod]
+    public async Task AccountSecuritySetupNoticeCompletedDuringAStatusReadIsMergedWhenThatReadSettles()
+    {
+        int accountReads = 0;
+        int noticeReads = 0;
+        int checkingNotifications = 0;
+        var noticeReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondCheckingObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondChecking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticePublished = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => Task.FromResult(AccountRead(Interlocked.Increment(ref accountReads))),
+                "account/securitySetup/read" => ReadSecurityNoticeAsync(),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> ReadSecurityNoticeAsync()
+        {
+            if (Interlocked.Increment(ref noticeReads) == 1)
+            {
+                noticeReadStarted.TrySetResult();
+                return noticeResponse.Task;
+            }
+
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { notice = (object?)null }));
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        service.AccountStatusChanged += async (value, _) =>
+        {
+            if (value.State == AccountState.Checking && Interlocked.Increment(ref checkingNotifications) == 2)
+            {
+                secondCheckingObserved.TrySetResult();
+                await releaseSecondChecking.Task;
+            }
+
+            if (value.SecuritySetupNotice is not null)
+            {
+                noticePublished.TrySetResult(value);
+            }
+
+            return;
+        };
+
+        _ = await service.GetAccountStatusAsync(CancellationToken.None);
+        await noticeReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<AccountStatus> newerRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await secondCheckingObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        noticeResponse.SetResult(CreateNoticeResponse("account-1", "user-1", "https://security.example.test/setup"));
+        await WaitForSecuritySetupReadCompletionAsync(service, expectedAttempts: 1);
+
+        releaseSecondChecking.TrySetResult();
+        AccountStatus latest = await newerRead.WaitAsync(TimeSpan.FromSeconds(5));
+        AccountStatus published = await noticePublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitForSecuritySetupReadCompletionAsync(service, expectedAttempts: 1);
+
+        Assert.AreEqual("Workspace 2", latest.WorkspaceName);
+        Assert.AreEqual("Workspace 2", published.WorkspaceName);
+        Assert.AreEqual("https://security.example.test/setup", latest.SecuritySetupNotice?.ActionUrl);
+        Assert.AreEqual(1, noticeReads, "The in-flight notice must be retained and merged instead of triggering a duplicate read.");
+    }
+
+    [TestMethod]
+    public async Task FailedStatusReadClearsPendingSecurityNoticeAndAllowsRetry()
+    {
+        int accountReads = 0;
+        int noticeReads = 0;
+        int checkingNotifications = 0;
+        var noticeReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondCheckingObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondChecking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => ReadAccountAsync(),
+                "account/securitySetup/read" => ReadSecurityNoticeAsync(),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> ReadAccountAsync()
+        {
+            int read = Interlocked.Increment(ref accountReads);
+            return read == 2
+                ? Task.FromException<JsonElement>(new IOException("temporary account read failure"))
+                : Task.FromResult(AccountRead(read));
+        }
+        Task<JsonElement> ReadSecurityNoticeAsync()
+        {
+            if (Interlocked.Increment(ref noticeReads) == 1)
+            {
+                noticeReadStarted.TrySetResult();
+                return noticeResponse.Task;
+            }
+
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { notice = (object?)null }));
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        service.AccountStatusChanged += async (value, _) =>
+        {
+            if (value.State == AccountState.Checking && Interlocked.Increment(ref checkingNotifications) == 2)
+            {
+                secondCheckingObserved.TrySetResult();
+                await releaseSecondChecking.Task;
+            }
+
+            return;
+        };
+
+        _ = await service.GetAccountStatusAsync(CancellationToken.None);
+        await noticeReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Task<AccountStatus> failedRead = service.GetAccountStatusAsync(CancellationToken.None);
+        await secondCheckingObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        noticeResponse.SetResult(CreateNoticeResponse("account-1", "user-1", "https://security.example.test/setup"));
+        using var noticeCompletionTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await service.WaitForAccountSecuritySetupReadCompletionAsync(noticeCompletionTimeout.Token);
+
+        releaseSecondChecking.TrySetResult();
+        AccountStatus unavailable = await failedRead.WaitAsync(TimeSpan.FromSeconds(5));
+        AccountStatus signedInAgain = await service.GetAccountStatusAsync(CancellationToken.None);
+        await WaitForSecuritySetupReadCompletionAsync(service, expectedAttempts: 2);
+
+        Assert.AreEqual(AccountState.Unavailable, unavailable.State);
+        Assert.IsNull(unavailable.SecuritySetupNotice);
+        Assert.AreEqual(AccountState.SignedIn, signedInAgain.State);
+        Assert.IsNull(signedInAgain.SecuritySetupNotice, "A notice left pending by a failed read must not reappear on a later signed-in snapshot.");
+        Assert.AreEqual(2, noticeReads, "The failed read must reset the attempt so the next signed-in read can retry the notice lookup.");
+    }
+
+    [TestMethod]
+    public async Task AccountSecuritySetupNoticeDoesNotRestoreSignedInAfterALaterReadBecomesUnavailable()
+    {
+        int accountReads = 0;
+        var noticeReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int publishedNotices = 0;
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => ReadAccountAsync(),
+                "account/securitySetup/read" => WaitForNoticeAsync(),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> ReadAccountAsync()
+            => Interlocked.Increment(ref accountReads) == 1
+                ? Task.FromResult(AccountRead(1))
+                : Task.FromException<JsonElement>(new IOException("temporary account read failure"));
+        Task<JsonElement> WaitForNoticeAsync()
+        {
+            noticeReadStarted.TrySetResult();
+            return noticeResponse.Task;
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        service.AccountStatusChanged += (value, _) =>
+        {
+            if (value.SecuritySetupNotice is not null)
+            {
+                Interlocked.Increment(ref publishedNotices);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        _ = await service.GetAccountStatusAsync(CancellationToken.None);
+        await noticeReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        AccountStatus latest = await service.GetAccountStatusAsync(CancellationToken.None);
+        noticeResponse.SetResult(CreateNoticeResponse("account-1", "user-1", "https://security.example.test/setup"));
+        await WaitForSecuritySetupReadCompletionAsync(service, expectedAttempts: 1);
+        AccountStatus afterNotice = await service.GetAccountStatusAsync(CancellationToken.None);
+
+        Assert.AreEqual(AccountState.Unavailable, latest.State);
+        Assert.AreEqual(AccountState.Unavailable, afterNotice.State);
+        Assert.IsNull(afterNotice.SecuritySetupNotice, "A delayed notice must not be retained on an unavailable status returned by the session.");
+        Assert.AreEqual(0, publishedNotices, "A delayed signed-in snapshot must not replace a later unavailable account status.");
+    }
+
+    [TestMethod]
     public async Task AccountSecuritySetupNoticeWaitsForUserIdentityAndRetriesOnRoutingReady()
     {
         int accountReads = 0;

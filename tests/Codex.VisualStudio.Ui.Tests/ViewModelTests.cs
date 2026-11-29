@@ -11998,6 +11998,8 @@ public sealed partial class ViewModelTests
 
         public AccountStatus AccountStatusResult { get; set; } = new() { State = AccountState.SignedIn };
 
+        public Func<CancellationToken, Task<AccountStatus>>? GetAccountStatusHandler { get; set; }
+
         public Func<ReadGatewayOAuthRequest, CancellationToken, Task<InteractionAuthStatus>>? ReadGatewayOAuthHandler { get; set; }
 
         public int ReadGatewayOAuthCallCount => Volatile.Read(ref readGatewayOAuthCallCount);
@@ -12196,7 +12198,7 @@ public sealed partial class ViewModelTests
         }
 
         public Task<AccountStatus> GetAccountStatusAsync(CancellationToken cancellationToken)
-            => Task.FromResult(AccountStatusResult);
+            => GetAccountStatusHandler?.Invoke(cancellationToken) ?? Task.FromResult(AccountStatusResult);
 
         public Task<StartAccountLoginResult> StartAccountLoginAsync(StartAccountLoginRequest request, CancellationToken cancellationToken)
             => Task.FromResult(new StartAccountLoginResult());
