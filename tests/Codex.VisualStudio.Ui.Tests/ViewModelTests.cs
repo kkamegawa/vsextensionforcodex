@@ -519,19 +519,18 @@ public sealed partial class ViewModelTests
             .Invoke(vm, [CancellationToken.None])!;
         await WaitForAsync(() => bridge.ListThreadsCallCount == callsBeforeSynchronization + 1);
 
-        int newOwnerListCalls = 0;
         bridge.ListThreadsHandler = (_, _) => Task.FromResult(new ThreadPage
         {
             Threads = [new ThreadSummary { Id = "new-owner-thread" }],
-            NextCursor = Interlocked.Increment(ref newOwnerListCalls) > 2 ? "next-page" : null,
+            NextCursor = "next-page",
         });
         Task ownerChange = bridge.PublishStateAsync(OwnerStatus("owner-b", 2, 5));
         await WaitForAsync(() => vm.Status.Target?.OwnerGeneration == 2);
         await InvokeThreadListMethodAsync(vm, "LoadMoreAsync");
         await ownerChange;
 
-        Assert.AreEqual(callsBeforeSynchronization + 4, bridge.ListThreadsCallCount,
-            "The retired synchronization, new-owner index, and new-owner first page all use independent list requests.");
+        Assert.AreEqual(callsBeforeSynchronization + 2, bridge.ListThreadsCallCount,
+            "The retired synchronization and new-owner page use independent list requests.");
         Assert.AreEqual("new-owner-thread", vm.Threads.Single().Id);
 
         oldOwnerPage.SetResult(new ThreadPage { Threads = [new ThreadSummary { Id = "old-owner-thread" }] });
@@ -10887,7 +10886,8 @@ public sealed partial class ViewModelTests
         bool forked = await (Task<bool>)executeFork.Invoke(vm, [threadId, captured])!;
 
         Assert.IsFalse(forked);
-        Assert.AreEqual(0, bridge.ForkThreadRequests.Count, "A dequeued /fork never dispatches after a Stop began.");
+        Assert.AreEqual(0, bridge.ForkThreadRequests.Count(static request => request.CreateLinkedFork),
+            "A dequeued /fork never dispatches after a Stop began.");
     }
 
     [TestMethod]
@@ -12246,12 +12246,14 @@ public sealed partial class ViewModelTests
                 ?? Task.FromResult(new StartReviewResult { TurnId = "turn-review" });
         }
 
-        public List<ForkThreadRequest> ForkThreadRequests { get; } = [];
+        public System.Collections.Concurrent.ConcurrentQueue<ForkThreadRequest> ForkThreadRequests { get; } = new();
+        public Func<ForkThreadRequest, CancellationToken, Task<ForkThreadResult>>? ForkThreadHandler { get; set; }
 
         public Task<ForkThreadResult> ForkThreadAsync(ForkThreadRequest request, CancellationToken cancellationToken)
         {
-            ForkThreadRequests.Add(request);
-            return Task.FromResult(new ForkThreadResult { Thread = new ThreadSummary { Id = "thread-fork" } });
+            ForkThreadRequests.Enqueue(request);
+            return ForkThreadHandler?.Invoke(request, cancellationToken)
+                ?? Task.FromResult(new ForkThreadResult { Thread = new ThreadSummary { Id = "thread-fork" } });
         }
 
         public Task<ThreadGoalResult> GetThreadGoalAsync(ThreadGoalRequest request, CancellationToken cancellationToken)

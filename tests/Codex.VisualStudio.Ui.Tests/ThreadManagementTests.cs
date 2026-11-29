@@ -317,8 +317,8 @@ public sealed partial class ViewModelTests
             };
             using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
             await bridge.PublishStateAsync(OwnerStatus($"history-delete-error-{errorCode}", 1, 1));
-            await vm.RefreshCompleteLinkedForkIndexAsync(vm.CaptureOwnerSnapshot(), CancellationToken.None);
             vm.SelectedThread = new ThreadSummary { Id = "thread-delete-error", Preview = "Delete error" };
+            await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
 
             await RunCommandAsync(vm.DeleteThreadCommand);
             await RunCommandAsync(vm.ConfirmThreadMutationCommand);
@@ -332,44 +332,27 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task DeleteConversationAllowsLinkedChildAndBlocksLinkedParent()
     {
-        bool childPresent = true;
-        bool grandchildPresent = true;
-        int linkedChildPageReads = 0;
+        int childPresent = 1;
+        int grandchildPresent = 1;
         var bridge = new FakeWorkerBridge
         {
-            ListThreadsHandler = (cursor, _) => Task.FromResult(cursor is null
-                ? new ThreadPage
+            ForkThreadHandler = (request, _) =>
+            {
+                IReadOnlyList<ThreadSummary> children = request.ThreadId switch
                 {
-                    Threads = [new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" }],
-                    NextCursor = "linked-child-page",
-                }
-                : ReadLinkedChildPage()),
+                    "thread-parent" when Volatile.Read(ref childPresent) != 0 => [new ThreadSummary { Id = "thread-child", Preview = "Child conversation" }],
+                    "thread-child" when Volatile.Read(ref grandchildPresent) != 0 => [new ThreadSummary { Id = "thread-grandchild" }],
+                    _ => Array.Empty<ThreadSummary>(),
+                };
+                return Task.FromResult(new ForkThreadResult { RelatedThreads = children });
+            },
         };
-
-        ThreadPage ReadLinkedChildPage()
-        {
-            linkedChildPageReads++;
-            var threads = new List<ThreadSummary>();
-            if (childPresent)
-            {
-                threads.Add(new ThreadSummary { Id = "thread-child", Preview = "Child conversation", LinkedParentThreadId = "thread-parent" });
-            }
-            if (grandchildPresent)
-            {
-                threads.Add(new ThreadSummary { Id = "thread-grandchild", LinkedParentThreadId = "thread-child" });
-            }
-
-            return new ThreadPage
-            {
-                Threads = threads,
-            };
-        }
 
         bridge.DeleteThreadHandler = async (request, _) =>
         {
             if (request.ThreadId == "thread-child")
             {
-                childPresent = false;
+                Volatile.Write(ref childPresent, 0);
                 await bridge.RaiseThreadHistoryChangedAsync(new WorkerNotification<ThreadHistoryChangedEvent>
                 {
                     Value = new ThreadHistoryChangedEvent { ThreadId = request.ThreadId, ChangeKind = "thread/deleted" },
@@ -384,26 +367,20 @@ public sealed partial class ViewModelTests
 
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         await bridge.PublishStateAsync(OwnerStatus("history-delete", 1, 1));
-        vm.HistorySearchText = "Parent";
-        await RunCommandAsync(vm.SearchHistoryCommand);
-
-        Assert.IsTrue(linkedChildPageReads > 0, "The production list ingestion must read the linked child page.");
-        Assert.AreEqual("thread-parent", vm.ThreadRows.Single().Id, "The linked child must remain hidden from history rows.");
-        var parent = vm.Threads.Single(thread => thread.Id == "thread-parent");
-        Assert.AreEqual("Parent conversation", parent.Preview);
         vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
-        Assert.IsFalse(vm.CanDeleteSelectedThread, "The unfiltered fork index must block parent deletion while children remain hidden.");
+        await WaitUntilAsync(() => HasLinkedChildDeleteBlocker(vm.ThreadManagementDeleteUnavailableText));
+        Assert.IsFalse(vm.CanDeleteSelectedThread, "The selected-thread fork check must block parent deletion while children remain hidden.");
         Assert.IsTrue(
-            vm.ThreadManagementDeleteUnavailableText.Contains("linked child", StringComparison.OrdinalIgnoreCase)
-                || vm.ThreadManagementDeleteUnavailableText.Contains("子会話", StringComparison.Ordinal),
+            HasLinkedChildDeleteBlocker(vm.ThreadManagementDeleteUnavailableText),
             "The unavailable-action explanation must identify the remaining child conversations.");
 
         vm.SelectedThread = new ThreadSummary { Id = "thread-child", Preview = "Child conversation", LinkedParentThreadId = "thread-parent" };
+        await WaitUntilAsync(() => HasLinkedChildDeleteBlocker(vm.ThreadManagementDeleteUnavailableText));
         Assert.IsFalse(vm.CanDeleteSelectedThread, "A linked child that still has a linked child of its own must remain protected.");
         await RunCommandAsync(vm.DeleteThreadCommand);
         Assert.IsFalse(vm.IsThreadMutationConfirmationOpen);
 
-        grandchildPresent = false;
+        Volatile.Write(ref grandchildPresent, 0);
         await bridge.RaiseThreadHistoryChangedAsync(new WorkerNotification<ThreadHistoryChangedEvent>
         {
             Value = new ThreadHistoryChangedEvent { ThreadId = "thread-grandchild", ChangeKind = "thread/deleted" },
@@ -411,10 +388,13 @@ public sealed partial class ViewModelTests
             OwnerGeneration = 1,
             ConnectionGeneration = 1,
         });
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
         vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
+        await WaitUntilAsync(() => HasLinkedChildDeleteBlocker(vm.ThreadManagementDeleteUnavailableText));
         Assert.IsFalse(vm.CanDeleteSelectedThread, "Deleting a grandchild must not make its parent deletable while another child remains.");
 
         vm.SelectedThread = new ThreadSummary { Id = "thread-child", Preview = "Child conversation", LinkedParentThreadId = "thread-parent" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
         Assert.IsTrue(vm.CanDeleteSelectedThread, "A linked child with no linked children of its own can be deleted.");
         Assert.AreEqual("Child conversation", vm.SelectedThread?.Preview, "The selected child's preview must remain available for its named confirmation.");
         await RunCommandAsync(vm.DeleteThreadCommand);
@@ -426,6 +406,7 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(bridge.LastThreadMutationRequest?.UserConfirmed ?? false);
 
         vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
         Assert.IsTrue(vm.CanDeleteSelectedThread, "A thread/deleted notification must remove the child's parent constraint.");
         await RunCommandAsync(vm.DeleteThreadCommand);
         Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
@@ -441,21 +422,50 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task DeleteUnavailableTextExplainsConnectionAndForkIndexBlockers()
+    public async Task SelectedForkCheckStartsWhenTheWorkerBecomesReady()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        WorkerStatus degraded = OwnerStatus("history-delete-ready-transition", 1, 1);
+        degraded.State = WorkerConnectionState.Degraded;
+        await bridge.PublishStateAsync(degraded);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-ready-transition" };
+
+        Assert.IsFalse(vm.CanDeleteSelectedThread);
+        Assert.AreEqual(0, bridge.ForkThreadRequests.Count,
+            "Linked-fork checks must wait until the worker is ready.");
+
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-ready-transition", 1, 1));
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+
+        Assert.AreEqual(1, bridge.ForkThreadRequests.Count,
+            "A Ready state notification must start the selected conversation's pending check.");
+    }
+
+    [TestMethod]
+    public async Task DeleteUnavailableTextExplainsConnectionAndSelectedForkCheckBlockers()
     {
         var bridge = new FakeWorkerBridge
         {
-            ListThreadsHandler = (_, _) => Task.FromException<ThreadPage>(new InvalidOperationException("test index failure")),
+            ForkThreadHandler = (_, _) => Task.FromException<ForkThreadResult>(new InvalidOperationException("test selected fork check failure")),
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         await bridge.PublishStateAsync(OwnerStatus("history-delete-reasons", 1, 1));
-        await vm.RefreshCompleteLinkedForkIndexAsync(vm.CaptureOwnerSnapshot(), CancellationToken.None);
         vm.SelectedThread = new ThreadSummary { Id = "thread-delete-reason" };
+        await WaitUntilAsync(() => HasForkCheckFailureBlocker(vm.ThreadManagementDeleteUnavailableText));
 
-        Assert.IsTrue(
-            vm.ThreadManagementDeleteUnavailableText.Contains("verified", StringComparison.OrdinalIgnoreCase)
-                || vm.ThreadManagementDeleteUnavailableText.Contains("確認", StringComparison.Ordinal),
-            $"An incomplete linked-fork index must be identified as the delete blocker. Worker state: {vm.Status.State}; reason: {vm.ThreadManagementDeleteUnavailableText}");
+        Assert.IsTrue(vm.CanDeleteSelectedThread,
+            "A failed pre-check should leave the delete confirmation available to retry the safety check.");
+        Assert.IsTrue(vm.ShowThreadManagementDeleteUnavailable,
+            "The retry guidance must remain visible while the delete command is available.");
+        Assert.IsTrue(HasForkCheckFailureBlocker(vm.ThreadManagementDeleteUnavailableText),
+            $"A failed selected-thread fork check must explain how to retry. Worker state: {vm.Status.State}; reason: {vm.ThreadManagementDeleteUnavailableText}");
+        await RunCommandAsync(vm.DeleteThreadCommand);
+        Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
+        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount,
+            "A retry that still cannot verify linked conversations must not dispatch deletion.");
+        Assert.IsFalse(vm.IsThreadMutationConfirmationOpen);
 
         WorkerStatus degradedStatus = OwnerStatus("history-delete-reasons", 1, 1);
         degradedStatus.State = WorkerConnectionState.Degraded;
@@ -477,6 +487,303 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task AFailedForkCheckOnlyAffectsTheSelectedConversationAndCanBeRetriedAtConfirmation()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ForkThreadHandler = (request, _) => request.ThreadId == "thread-unverifiable"
+                ? Task.FromException<ForkThreadResult>(new InvalidOperationException("test selected fork check failure"))
+                : Task.FromResult(new ForkThreadResult()),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-isolated-check", 1, 1));
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-unverifiable", Preview = "Unverifiable conversation" };
+        await WaitUntilAsync(() => HasForkCheckFailureBlocker(vm.ThreadManagementDeleteUnavailableText));
+        Assert.IsTrue(vm.CanDeleteSelectedThread);
+        await RunCommandAsync(vm.DeleteThreadCommand);
+        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount,
+            "The confirmation-time retry must still fail closed when the selected conversation cannot be checked.");
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-unrelated", Preview = "Unrelated conversation" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+        await WaitUntilAsync(() => bridge.ForkThreadRequests.Count == 3);
+
+        Assert.IsTrue(vm.CanDeleteSelectedThread, "A failed check for one conversation must not disable another conversation.");
+        Assert.AreEqual(3, bridge.ForkThreadRequests.Count);
+        Assert.AreEqual("thread-unverifiable", bridge.ForkThreadRequests.ElementAt(0).ThreadId);
+        Assert.AreEqual("thread-unverifiable", bridge.ForkThreadRequests.ElementAt(1).ThreadId);
+        Assert.AreEqual("thread-unrelated", bridge.ForkThreadRequests.ElementAt(2).ThreadId);
+        Assert.IsTrue(bridge.ForkThreadRequests.All(static request => request.ListLinkedForks && !request.CreateLinkedFork),
+            "Safety checks must list relationships without ever creating a fork.");
+    }
+
+    [TestMethod]
+    public async Task DeleteConfirmationRechecksThatTheConversationHasNoLinkedChildren()
+    {
+        int childPresent = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ForkThreadHandler = (request, _) => Task.FromResult(new ForkThreadResult
+            {
+                RelatedThreads = request.ThreadId == "thread-parent" && Volatile.Read(ref childPresent) != 0
+                    ? [new ThreadSummary { Id = "thread-child", Preview = "Child conversation" }]
+                    : Array.Empty<ThreadSummary>(),
+            }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-confirmation-check", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+
+        await RunCommandAsync(vm.DeleteThreadCommand);
+        Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
+        Volatile.Write(ref childPresent, 1);
+        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
+
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount, "The confirmation-time check must prevent deletion after a child appears.");
+        Assert.IsFalse(vm.IsThreadMutationConfirmationOpen);
+        Assert.IsFalse(vm.CanDeleteSelectedThread);
+        Assert.IsTrue(HasLinkedChildDeleteBlocker(vm.ThreadManagementStatusText));
+    }
+
+    [TestMethod]
+    public async Task DeletedChildNotificationRestartsAnInFlightParentForkCheck()
+    {
+        var firstCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstCheck = new TaskCompletionSource<ForkThreadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondCheck = new TaskCompletionSource<ForkThreadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstCheckReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int forkReadCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ForkThreadHandler = (_, _) => Interlocked.Increment(ref forkReadCount) == 1
+                ? WaitForFirstCheckAsync()
+                : WaitForSecondCheckAsync(),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-notification-race", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-parent" };
+        await firstCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await bridge.RaiseThreadHistoryChangedAsync(new WorkerNotification<ThreadHistoryChangedEvent>
+        {
+            Value = new ThreadHistoryChangedEvent { ThreadId = "thread-child", ChangeKind = "thread/deleted" },
+            StatePartitionFingerprint = "history-delete-notification-race",
+            OwnerGeneration = 1,
+            ConnectionGeneration = 1,
+        });
+        await secondCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        releaseSecondCheck.TrySetResult(new ForkThreadResult());
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+        releaseFirstCheck.TrySetResult(new ForkThreadResult
+        {
+            RelatedThreads = [new ThreadSummary { Id = "thread-child" }],
+        });
+        await firstCheckReturned.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(50);
+
+        Assert.AreEqual(2, bridge.ForkThreadRequests.Count,
+            "A child deletion notification must invalidate the pending result and start a fresh scoped check.");
+        Assert.IsTrue(vm.CanDeleteSelectedThread,
+            "A stale response that still contains a deleted child must not replace the newer empty result.");
+        Assert.IsFalse(HasLinkedChildDeleteBlocker(vm.ThreadManagementDeleteUnavailableText));
+
+        async Task<ForkThreadResult> WaitForFirstCheckAsync()
+        {
+            firstCheckStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+            ForkThreadResult result = await releaseFirstCheck.Task;
+#pragma warning restore VSTHRD003
+            firstCheckReturned.TrySetResult();
+            return result;
+        }
+
+        Task<ForkThreadResult> WaitForSecondCheckAsync()
+        {
+            secondCheckStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+            return releaseSecondCheck.Task;
+#pragma warning restore VSTHRD003
+        }
+    }
+
+    [TestMethod]
+    public async Task AChildDiscoveredDuringDeleteConfirmationKeepsTheParentBlockerMessage()
+    {
+        var confirmationCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseConfirmationCheck = new TaskCompletionSource<ForkThreadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int forkReadCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ForkThreadHandler = (_, _) => Interlocked.Increment(ref forkReadCount) == 1
+                ? Task.FromResult(new ForkThreadResult())
+                : WaitForConfirmationCheckAsync(),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-confirmation-child-race", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+        await RunCommandAsync(vm.DeleteThreadCommand);
+
+        Task confirmation = RunCommandAsync(vm.ConfirmThreadMutationCommand);
+        await confirmationCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        vm.TrackLinkedForkRelationship(new ThreadSummary
+        {
+            Id = "thread-child",
+            LinkedParentThreadId = "thread-parent",
+        });
+        releaseConfirmationCheck.TrySetResult(new ForkThreadResult());
+#pragma warning disable VSTHRD003
+        await confirmation;
+#pragma warning restore VSTHRD003
+
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount);
+        Assert.IsTrue(HasLinkedChildDeleteBlocker(vm.ThreadManagementStatusText),
+            "A relationship discovered during the recheck must be reported as a linked child, not as an unavailable check.");
+
+        Task<ForkThreadResult> WaitForConfirmationCheckAsync()
+        {
+            confirmationCheckStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+            return releaseConfirmationCheck.Task;
+#pragma warning restore VSTHRD003
+        }
+    }
+
+    [TestMethod]
+    public async Task AChildDiscoveredAfterConfirmationCheckCannotRaceTheDeleteDispatch()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-dispatch-race", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+
+        bool injectChildDuringFinalCheckNotification = false;
+        bool childInjected = false;
+        vm.PropertyChanged += (_, args) =>
+        {
+            if (injectChildDuringFinalCheckNotification
+                && !childInjected
+                && args.PropertyName == nameof(vm.CanDeleteSelectedThread)
+                && vm.CanDeleteSelectedThread)
+            {
+                childInjected = true;
+                vm.TrackLinkedForkRelationship(new ThreadSummary
+                {
+                    Id = "thread-child",
+                    LinkedParentThreadId = "thread-parent",
+                });
+            }
+        };
+
+        await RunCommandAsync(vm.DeleteThreadCommand);
+        injectChildDuringFinalCheckNotification = true;
+        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
+
+        Assert.IsTrue(childInjected);
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount,
+            "The final dispatch guard must observe a child discovered after the confirmation check returned.");
+        Assert.IsTrue(HasLinkedChildDeleteBlocker(vm.ThreadManagementStatusText));
+    }
+
+    [TestMethod]
+    public async Task AStaleForkCheckForThePreviousSelectionCannotAffectTheCurrentConversation()
+    {
+        var firstCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstCheck = new TaskCompletionSource<ForkThreadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstCheckReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+            ForkThreadHandler = (request, _) => request.ThreadId == "thread-first"
+                ? WaitForFirstCheckAsync()
+                : Task.FromResult(new ForkThreadResult()),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-selection-race", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-first" };
+        await firstCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-second" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+        releaseFirstCheck.TrySetResult(new ForkThreadResult
+        {
+            RelatedThreads = [new ThreadSummary { Id = "thread-first-child" }],
+        });
+#pragma warning disable VSTHRD003
+        await firstCheckReturned.Task.WaitAsync(TimeSpan.FromSeconds(10));
+#pragma warning restore VSTHRD003
+        await Task.Delay(50);
+
+        Assert.AreEqual("thread-second", vm.SelectedThread?.Id);
+        Assert.IsTrue(vm.CanDeleteSelectedThread,
+            "A late child result for the previous selection must not block the current conversation.");
+        Assert.IsFalse(HasLinkedChildDeleteBlocker(vm.ThreadManagementDeleteUnavailableText));
+        Assert.AreEqual("thread-first", bridge.ForkThreadRequests.ElementAt(0).ThreadId);
+        Assert.AreEqual("thread-second", bridge.ForkThreadRequests.ElementAt(1).ThreadId);
+
+        async Task<ForkThreadResult> WaitForFirstCheckAsync()
+        {
+            firstCheckStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+            ForkThreadResult result = await releaseFirstCheck.Task;
+#pragma warning restore VSTHRD003
+            firstCheckReturned.TrySetResult();
+            return result;
+        }
+    }
+
+    [TestMethod]
+    public async Task AStaleForkCheckFromThePreviousOwnerCannotAffectTheCurrentOwner()
+    {
+        var firstCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstCheck = new TaskCompletionSource<ForkThreadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstCheckReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int forkReadCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ForkThreadHandler = (_, _) => Interlocked.Increment(ref forkReadCount) == 1
+                ? WaitForFirstCheckAsync()
+                : Task.FromResult(new ForkThreadResult()),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-old-owner", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-owner-scoped" };
+        await firstCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-new-owner", 2, 2));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-owner-scoped" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+        releaseFirstCheck.TrySetResult(new ForkThreadResult
+        {
+            RelatedThreads = [new ThreadSummary { Id = "stale-owner-child" }],
+        });
+#pragma warning disable VSTHRD003
+        await firstCheckReturned.Task.WaitAsync(TimeSpan.FromSeconds(10));
+#pragma warning restore VSTHRD003
+        await Task.Delay(50);
+
+        Assert.IsTrue(vm.CanDeleteSelectedThread,
+            "A late response from a retired owner must not overwrite the current owner's empty result.");
+        Assert.IsFalse(HasLinkedChildDeleteBlocker(vm.ThreadManagementDeleteUnavailableText));
+        Assert.AreEqual(1, bridge.ForkThreadRequests.ElementAt(0).OwnerGeneration);
+        Assert.AreEqual(2, bridge.ForkThreadRequests.ElementAt(1).OwnerGeneration);
+
+        async Task<ForkThreadResult> WaitForFirstCheckAsync()
+        {
+            firstCheckStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+            ForkThreadResult result = await releaseFirstCheck.Task;
+#pragma warning restore VSTHRD003
+            firstCheckReturned.TrySetResult();
+            return result;
+        }
+    }
+
+    [TestMethod]
     public async Task PendingThreadMutationConfirmationIsCanceledWhenOwnerChanges()
     {
         var bridge = new FakeWorkerBridge();
@@ -485,6 +792,7 @@ public sealed partial class ViewModelTests
         vm.HistorySearchText = "history";
         await RunCommandAsync(vm.SearchHistoryCommand);
         vm.SelectedThread = new ThreadSummary { Id = "owner-change-target", Preview = "Owner change target" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
 
         await RunCommandAsync(vm.DeleteThreadCommand);
         Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
@@ -683,58 +991,6 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("visible", vm.ThreadRows.Single().SearchSnippet);
         Assert.IsTrue(vm.HistoryStatusText.Contains("Showing search results", StringComparison.Ordinal)
             || vm.HistoryStatusText.Contains("検索結果を表示しています", StringComparison.Ordinal));
-    }
-
-    [TestMethod]
-    public async Task ThreadSearch_CancellationDuringForkIndexRefreshDoesNotUseDisposedSource()
-    {
-        var firstListReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseFirstListRead = new TaskCompletionSource<ThreadPage>(TaskCreationOptions.RunContinuationsAsynchronously);
-        int listCalls = 0;
-        int searchCalls = 0;
-        string? dispatchedRequestId = null;
-        var bridge = new FakeWorkerBridge
-        {
-            ListThreadsHandler = (_, cancellationToken) =>
-            {
-                if (Interlocked.Increment(ref listCalls) == 1)
-                {
-                    firstListReadStarted.TrySetResult();
-#pragma warning disable VSTHRD003
-                    return releaseFirstListRead.Task;
-#pragma warning restore VSTHRD003
-                }
-
-                return Task.FromResult(new ThreadPage());
-            },
-            SearchThreadsHandler = (request, _) =>
-            {
-                Interlocked.Increment(ref searchCalls);
-                Volatile.Write(ref dispatchedRequestId, request.RequestId);
-                return Task.FromResult(new ThreadSearchResult());
-            },
-        };
-        using var vm = new ChatViewModel(
-            bridge,
-            autoConnect: false,
-            settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }));
-        Task ownerRefresh = bridge.PublishStateAsync(OwnerStatus("history-search-cancel", 1, 1));
-        await firstListReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        vm.HistorySearchText = "needle";
-
-        Task firstSearch = vm.SearchHistoryAsync();
-        vm.ShowArchivedThreads = true;
-        releaseFirstListRead.TrySetResult(new ThreadPage());
-
-#pragma warning disable VSTHRD003
-        await firstSearch;
-        await ownerRefresh;
-#pragma warning restore VSTHRD003
-        await WaitUntilAsync(() => Volatile.Read(ref searchCalls) > 0
-            && (vm.HistoryStatusText.Contains("Showing search results", StringComparison.Ordinal)
-                || vm.HistoryStatusText.Contains("検索結果を表示しています", StringComparison.Ordinal)));
-        Assert.AreEqual(1, Volatile.Read(ref searchCalls), "The canceled search must not dispatch a search request; only the replacement search should run.");
-        Assert.IsFalse(string.IsNullOrWhiteSpace(Volatile.Read(ref dispatchedRequestId)));
     }
 
     [TestMethod]
@@ -1464,6 +1720,7 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("active-history", vm.SelectedThreadRow?.Id);
         Assert.IsTrue(vm.IsHistoryDetailsExpanded);
         Assert.AreEqual(1, vm.RelatedConversations.Count);
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
         await RunCommandAsync(vm.DeleteThreadCommand);
         Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
         Assert.IsFalse(vm.IsHistoryDetailsExpanded, "Opening a destructive confirmation must keep the details controls out of its way.");
@@ -1707,18 +1964,15 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task LinkedForkIndexIncludesAttachedThreadsWithoutPerThreadRequests()
+    public async Task SelectedParentConversationCannotBeDeletedWhenForkListReturnsChildren()
     {
         var bridge = new FakeWorkerBridge
         {
-            ListThreadsRequestHandler = (request, _) => Task.FromResult(new ThreadPage
+            ForkThreadHandler = (request, _) => Task.FromResult(new ForkThreadResult
             {
-                Threads = request.Archived
-                    ? []
-                    : [
-                        new ThreadSummary { Id = "thread-parent" },
-                        new ThreadSummary { Id = "thread-child", LinkedParentThreadId = "thread-parent" },
-                    ],
+                RelatedThreads = request.ThreadId == "thread-parent"
+                    ? [new ThreadSummary { Id = "thread-child", LinkedParentThreadId = request.ThreadId }]
+                    : [],
             }),
         };
         using var vm = new ChatViewModel(
@@ -1729,135 +1983,34 @@ public sealed partial class ViewModelTests
         status.FeatureTier = CodexFeatureTier.Baseline;
 
         await bridge.PublishStateAsync(status);
-
-        Assert.AreEqual(2, bridge.ThreadListRequests.Count(static request => request.IncludeAttachedThreads),
-            "Both archived and active full-history scans must ask for attached children.");
-        Assert.AreEqual(0, bridge.ForkThreadRequests.Count,
-            "A complete attached-thread scan must avoid one child-list request per conversation.");
         vm.SelectedThread = new ThreadSummary { Id = "thread-parent" };
-        Assert.IsFalse(vm.CanDeleteSelectedThread, "The included child's parent relationship must block parent deletion.");
+        await WaitUntilAsync(() => HasLinkedChildDeleteBlocker(vm.ThreadManagementDeleteUnavailableText));
+
+        Assert.IsFalse(vm.CanDeleteSelectedThread, "A selected parent with linked children must not be deletable.");
+        ForkThreadRequest selectedCheck = bridge.ForkThreadRequests.Single();
+        Assert.AreEqual("thread-parent", selectedCheck.ThreadId,
+            "Deletion safety should inspect only the selected conversation.");
+        Assert.IsTrue(selectedCheck.ListLinkedForks);
+        Assert.IsFalse(selectedCheck.CreateLinkedFork);
     }
 
     [TestMethod]
-    public async Task LiveForkRelationshipWinsOverPagedSnapshotAndParentlessSummary()
+    public async Task AChildDiscoveredAfterTheParentCheckImmediatelyBlocksDeletion()
     {
-        var firstListReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseFirstListRead = new TaskCompletionSource<ThreadPage>(TaskCreationOptions.RunContinuationsAsynchronously);
-        int listCalls = 0;
-        var bridge = new FakeWorkerBridge
-        {
-            ListThreadsHandler = (_, _) =>
-            {
-                if (Interlocked.Increment(ref listCalls) == 1)
-                {
-#pragma warning disable VSTHRD003
-                    firstListReadStarted.TrySetResult();
-                    return releaseFirstListRead.Task;
-#pragma warning restore VSTHRD003
-                }
-
-                return Task.FromResult(new ThreadPage
-                {
-                    Threads =
-                    [
-                        new ThreadSummary { Id = "thread-child", LinkedParentThreadId = "thread-parent-snapshot" },
-                        new ThreadSummary { Id = "thread-control-child", LinkedParentThreadId = "thread-parent-snapshot" },
-                    ],
-                });
-            },
-        };
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }));
-        Task ownerRefresh = bridge.PublishStateAsync(OwnerStatus("history-link-race", 1, 1));
-        await firstListReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        Task refresh = vm.RefreshCompleteLinkedForkIndexAsync(vm.CaptureOwnerSnapshot(), CancellationToken.None);
-        Assert.IsFalse(refresh.IsCompleted, "The fork-index refresh must still be waiting on its first page.");
-        vm.TrackLinkedForkRelationship(new ThreadSummary { Id = "thread-child", LinkedParentThreadId = "thread-parent-live" });
-        vm.TrackLinkedForkRelationship(new ThreadSummary { Id = "thread-child" });
-        releaseFirstListRead.TrySetResult(new ThreadPage
-        {
-            Threads =
-            [
-                new ThreadSummary { Id = "thread-child", LinkedParentThreadId = "thread-parent-snapshot" },
-                new ThreadSummary { Id = "thread-control-child", LinkedParentThreadId = "thread-parent-snapshot" },
-            ],
-        });
-#pragma warning disable VSTHRD003
-        await refresh;
-        await ownerRefresh;
-#pragma warning restore VSTHRD003
-
-        vm.SelectedThread = new ThreadSummary { Id = "thread-index-ready-parent" };
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-child-discovered", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-parent" };
         await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
-        Assert.IsTrue(vm.CanDeleteSelectedThread, "The complete fork index must be ready before relationship assertions.");
-        vm.SelectedThread = new ThreadSummary { Id = "thread-parent-snapshot" };
-        Assert.IsFalse(vm.CanDeleteSelectedThread, "The unmodified control relationship from the paged snapshot must remain indexed.");
-        vm.SelectedThread = new ThreadSummary { Id = "thread-parent-live" };
-        Assert.IsFalse(vm.CanDeleteSelectedThread, "The live relationship must override the earlier paged snapshot, and a parentless summary must not erase it.");
-    }
 
-    [TestMethod]
-    public async Task DeletedChildDuringIndexRefreshIsNotRestoredFromPagedSnapshot()
-    {
-        var firstListReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var releaseFirstListRead = new TaskCompletionSource<ThreadPage>(TaskCreationOptions.RunContinuationsAsynchronously);
-        int listCalls = 0;
-        var bridge = new FakeWorkerBridge
+        vm.TrackLinkedForkRelationship(new ThreadSummary
         {
-            ListThreadsHandler = (_, _) =>
-            {
-                if (Interlocked.Increment(ref listCalls) == 1)
-                {
-#pragma warning disable VSTHRD003
-                    firstListReadStarted.TrySetResult();
-                    return releaseFirstListRead.Task;
-#pragma warning restore VSTHRD003
-                }
-
-                return Task.FromResult(new ThreadPage
-                {
-                    Threads =
-                    [
-                        new ThreadSummary { Id = "thread-child", LinkedParentThreadId = "thread-parent" },
-                        new ThreadSummary { Id = "thread-control-child", LinkedParentThreadId = "thread-control-parent" },
-                    ],
-                });
-            },
-        };
-        using var vm = new ChatViewModel(
-            bridge,
-            autoConnect: false,
-            settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }));
-        Task ownerRefresh = bridge.PublishStateAsync(OwnerStatus("history-delete-index-race", 1, 1));
-        await firstListReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        Task refresh = vm.RefreshCompleteLinkedForkIndexAsync(vm.CaptureOwnerSnapshot(), CancellationToken.None);
-        Assert.IsFalse(refresh.IsCompleted, "The fork-index refresh must still be waiting on its first page.");
-        await bridge.RaiseThreadHistoryChangedAsync(new WorkerNotification<ThreadHistoryChangedEvent>
-        {
-            Value = new ThreadHistoryChangedEvent { ThreadId = "thread-child", ChangeKind = "thread/deleted" },
-            StatePartitionFingerprint = "history-delete-index-race",
-            OwnerGeneration = 1,
-            ConnectionGeneration = 1,
+            Id = "thread-child",
+            LinkedParentThreadId = "thread-parent",
         });
-        releaseFirstListRead.TrySetResult(new ThreadPage
-        {
-            Threads =
-            [
-                new ThreadSummary { Id = "thread-child", LinkedParentThreadId = "thread-parent" },
-                new ThreadSummary { Id = "thread-control-child", LinkedParentThreadId = "thread-control-parent" },
-            ],
-        });
-#pragma warning disable VSTHRD003
-        await refresh;
-        await ownerRefresh;
-#pragma warning restore VSTHRD003
 
-        vm.SelectedThread = new ThreadSummary { Id = "thread-index-ready-parent" };
-        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
-        Assert.IsTrue(vm.CanDeleteSelectedThread, "The complete fork index must be ready before relationship assertions.");
-        vm.SelectedThread = new ThreadSummary { Id = "thread-control-parent" };
-        Assert.IsFalse(vm.CanDeleteSelectedThread, "The unaffected control relationship from the paged snapshot must remain indexed.");
-        vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
-        Assert.IsTrue(vm.CanDeleteSelectedThread, "A deletion notification received during paging must override a stale child summary.");
+        Assert.IsFalse(vm.CanDeleteSelectedThread, "A newly observed child must invalidate a prior empty check immediately.");
+        Assert.IsTrue(HasLinkedChildDeleteBlocker(vm.ThreadManagementDeleteUnavailableText));
     }
 
     [TestMethod]
@@ -1881,11 +2034,8 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         await bridge.PublishStateAsync(OwnerStatus("history-selection-race", 1, 1));
-        Task refresh = vm.RefreshCompleteLinkedForkIndexAsync(vm.CaptureOwnerSnapshot(), CancellationToken.None);
-#pragma warning disable VSTHRD003
-        await refresh;
-#pragma warning restore VSTHRD003
         vm.SelectedThread = new ThreadSummary { Id = "thread-delete-target", Preview = "Delete target" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
         await RunCommandAsync(vm.DeleteThreadCommand);
         Task delete = RunCommandAsync(vm.ConfirmThreadMutationCommand);
         await deleteStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -1897,6 +2047,15 @@ public sealed partial class ViewModelTests
 
         Assert.AreEqual("thread-other", vm.SelectedThread?.Id);
     }
+
+    private static bool HasLinkedChildDeleteBlocker(string text)
+        => text.Contains("linked child", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("子会話", StringComparison.Ordinal);
+
+    private static bool HasForkCheckFailureBlocker(string text)
+        => text.Contains("could not be verified", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("確認できない", StringComparison.Ordinal)
+            || text.Contains("確認できません", StringComparison.Ordinal);
 
     private static async Task WaitUntilAsync(Func<bool> predicate)
     {

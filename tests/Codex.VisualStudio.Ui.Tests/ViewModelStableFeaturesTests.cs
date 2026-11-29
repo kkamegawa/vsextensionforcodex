@@ -240,28 +240,14 @@ public sealed partial class ViewModelTests
     {
         var firstPage = new TaskCompletionSource<ThreadPage>(TaskCreationOptions.RunContinuationsAsynchronously);
         int raceListCalls = 0;
-        var setupArchivedListStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var bridge = new FakeWorkerBridge
         {
             ThreadListScopesResult = new ThreadListScopesResult { CurrentFolder = @"C:\repo" },
-            ListThreadsRequestHandler = (request, _) =>
-            {
-                if (request.Archived)
-                {
-                    setupArchivedListStarted.TrySetResult();
-                }
-
-                return Task.FromResult(new ThreadPage());
-            },
+            ListThreadsRequestHandler = (_, _) => Task.FromResult(new ThreadPage()),
         };
         using ChatViewModel vm = await CreateJoinedViewModelAsync(bridge);
         await RunCommandAsync(vm.ToggleHistoryCommand);
         await WaitForAsync(() => vm.ThreadListScopes.Count == 2);
-        await setupArchivedListStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        await vm.RefreshCompleteLinkedForkIndexAsync(vm.CaptureOwnerSnapshot(), CancellationToken.None);
-        vm.SelectedThread = new ThreadSummary { Id = "fork-index-ready-barrier" };
-        Assert.IsTrue(vm.CanDeleteSelectedThread, "The initial complete fork index must be ready before switching the list handler.");
-        vm.SelectedThread = null;
         bridge.ListThreadsRequestHandler = null;
         bridge.ListThreadsHandler = async (_, cancellationToken) => Interlocked.Increment(ref raceListCalls) == 1
             ? await firstPage.Task.WaitAsync(cancellationToken)

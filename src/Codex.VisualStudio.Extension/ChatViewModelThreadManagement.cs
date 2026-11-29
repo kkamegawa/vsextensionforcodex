@@ -3,7 +3,6 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.Serialization;
 using Codex.VisualStudio.Contracts;
-using ReentrantSemaphore = Microsoft.VisualStudio.Threading.ReentrantSemaphore;
 
 namespace Codex.VisualStudio.Extension;
 
@@ -14,7 +13,6 @@ public sealed partial class ChatViewModel
 
     internal long ThreadListScopeGeneration => Interlocked.Read(ref threadListScopeGeneration);
 
-    private static readonly bool[] ThreadArchiveStates = [false, true];
     private bool showArchivedThreads;
     private string historySearchText = string.Empty;
     private string? selectedThreadSectionId;
@@ -32,11 +30,13 @@ public sealed partial class ChatViewModel
     private IReadOnlyList<ThreadSearchHit> activeHistorySearchPartialHits = Array.Empty<ThreadSearchHit>();
     private readonly Dictionary<string, string> linkedForkParentByChildId = new(StringComparer.Ordinal);
     private readonly object linkedForkIndexStateGate = new();
-    private readonly ReentrantSemaphore linkedForkIndexRefreshGate = ExtensionConcurrency.CreateSemaphore();
-    private Dictionary<string, string?>? linkedForkIndexUpdatesDuringRefresh;
     private OwnerSnapshot? linkedForkIndexOwner;
     private OwnerSnapshot? threadManagementOwner;
-    private bool linkedForkIndexComplete;
+    private string? selectedDeleteForkCheckThreadId;
+    private bool? selectedDeleteForkCheckHasChildren;
+    private bool selectedDeleteForkCheckPending;
+    private bool selectedDeleteForkCheckFailed;
+    private long selectedDeleteForkCheckGeneration;
     private bool threadManagementOwnerDataRefreshPending;
     private OwnerSnapshot? pendingMutationOwner;
     private bool useThreadListTitleSearchFallback;
@@ -180,11 +180,12 @@ public sealed partial class ChatViewModel
         {
             lock (linkedForkIndexStateGate)
             {
-                EnsureLinkedForkIndexOwner();
+                EnsureLinkedForkStateOwner();
                 return SelectedThread is { } thread
                     && !IsThreadRunning(thread.Id)
-                    && linkedForkIndexComplete
-                    && !HasLinkedChildren(thread.Id)
+                    && string.Equals(selectedDeleteForkCheckThreadId, thread.Id, StringComparison.Ordinal)
+                    && (selectedDeleteForkCheckHasChildren == false || selectedDeleteForkCheckFailed)
+                    && !selectedDeleteForkCheckPending
                     && Status.State == WorkerConnectionState.Ready;
             }
         }
@@ -224,15 +225,24 @@ public sealed partial class ChatViewModel
 
             lock (linkedForkIndexStateGate)
             {
-                EnsureLinkedForkIndexOwner();
-                if (!linkedForkIndexComplete)
+                EnsureLinkedForkStateOwner();
+                if (!string.Equals(selectedDeleteForkCheckThreadId, thread.Id, StringComparison.Ordinal)
+                    || selectedDeleteForkCheckPending
+                    || selectedDeleteForkCheckHasChildren is null && !selectedDeleteForkCheckFailed)
                 {
                     return IsJapaneseUi
-                        ? "フォーク関係の確認が完了していないため、会話を削除できません。"
-                        : "The conversation cannot be deleted until linked-fork relationships are verified.";
+                        ? "選択した会話のフォーク関係を確認中のため、削除できません。"
+                        : "The selected conversation's linked conversations are being checked.";
                 }
 
-                if (linkedForkParentByChildId.Values.Contains(thread.Id, StringComparer.Ordinal))
+                if (selectedDeleteForkCheckFailed)
+                {
+                    return IsJapaneseUi
+                        ? "選択した会話のフォーク関係を確認できませんでした。削除を選ぶと確認を再試行します。"
+                        : "The selected conversation's linked conversations could not be verified. Choose Delete to retry the check; deletion remains blocked until it succeeds.";
+                }
+
+                if (selectedDeleteForkCheckHasChildren == true)
                 {
                     return IsJapaneseUi
                         ? "リンクされた子会話が残っている親会話は削除できません。"
@@ -245,7 +255,22 @@ public sealed partial class ChatViewModel
     }
 
     [DataMember]
-    public bool ShowThreadManagementDeleteUnavailable => SelectedThread is not null && !CanDeleteSelectedThread;
+    public bool ShowThreadManagementDeleteUnavailable
+        => SelectedThread is not null && (!CanDeleteSelectedThread || IsSelectedDeleteForkCheckFailed);
+
+    private bool IsSelectedDeleteForkCheckFailed
+    {
+        get
+        {
+            lock (linkedForkIndexStateGate)
+            {
+                EnsureLinkedForkStateOwner();
+                return SelectedThread is { } thread
+                    && string.Equals(selectedDeleteForkCheckThreadId, thread.Id, StringComparison.Ordinal)
+                    && selectedDeleteForkCheckFailed;
+            }
+        }
+    }
 
     [DataMember]
     public bool ShowThreadRevertControls => SelectedThread is not null && IsThreadJoined;
@@ -297,20 +322,12 @@ public sealed partial class ChatViewModel
     private bool IsThreadRunning(string threadId)
         => Status.TurnId is not null && string.Equals(Status.ThreadId, threadId, StringComparison.Ordinal);
 
-    private bool HasLinkedChildren(string threadId)
-    {
-        lock (linkedForkIndexStateGate)
-        {
-            EnsureLinkedForkIndexOwner();
-            return linkedForkParentByChildId.Values.Contains(threadId, StringComparer.Ordinal);
-        }
-    }
-
     internal void TrackLinkedForkRelationship(ThreadSummary thread)
     {
+        bool selectedParentHasChild = false;
         lock (linkedForkIndexStateGate)
         {
-            EnsureLinkedForkIndexOwner();
+            EnsureLinkedForkStateOwner();
             if (string.IsNullOrWhiteSpace(thread.LinkedParentThreadId))
             {
                 // A summary may omit its parent relationship. Only an explicit deletion
@@ -319,14 +336,178 @@ public sealed partial class ChatViewModel
             }
 
             linkedForkParentByChildId[thread.Id] = thread.LinkedParentThreadId;
-            if (linkedForkIndexUpdatesDuringRefresh is { } updates)
+            if (string.Equals(SelectedThread?.Id, thread.LinkedParentThreadId, StringComparison.Ordinal))
             {
-                updates[thread.Id] = thread.LinkedParentThreadId;
+                Interlocked.Increment(ref selectedDeleteForkCheckGeneration);
+                selectedDeleteForkCheckThreadId = thread.LinkedParentThreadId;
+                selectedDeleteForkCheckHasChildren = true;
+                selectedDeleteForkCheckPending = false;
+                selectedDeleteForkCheckFailed = false;
+                selectedParentHasChild = true;
             }
+        }
+
+        if (selectedParentHasChild)
+        {
+            NotifyThreadManagementCanExecuteChanged();
         }
     }
 
-    private void EnsureLinkedForkIndexOwner()
+    private void EnsureSelectedDeleteForkCheckStarted()
+    {
+        if (Status.State != WorkerConnectionState.Ready || SelectedThread is not { } thread)
+        {
+            return;
+        }
+
+        OwnerSnapshot owner = CaptureOwnerSnapshot();
+        lock (linkedForkIndexStateGate)
+        {
+            EnsureLinkedForkStateOwner();
+            if (string.Equals(selectedDeleteForkCheckThreadId, thread.Id, StringComparison.Ordinal)
+                && (selectedDeleteForkCheckPending
+                    || selectedDeleteForkCheckHasChildren is not null
+                    || selectedDeleteForkCheckFailed))
+            {
+                return;
+            }
+        }
+
+        _ = RefreshSelectedDeleteForkCheckAsync(owner, thread.Id, lifetime.Token);
+    }
+
+    private async Task<bool?> RefreshSelectedDeleteForkCheckAsync(
+        OwnerSnapshot owner,
+        string threadId,
+        CancellationToken cancellationToken)
+    {
+        long generation = Interlocked.Increment(ref selectedDeleteForkCheckGeneration);
+        bool started = false;
+        await OnUiAsync(() =>
+        {
+            if (generation != Interlocked.Read(ref selectedDeleteForkCheckGeneration)
+                || !IsCurrentOwner(owner)
+                || !string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            lock (linkedForkIndexStateGate)
+            {
+                selectedDeleteForkCheckThreadId = threadId;
+                selectedDeleteForkCheckHasChildren = null;
+                selectedDeleteForkCheckPending = true;
+                selectedDeleteForkCheckFailed = false;
+            }
+            started = true;
+            NotifyThreadManagementCanExecuteChanged();
+        }).ConfigureAwait(false);
+        if (!started)
+        {
+            return null;
+        }
+
+        bool? hasChildren = null;
+        bool failed = false;
+        try
+        {
+            hasChildren = await ReadSelectedThreadHasLinkedChildrenAsync(owner, threadId, generation, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception exception)
+        {
+            ExtensionDiagnostics.Write("Selected conversation linked-fork check failed", exception);
+            failed = true;
+        }
+
+        bool applied = false;
+        await OnUiAsync(() =>
+        {
+            if (!IsCurrentSelectedDeleteForkCheck(owner, threadId, generation))
+            {
+                return;
+            }
+
+            lock (linkedForkIndexStateGate)
+            {
+                selectedDeleteForkCheckThreadId = threadId;
+                selectedDeleteForkCheckHasChildren = hasChildren;
+                selectedDeleteForkCheckPending = false;
+                selectedDeleteForkCheckFailed = failed;
+            }
+            applied = true;
+            NotifyThreadManagementCanExecuteChanged();
+        }).ConfigureAwait(false);
+
+        return applied ? hasChildren : null;
+    }
+
+    private async Task<bool?> ReadSelectedThreadHasLinkedChildrenAsync(
+        OwnerSnapshot owner,
+        string threadId,
+        long generation,
+        CancellationToken cancellationToken)
+    {
+        var seenCursors = new HashSet<string>(StringComparer.Ordinal);
+        string? cursor = null;
+        for (int pageNumber = 0; pageNumber < 100; pageNumber++)
+        {
+            ForkThreadResult page = await bridge.ForkThreadAsync(StampOwner(new ForkThreadRequest
+            {
+                ThreadId = threadId,
+                ListLinkedForks = true,
+                Cursor = cursor,
+            }, owner), cancellationToken).ConfigureAwait(false);
+            if (!IsCurrentSelectedDeleteForkCheck(owner, threadId, generation))
+            {
+                return null;
+            }
+
+            if (!page.IsSupported)
+            {
+                throw new InvalidOperationException(page.UnavailableReason ?? "Linked-fork discovery is unavailable.");
+            }
+
+            if (page.RelatedThreads.Count > 0)
+            {
+                return true;
+            }
+
+            cursor = page.NextCursor;
+            if (string.IsNullOrWhiteSpace(cursor))
+            {
+                return false;
+            }
+
+            if (!seenCursors.Add(cursor) || pageNumber == 99)
+            {
+                throw new InvalidDataException("Linked-fork discovery did not terminate within its paging bounds.");
+            }
+        }
+
+        throw new InvalidDataException("Linked-fork discovery did not terminate within its paging bounds.");
+    }
+
+    private bool IsCurrentSelectedDeleteForkCheck(OwnerSnapshot owner, string threadId, long generation)
+    {
+        if (lifetime.IsCancellationRequested
+            || generation != Interlocked.Read(ref selectedDeleteForkCheckGeneration)
+            || !IsCurrentOwner(owner))
+        {
+            return false;
+        }
+
+        lock (linkedForkIndexStateGate)
+        {
+            return string.Equals(selectedDeleteForkCheckThreadId, threadId, StringComparison.Ordinal);
+        }
+    }
+
+    private void EnsureLinkedForkStateOwner()
     {
         lock (linkedForkIndexStateGate)
         {
@@ -337,241 +518,21 @@ public sealed partial class ChatViewModel
             }
 
             linkedForkParentByChildId.Clear();
-            linkedForkIndexUpdatesDuringRefresh = null;
-            linkedForkIndexComplete = false;
             linkedForkIndexOwner = owner;
+            Interlocked.Increment(ref selectedDeleteForkCheckGeneration);
+            selectedDeleteForkCheckThreadId = null;
+            selectedDeleteForkCheckHasChildren = null;
+            selectedDeleteForkCheckPending = false;
+            selectedDeleteForkCheckFailed = false;
         }
     }
 
-    internal async Task RefreshCompleteLinkedForkIndexAsync(OwnerSnapshot owner, CancellationToken cancellationToken)
-    {
-        try
-        {
-            await linkedForkIndexRefreshGate.ExecuteAsync(async () =>
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
-                bool indexComplete = false;
-                bool isCurrent = false;
-                bool includeAttachedThreads = false;
-                Dictionary<string, string?>? updatesForThisRefresh = null;
-                await OnUiAsync(() =>
-                {
-                    includeAttachedThreads = settings.ExperimentalApiEnabled
-                        && Status.FeatureTier != CodexFeatureTier.Unsupported;
-                    lock (linkedForkIndexStateGate)
-                    {
-                        EnsureLinkedForkIndexOwner();
-                        isCurrent = IsCurrentOwner(owner)
-                            && historyGeneration == Interlocked.Read(ref historyManagementGeneration);
-                        indexComplete = isCurrent && linkedForkIndexComplete;
-                        if (isCurrent && !indexComplete)
-                        {
-                            updatesForThisRefresh = new Dictionary<string, string?>(StringComparer.Ordinal);
-                            linkedForkIndexUpdatesDuringRefresh = updatesForThisRefresh;
-                        }
-                    }
-                }).ConfigureAwait(false);
-                if (!isCurrent || indexComplete)
-                {
-                    return;
-                }
-
-                var relationships = new Dictionary<string, string>(StringComparer.Ordinal);
-                var allThreadIds = new HashSet<string>(StringComparer.Ordinal);
-                try
-                {
-                    foreach (bool archived in ThreadArchiveStates)
-                    {
-                        var seenCursors = new HashSet<string>(StringComparer.Ordinal);
-                        string? cursor = null;
-                        for (int pageNumber = 0; pageNumber < 100; pageNumber++)
-                        {
-                            ThreadPage page = await bridge.ListThreadsAsync(StampOwner(new ListThreadsRequest
-                            {
-                                Cursor = cursor,
-                                Archived = archived,
-                                IncludeAttachedThreads = includeAttachedThreads,
-                            }, owner), cancellationToken).ConfigureAwait(false);
-                            if (!IsCurrentOwner(owner) || historyGeneration != Interlocked.Read(ref historyManagementGeneration) || !MatchesOwner(page, owner))
-                            {
-                                return;
-                            }
-
-                            foreach (ThreadSummary thread in page.Threads)
-                            {
-                                allThreadIds.Add(thread.Id);
-                                if (!string.IsNullOrWhiteSpace(thread.LinkedParentThreadId))
-                                {
-                                    relationships[thread.Id] = thread.LinkedParentThreadId;
-                                }
-                            }
-
-                            cursor = page.NextCursor;
-                            if (string.IsNullOrWhiteSpace(cursor))
-                            {
-                                break;
-                            }
-
-                            if (!seenCursors.Add(cursor) || pageNumber == 99)
-                            {
-                                throw new InvalidDataException("The complete thread list did not terminate within its paging bounds.");
-                            }
-                        }
-                    }
-
-                    if (!includeAttachedThreads)
-                    {
-                        await Parallel.ForEachAsync(
-                            allThreadIds,
-                            new ParallelOptions
-                            {
-                                MaxDegreeOfParallelism = 8,
-                                CancellationToken = cancellationToken,
-                            },
-                            async (parentThreadId, token) =>
-                            {
-                                var seenCursors = new HashSet<string>(StringComparer.Ordinal);
-                                var childrenForParent = new List<string>();
-                                string? cursor = null;
-                                for (int pageNumber = 0; pageNumber < 100; pageNumber++)
-                                {
-                                    ForkThreadResult page = await bridge.ForkThreadAsync(StampOwner(new ForkThreadRequest
-                                    {
-                                        ThreadId = parentThreadId,
-                                        ListLinkedForks = true,
-                                        Cursor = cursor,
-                                    }, owner), token).ConfigureAwait(false);
-                                    if (!IsCurrentOwner(owner)
-                                        || historyGeneration != Interlocked.Read(ref historyManagementGeneration))
-                                    {
-                                        return;
-                                    }
-
-                                    if (!page.IsSupported)
-                                    {
-                                        throw new InvalidDataException("The app-server did not support linked-fork discovery.");
-                                    }
-
-                                    foreach (ThreadSummary child in page.RelatedThreads)
-                                    {
-                                        child.LinkedParentThreadId = parentThreadId;
-                                        childrenForParent.Add(child.Id);
-                                    }
-
-                                    cursor = page.NextCursor;
-                                    if (string.IsNullOrWhiteSpace(cursor))
-                                    {
-                                        break;
-                                    }
-
-                                    if (!seenCursors.Add(cursor) || pageNumber == 99)
-                                    {
-                                        throw new InvalidDataException("Linked-fork discovery did not terminate within its paging bounds.");
-                                    }
-                                }
-
-                                lock (relationships)
-                                {
-                                    foreach (string childId in childrenForParent)
-                                    {
-                                        relationships[childId] = parentThreadId;
-                                    }
-                                }
-                            }).ConfigureAwait(false);
-                    }
-
-                    await OnUiAsync(() =>
-                    {
-                        lock (linkedForkIndexStateGate)
-                        {
-                            if (!IsCurrentOwner(owner) || historyGeneration != Interlocked.Read(ref historyManagementGeneration))
-                            {
-                                return;
-                            }
-
-                            linkedForkParentByChildId.Clear();
-                            foreach ((string childId, string parentId) in relationships)
-                            {
-                                linkedForkParentByChildId[childId] = parentId;
-                            }
-
-                            if (linkedForkIndexUpdatesDuringRefresh is { } updates)
-                            {
-                                foreach ((string childId, string? parentId) in updates)
-                                {
-                                    if (parentId is null)
-                                    {
-                                        linkedForkParentByChildId.Remove(childId);
-                                    }
-                                    else
-                                    {
-                                        linkedForkParentByChildId[childId] = parentId;
-                                    }
-                                }
-                            }
-
-                            linkedForkIndexUpdatesDuringRefresh = null;
-                            linkedForkIndexOwner = owner;
-                            linkedForkIndexComplete = true;
-                        }
-                        NotifyThreadManagementCanExecuteChanged();
-                    }).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                }
-                catch (Exception exception)
-                {
-                    ExtensionDiagnostics.Write($"Complete linked-fork index failed ({exception.GetType().Name}).");
-                    await OnUiAsync(() =>
-                    {
-                        lock (linkedForkIndexStateGate)
-                        {
-                            if (IsCurrentOwner(owner) && historyGeneration == Interlocked.Read(ref historyManagementGeneration))
-                            {
-                                linkedForkIndexUpdatesDuringRefresh = null;
-                                linkedForkIndexComplete = false;
-                                NotifyThreadManagementCanExecuteChanged();
-                            }
-                        }
-                    }).ConfigureAwait(false);
-                }
-                finally
-                {
-                    if (updatesForThisRefresh is not null)
-                    {
-                        await OnUiAsync(() =>
-                        {
-                            lock (linkedForkIndexStateGate)
-                            {
-                                if (ReferenceEquals(linkedForkIndexUpdatesDuringRefresh, updatesForThisRefresh))
-                                {
-                                    linkedForkIndexUpdatesDuringRefresh = null;
-                                    linkedForkIndexComplete = false;
-                                    NotifyThreadManagementCanExecuteChanged();
-                                }
-                            }
-                        }).ConfigureAwait(false);
-                    }
-                }
-            }, cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-    }
     private async Task RefreshManagedThreadListAsync()
     {
         CancelHistorySearchAndAdvanceGeneration();
         SelectedRevertTurnId = null;
         long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
         OwnerSnapshot owner = CaptureOwnerSnapshot();
-        await RefreshCompleteLinkedForkIndexAsync(owner, lifetime.Token).ConfigureAwait(false);
         if (lifetime.IsCancellationRequested
             || historyGeneration != Interlocked.Read(ref historyManagementGeneration)
             || !IsCurrentOwner(owner))
@@ -772,7 +733,6 @@ public sealed partial class ChatViewModel
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         try
         {
-            await RefreshCompleteLinkedForkIndexAsync(owner, cancellationToken).ConfigureAwait(false);
             if (cancellationToken.IsCancellationRequested
                 || requestGeneration != Interlocked.Read(ref historyManagementGeneration)
                 || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
@@ -1436,6 +1396,55 @@ public sealed partial class ChatViewModel
             return;
         }
 
+        if (mutation == "delete")
+        {
+            bool? hasLinkedChildren = await RefreshSelectedDeleteForkCheckAsync(owner, threadId, lifetime.Token)
+                .ConfigureAwait(false);
+            if (lifetime.IsCancellationRequested)
+            {
+                return;
+            }
+
+            bool selectionStillMatches = false;
+            await OnUiAsync(() => selectionStillMatches = SelectedThread?.Id == threadId).ConfigureAwait(false);
+            if (!IsCurrentOwner(owner) || !selectionStillMatches)
+            {
+                await CancelThreadMutationAsync().ConfigureAwait(false);
+                return;
+            }
+
+            if (hasLinkedChildren is null)
+            {
+                lock (linkedForkIndexStateGate)
+                {
+                    if (string.Equals(selectedDeleteForkCheckThreadId, threadId, StringComparison.Ordinal)
+                        && !selectedDeleteForkCheckPending
+                        && !selectedDeleteForkCheckFailed)
+                    {
+                        hasLinkedChildren = selectedDeleteForkCheckHasChildren;
+                    }
+                }
+            }
+
+            if (hasLinkedChildren != false)
+            {
+                await OnUiAsync(() =>
+                {
+                    historyManagementStatusText = hasLinkedChildren == true
+                        ? (IsJapaneseUi
+                            ? "リンクされた子会話が残っているため、親会話を削除できません。"
+                            : "The parent conversation cannot be deleted while linked child conversations remain.")
+                        : (IsJapaneseUi
+                            ? "選択した会話のフォーク関係を確認できないため、削除できません。"
+                            : "The selected conversation cannot be deleted because its linked conversations could not be verified.");
+                    OnPropertyChanged(nameof(ThreadManagementStatusText));
+                    OnPropertyChanged(nameof(HasThreadManagementStatus));
+                }).ConfigureAwait(false);
+                await CancelThreadMutationAsync().ConfigureAwait(false);
+                return;
+            }
+        }
+
         await CancelThreadMutationAsync().ConfigureAwait(false);
         var request = StampOwner(new ThreadMutationRequest
         {
@@ -1446,9 +1455,78 @@ public sealed partial class ChatViewModel
         ThreadMutationResult result;
         try
         {
-            result = mutation == "delete"
-                ? await bridge.DeleteThreadAsync(request, lifetime.Token).ConfigureAwait(false)
-                : await bridge.RevertThreadAsync(request, lifetime.Token).ConfigureAwait(false);
+            if (mutation == "delete")
+            {
+                Task<ThreadMutationResult>? deleteTask = null;
+                bool selectedStillCurrentAtDispatch;
+                bool hasChildrenAtDispatch;
+                bool checkPendingAtDispatch;
+                bool workerReadyAtDispatch;
+                bool threadRunningAtDispatch;
+                lock (linkedForkIndexStateGate)
+                {
+                    EnsureLinkedForkStateOwner();
+                    selectedStillCurrentAtDispatch = IsCurrentOwner(owner)
+                        && string.Equals(selectedDeleteForkCheckThreadId, threadId, StringComparison.Ordinal);
+                    hasChildrenAtDispatch = selectedDeleteForkCheckHasChildren == true;
+                    checkPendingAtDispatch = selectedDeleteForkCheckPending;
+                    workerReadyAtDispatch = Status.State == WorkerConnectionState.Ready;
+                    threadRunningAtDispatch = IsThreadRunning(threadId);
+                    bool checkStillProvesNoChildren = selectedStillCurrentAtDispatch
+                        && selectedDeleteForkCheckHasChildren == false
+                        && !selectedDeleteForkCheckPending
+                        && !selectedDeleteForkCheckFailed
+                        && workerReadyAtDispatch
+                        && !threadRunningAtDispatch;
+                    if (checkStillProvesNoChildren)
+                    {
+                        // Start the RPC before releasing the relationship lock so a child
+                        // discovered locally cannot slip between this check and dispatch.
+                        deleteTask = bridge.DeleteThreadAsync(request, lifetime.Token);
+                    }
+                }
+
+                if (deleteTask is null)
+                {
+                    if (!selectedStillCurrentAtDispatch || !IsCurrentOwner(owner))
+                    {
+                        return;
+                    }
+
+                    await OnUiAsync(() =>
+                    {
+                        if (!IsCurrentOwner(owner) || SelectedThread?.Id != threadId)
+                        {
+                            return;
+                        }
+
+                        historyManagementStatusText = !workerReadyAtDispatch
+                            ? (IsJapaneseUi
+                                ? "アプリサーバーがReady状態ではないため、会話を削除できません。"
+                                : "The conversation cannot be deleted while the app server is not ready.")
+                            : threadRunningAtDispatch
+                                ? (IsJapaneseUi
+                                    ? "この会話のターン実行中は削除できません。"
+                                    : "This conversation cannot be deleted while a turn is running.")
+                                : hasChildrenAtDispatch
+                                    ? (IsJapaneseUi
+                                        ? "リンクされた子会話が残っているため、親会話を削除できません。"
+                                        : "The parent conversation cannot be deleted while linked child conversations remain.")
+                                    : (IsJapaneseUi
+                                        ? "選択した会話のフォーク関係を確認できないため、削除できません。"
+                                        : "The selected conversation cannot be deleted because its linked conversations could not be verified.");
+                        OnPropertyChanged(nameof(ThreadManagementStatusText));
+                        OnPropertyChanged(nameof(HasThreadManagementStatus));
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                result = await deleteTask.ConfigureAwait(false);
+            }
+            else
+            {
+                result = await bridge.RevertThreadAsync(request, lifetime.Token).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
@@ -1520,6 +1598,7 @@ public sealed partial class ChatViewModel
 
     private void NotifyThreadManagementCanExecuteChanged()
     {
+        EnsureSelectedDeleteForkCheckStarted();
         ArchiveThreadCommand.RaiseCanExecuteChanged();
         DeleteThreadCommand.RaiseCanExecuteChanged();
         RevertThreadCommand.RaiseCanExecuteChanged();
@@ -1535,13 +1614,20 @@ public sealed partial class ChatViewModel
 
     private void OnThreadManagementHistoryOpened()
     {
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
         _ = LoadThreadSectionsAsync();
-        _ = RefreshCompleteLinkedForkIndexAsync(owner, lifetime.Token);
     }
 
     private void OnManagedSelectedThreadChanged()
     {
+        Interlocked.Increment(ref selectedDeleteForkCheckGeneration);
+        lock (linkedForkIndexStateGate)
+        {
+            selectedDeleteForkCheckThreadId = SelectedThread?.Id;
+            selectedDeleteForkCheckHasChildren = null;
+            selectedDeleteForkCheckPending = false;
+            selectedDeleteForkCheckFailed = false;
+        }
+
         if (SelectedThread is { } selected)
         {
             TrackLinkedForkRelationship(selected);
@@ -1565,7 +1651,7 @@ public sealed partial class ChatViewModel
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         if (threadManagementOwner is OwnerSnapshot previous && previous == owner)
         {
-            EnsureLinkedForkIndexOwner();
+            EnsureLinkedForkStateOwner();
             return false;
         }
 
@@ -1573,7 +1659,7 @@ public sealed partial class ChatViewModel
         threadManagementOwnerDataRefreshPending = true;
         CancelHistorySearchAndAdvanceGeneration();
         useThreadListTitleSearchFallback = false;
-        EnsureLinkedForkIndexOwner();
+        EnsureLinkedForkStateOwner();
         lock (threadHistoryStateGate)
         {
             accumulatedHistorySearchHits.Clear();
@@ -1615,12 +1701,7 @@ public sealed partial class ChatViewModel
 
     private async Task RefreshThreadManagementOwnerDataAsync()
     {
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
         await LoadThreadSectionsAsync().ConfigureAwait(false);
-        if (IsCurrentOwner(owner))
-        {
-            await RefreshCompleteLinkedForkIndexAsync(owner, lifetime.Token).ConfigureAwait(false);
-        }
     }
 
     private async Task OnThreadHistoryChangedAsync(WorkerNotification<ThreadHistoryChangedEvent> notification)
@@ -1637,6 +1718,8 @@ public sealed partial class ChatViewModel
         bool refreshHistory = false;
         bool refreshSections = false;
         bool replaceSelectedTranscript = false;
+        bool refreshSelectedDeleteForkCheck = false;
+        string? selectedThreadIdAfterChange = null;
         ThreadSummary? selectedTranscriptForReplacement = null;
         await OnUiAsync(() =>
         {
@@ -1647,7 +1730,7 @@ public sealed partial class ChatViewModel
 
             lock (linkedForkIndexStateGate)
             {
-                EnsureLinkedForkIndexOwner();
+                EnsureLinkedForkStateOwner();
             }
             refreshSections = IsHistoryOpen && change.ChangeKind == "thread/section/changed";
             bool removedLinkedChild;
@@ -1655,11 +1738,6 @@ public sealed partial class ChatViewModel
             {
                 removedLinkedChild = change.ChangeKind == "thread/deleted"
                     && linkedForkParentByChildId.Remove(change.ThreadId);
-                if (change.ChangeKind == "thread/deleted" && linkedForkIndexUpdatesDuringRefresh is { } updates)
-                {
-                    updates[change.ThreadId] = null;
-                    removedLinkedChild = true;
-                }
             }
             if (removedLinkedChild)
             {
@@ -1689,6 +1767,15 @@ public sealed partial class ChatViewModel
             {
                 affectsForkIndex = linkedForkParentByChildId.ContainsKey(change.ThreadId)
                     || linkedForkParentByChildId.Values.Contains(change.ThreadId, StringComparer.Ordinal);
+                selectedThreadIdAfterChange = SelectedThread?.Id;
+                refreshSelectedDeleteForkCheck = change.ChangeKind == "thread/deleted"
+                    && selectedThreadIdAfterChange is not null
+                    && string.Equals(selectedDeleteForkCheckThreadId, selectedThreadIdAfterChange, StringComparison.Ordinal)
+                    && (selectedDeleteForkCheckPending || selectedDeleteForkCheckHasChildren == true);
+                if (refreshSelectedDeleteForkCheck)
+                {
+                    Interlocked.Increment(ref selectedDeleteForkCheckGeneration);
+                }
             }
             bool membershipChange = change.ChangeKind is "thread/archived" or "thread/unarchived" or "thread/section/changed";
             bool affectsDisplayedHistory = Threads.Any(thread => thread.Id == change.ThreadId)
@@ -1697,6 +1784,13 @@ public sealed partial class ChatViewModel
             refreshHistory = IsHistoryOpen
                 && (removedLinkedChild || membershipChange || affectsDisplayedHistory);
         }).ConfigureAwait(false);
+
+        if (refreshSelectedDeleteForkCheck
+            && selectedThreadIdAfterChange is { } selectedThreadId
+            && !string.Equals(selectedThreadId, change.ThreadId, StringComparison.Ordinal))
+        {
+            _ = RefreshSelectedDeleteForkCheckAsync(owner, selectedThreadId, lifetime.Token);
+        }
 
         if (refreshSections)
         {
