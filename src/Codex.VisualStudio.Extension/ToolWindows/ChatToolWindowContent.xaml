@@ -6,7 +6,7 @@
        VS's WPF process; the XAML is embedded raw (not compiled to BAML) for this purpose.
        'styles' -> VsResourceKeys/VsBrushes, 'colors' -> EnvironmentColors. All colors use
        DynamicResource so they react live to theme changes. The layout mirrors the GitHub
-       Copilot Chat panel: a slim icon toolbar, a thread-history flyout (Popup), a centered
+       Copilot Chat panel: a slim icon toolbar, an in-tree thread-history panel, a centered
        welcome state with suggestion chips, and a rounded composer with mode/model pickers.
        Custom value converters cannot be used here (they would not resolve inside VS's WPF
        process), so the view model exposes pre-computed bool flags for BooleanToVisibility. -->
@@ -20,6 +20,9 @@
         <Style.Triggers>
           <DataTrigger Binding="{Binding IsVisible, ElementName=TranscriptSearchInput}" Value="True">
             <Setter Property="FocusManager.FocusedElement" Value="{Binding ElementName=TranscriptSearchInput}" />
+          </DataTrigger>
+          <DataTrigger Binding="{Binding IsHistoryOpen}" Value="True">
+            <Setter Property="FocusManager.FocusedElement" Value="{Binding ElementName=HistorySearchInput}" />
           </DataTrigger>
         </Style.Triggers>
       </Style>
@@ -964,350 +967,11 @@
             </Popup>
           </Grid>
 
-          <!-- Thread-history flyout. The Popup's PlacementTarget defaults to its parent grid
-               (which wraps the history button), so it anchors directly beneath the icon. -->
-          <Grid>
-            <Button Content="&#xE81C;" ToolTip="Thread history"
-                    Command="{Binding ToggleHistoryCommand}"
-                    Style="{StaticResource IconButtonStyle}" />
-            <Popup IsOpen="{Binding IsHistoryOpen, Mode=TwoWay}"
-                   StaysOpen="True"
-                   Placement="Bottom"
-                   VerticalOffset="2"
-                   AllowsTransparency="True"
-                   PopupAnimation="Fade">
-              <Border Width="340" MaxHeight="560" CornerRadius="6" BorderThickness="1"
-                      Focusable="True"
-                      KeyboardNavigation.TabNavigation="Cycle"
-                      Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
-                      BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}">
-                <Border.InputBindings>
-                  <KeyBinding Key="Escape" Command="{Binding CloseHistoryCommand}" />
-                </Border.InputBindings>
-                <DockPanel Margin="6">
-                  <ComboBox DockPanel.Dock="Top" Margin="0,0,0,6"
-                            ItemsSource="{Binding ThreadListScopes}"
-                            DisplayMemberPath="DisplayText"
-                            SelectedValuePath="Id"
-                            SelectedValue="{Binding SelectedThreadListScopeId, Mode=TwoWay}"
-                            ToolTip="{Binding ThreadListScopeToolTipText}"
-                            AutomationProperties.Name="{Binding ThreadListScopeAutomationName}"
-                            AutomationProperties.HelpText="{Binding ThreadListScopeHelpText}" />
-                  <CheckBox DockPanel.Dock="Top" Margin="2,0,2,6"
-                            Content="{Binding ArchivedToggleText}"
-                            IsChecked="{Binding ShowArchivedThreads, Mode=TwoWay}"
-                            AutomationProperties.Name="{Binding ArchivedToggleAutomationName}" />
-                  <ComboBox DockPanel.Dock="Top" Margin="0,0,0,6"
-                            ItemsSource="{Binding ThreadSections}"
-                            DisplayMemberPath="Name"
-                            SelectedValuePath="Id"
-                            SelectedValue="{Binding SelectedThreadSectionId, Mode=TwoWay}"
-                            ToolTip="{Binding SectionFilterToolTipText}"
-                            AutomationProperties.Name="{Binding ThreadSectionsAutomationName}" />
-                  <DockPanel DockPanel.Dock="Top" Margin="0,0,0,6">
-                    <Button DockPanel.Dock="Right" Margin="4,0,0,0" Content="{Binding HistorySearchButtonText}"
-                            Command="{Binding SearchHistoryCommand}"
-                            Style="{StaticResource SmallRoundButtonStyle}"
-                            AutomationProperties.Name="{Binding HistorySearchButtonAutomationName}" />
-                    <TextBox Text="{Binding HistorySearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                             ToolTip="{Binding HistorySearchToolTipText}"
-                             AutomationProperties.Name="{Binding HistorySearchAutomationName}" />
-                  </DockPanel>
-                  <Button DockPanel.Dock="Top" Margin="0,0,0,6" HorizontalAlignment="Right"
-                          Content="Close history"
-                          Command="{Binding CloseHistoryCommand}"
-                          AutomationProperties.Name="Close conversation history"
-                          Style="{StaticResource SmallRoundButtonStyle}" />
-                  <StackPanel DockPanel.Dock="Top" Margin="0,0,0,6"
-                              Visibility="{Binding IsLinkedForkFeatureAvailable, Converter={StaticResource BoolToVis}}">
-                    <TextBlock Margin="2,2" FontWeight="SemiBold" Text="Related conversations" />
-                    <WrapPanel>
-                      <Button Margin="0,0,4,4" Content="Create linked fork"
-                              Command="{Binding CreateLinkedForkCommand}"
-                              Style="{StaticResource SmallRoundButtonStyle}"
-                              AutomationProperties.Name="Create linked fork from selected conversation"
-                              AutomationProperties.HelpText="Creates a persistent child conversation with its own history." />
-                      <Button Margin="0,0,4,4" Content="Show related"
-                              Command="{Binding LoadRelatedConversationsCommand}"
-                              Style="{StaticResource SmallRoundButtonStyle}"
-                              AutomationProperties.Name="Show linked conversations" />
-                      <Button Margin="0,0,4,4" Content="Return to parent"
-                              Command="{Binding ReturnToLinkedParentCommand}"
-                              Style="{StaticResource SmallRoundButtonStyle}"
-                              AutomationProperties.Name="Return to parent conversation" />
-                      <Button Margin="0,0,4,4" Content="Load more related"
-                              Command="{Binding LoadMoreRelatedConversationsCommand}"
-                              Visibility="{Binding HasMoreRelatedConversations, Converter={StaticResource BoolToVis}}"
-                              Style="{StaticResource SmallRoundButtonStyle}"
-                              AutomationProperties.Name="Load more linked conversations" />
-                    </WrapPanel>
-                    <ItemsControl MaxHeight="120" ItemsSource="{Binding RelatedConversations}"
-                                  Visibility="{Binding HasRelatedConversations, Converter={StaticResource BoolToVis}}"
-                                  AutomationProperties.Name="Related conversations">
-                      <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                          <Button Margin="2,1" HorizontalContentAlignment="Left"
-                                  Content="{Binding Preview}"
-                                  Command="{Binding NavigateCommand}"
-                                  Style="{StaticResource SmallRoundButtonStyle}"
-                                  AutomationProperties.Name="{Binding Preview}" />
-                        </DataTemplate>
-                      </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                    <TextBlock Margin="2,2" Text="{Binding LinkedForkStatusText}"
-                               TextWrapping="Wrap"
-                               AutomationProperties.LiveSetting="Polite" />
-                  </StackPanel>
-                  <StackPanel DockPanel.Dock="Bottom" Margin="0,6,0,0">
-                    <TextBlock Margin="2,4" Text="{Binding HistoryStatusText}" TextWrapping="Wrap"
-                               Visibility="{Binding HasHistoryNotice, Converter={StaticResource BoolToVis}}"
-                               AutomationProperties.LiveSetting="Polite" />
-                    <TextBlock Margin="2,4" Text="{Binding ThreadManagementStatusText}" TextWrapping="Wrap"
-                               Visibility="{Binding HasThreadManagementStatus, Converter={StaticResource BoolToVis}}"
-                               AutomationProperties.LiveSetting="Polite" />
-                    <Border Margin="2,4" Padding="6" BorderThickness="1" Focusable="True"
-                            FocusManager.IsFocusScope="True"
-                            FocusManager.FocusedElement="{Binding ElementName=CancelThreadMutationButton}"
-                            BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
-                            Visibility="{Binding IsThreadMutationConfirmationOpen, Converter={StaticResource BoolToVis}}">
-                      <Border.InputBindings>
-                        <KeyBinding Key="Escape" Command="{Binding CancelThreadMutationCommand}" />
-                      </Border.InputBindings>
-                      <StackPanel>
-                        <TextBlock FontWeight="SemiBold" Text="{Binding ThreadMutationConfirmHeading}" />
-                        <TextBlock Margin="0,4,0,0" Text="{Binding ThreadMutationConfirmationText}"
-                                   TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
-                        <WrapPanel Margin="0,6,0,0" HorizontalAlignment="Right">
-                          <Button x:Name="ConfirmThreadMutationButton" Margin="0,0,4,0" Content="{Binding ThreadMutationConfirmButtonText}"
-                                  Command="{Binding ConfirmThreadMutationCommand}"
-                                  Style="{StaticResource SmallRoundButtonStyle}"
-                                  AutomationProperties.Name="{Binding ThreadMutationConfirmAutomationName}" />
-                          <Button x:Name="CancelThreadMutationButton" IsCancel="True" Content="{Binding ThreadMutationCancelButtonText}"
-                                  Command="{Binding CancelThreadMutationCommand}"
-                                  Style="{StaticResource SmallRoundButtonStyle}"
-                                  AutomationProperties.Name="{Binding ThreadMutationCancelAutomationName}" />
-                        </WrapPanel>
-                      </StackPanel>
-                    </Border>
-                    <TextBlock Margin="2,4" Text="{Binding ConversationTextStatusText}" TextWrapping="Wrap"
-                               Visibility="{Binding HasConversationTextStatus, Converter={StaticResource BoolToVis}}"
-                               AutomationProperties.LiveSetting="Polite" />
-                    <TextBlock Margin="2,2,2,4" Opacity="0.75"
-                               Text="Unread markers and read-state controls are available on a compatible App Server with Experimental API enabled. New replies stay unread until you mark them read."
-                               TextWrapping="Wrap"
-                               Visibility="{Binding ShowReadStateExperimentalNotice, Converter={StaticResource BoolToVis}}"
-                               AutomationProperties.Name="Experimental read-state availability"
-                               AutomationProperties.LiveSetting="Polite" />
-                    <TextBlock Margin="2,0,2,4" Opacity="0.75" Text="{Binding HistoryTurnSummaryText}"
-                               Visibility="{Binding IsHistoryOnly, Converter={StaticResource BoolToVis}}" />
-                    <WrapPanel Margin="2,0,2,4">
-                      <Button Margin="0,0,4,4" Content="{Binding ThreadArchiveActionText}"
-                              Command="{Binding ArchiveThreadCommand}"
-                              Visibility="{Binding HasSelectedThread, Converter={StaticResource BoolToVis}}"
-                              Style="{StaticResource SmallRoundButtonStyle}"
-                              AutomationProperties.Name="{Binding ThreadArchiveAutomationName}" />
-                      <Button Margin="0,0,4,4" Content="{Binding ThreadDeleteButtonText}"
-                              Command="{Binding DeleteThreadCommand}"
-                              Visibility="{Binding HasSelectedThread, Converter={StaticResource BoolToVis}}"
-                              Style="{StaticResource SmallRoundButtonStyle}"
-                              AutomationProperties.Name="{Binding ThreadDeleteAutomationName}" />
-                      <TextBlock Margin="0,0,4,4" Text="{Binding ThreadManagementDeleteUnavailableText}"
-                                 Visibility="{Binding ShowThreadManagementDeleteUnavailable, Converter={StaticResource BoolToVis}}"
-                                 TextWrapping="Wrap" />
-                    </WrapPanel>
-                    <DockPanel Margin="2,0,2,4" LastChildFill="False"
-                               Visibility="{Binding ShowThreadRevertControls, Converter={StaticResource BoolToVis}}">
-                      <ComboBox Width="180" Margin="0,0,4,4"
-                                ItemsSource="{Binding ThreadTurns}"
-                                DisplayMemberPath="DisplayLabel"
-                                SelectedValuePath="Id"
-                                SelectedValue="{Binding SelectedRevertTurnId, Mode=TwoWay}"
-                                ToolTip="{Binding ThreadRevertTurnSelectorToolTip}"
-                                AutomationProperties.Name="{Binding ThreadRevertTurnSelectorAutomationName}" />
-                      <Button Margin="0,0,4,4" Content="{Binding ThreadRevertButtonText}"
-                              Command="{Binding RevertThreadCommand}"
-                              Style="{StaticResource SmallRoundButtonStyle}"
-                              AutomationProperties.Name="{Binding ThreadRevertButtonAutomationName}" />
-                    </DockPanel>
-                    <StackPanel Margin="2,0,2,4"
-                                Visibility="{Binding ShowSelectedThreadReadState, Converter={StaticResource BoolToVis}}">
-                      <TextBlock Text="{Binding SelectedThreadReadStateText}"
-                                 AutomationProperties.LiveSetting="Polite" />
-                      <TextBlock Text="{Binding ThreadReadStateStatusText}"
-                                 TextWrapping="Wrap"
-                                 AutomationProperties.LiveSetting="Polite" />
-                      <WrapPanel Margin="0,3,0,0">
-                        <Button Margin="0,0,4,4" Content="Mark as read"
-                                Command="{Binding MarkSelectedThreadReadCommand}"
-                                Visibility="{Binding CanMarkSelectedThreadRead, Converter={StaticResource BoolToVis}}"
-                                AutomationProperties.Name="Mark selected conversation as read"
-                                AutomationProperties.HelpText="Marks the selected conversation as read using its current server revision."
-                                Style="{StaticResource SmallRoundButtonStyle}" />
-                        <Button Margin="0,0,4,4" Content="Mark as unread"
-                                Command="{Binding MarkSelectedThreadUnreadCommand}"
-                                Visibility="{Binding CanMarkSelectedThreadUnread, Converter={StaticResource BoolToVis}}"
-                                AutomationProperties.Name="Mark selected conversation as unread"
-                                AutomationProperties.HelpText="Marks the selected conversation as unread using its current server revision."
-                                Style="{StaticResource SmallRoundButtonStyle}" />
-                      </WrapPanel>
-                    </StackPanel>
-                    <WrapPanel>
-                      <Button Margin="0,0,4,4" Content="Join conversation"
-                              Command="{Binding JoinThreadCommand}"
-                              Visibility="{Binding IsHistoryOnly, Converter={StaticResource BoolToVis}}"
-                              Style="{StaticResource SmallRoundButtonStyle}"
-                              AutomationProperties.Name="Join selected conversation" />
-                      <Grid Margin="0,0,4,4"
-                            Visibility="{Binding IsConversationMemoryFeatureAvailable, Converter={StaticResource BoolToVis}}">
-                        <Button Content="This conversation's memory"
-                                Command="{Binding ReadConversationMemoryCommand}"
-                                Style="{StaticResource SmallRoundButtonStyle}"
-                                AutomationProperties.Name="Read this conversation's memory"
-                                AutomationProperties.HelpText="Reads and displays the selected joined conversation's memory summary." />
-                        <Popup IsOpen="{Binding IsConversationMemoryOpen, Mode=TwoWay}"
-                               StaysOpen="False"
-                               Placement="Bottom"
-                               VerticalOffset="2"
-                               AllowsTransparency="True"
-                               PopupAnimation="Fade">
-                          <Border Width="340" MaxHeight="460" CornerRadius="6" BorderThickness="1"
-                                  Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
-                                  BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}">
-                            <StackPanel Margin="8">
-                              <TextBlock Text="This conversation's memory"
-                                         FontWeight="SemiBold"
-                                         Margin="2,0,2,6" />
-                              <TextBlock Text="{Binding ConversationMemoryStatusText}"
-                                         TextWrapping="Wrap"
-                                         AutomationProperties.LiveSetting="Polite" />
-                              <TextBox Text="{Binding ConversationMemoryText, Mode=OneWay}"
-                                       IsReadOnly="True"
-                                       TextWrapping="Wrap"
-                                       VerticalScrollBarVisibility="Auto"
-                                       MaxHeight="350"
-                                       Visibility="{Binding HasConversationMemoryText, Converter={StaticResource BoolToVis}}"
-                                       AutomationProperties.Name="Conversation memory summary"
-                                       AutomationProperties.HelpText="Read-only memory summary for the joined conversation." />
-                              <Button Content="Close"
-                                      HorizontalAlignment="Right"
-                                      Margin="0,8,0,0"
-                                      Command="{Binding CloseConversationMemoryCommand}"
-                                      Style="{StaticResource SmallRoundButtonStyle}"
-                                      AutomationProperties.Name="Close conversation memory" />
-                            </StackPanel>
-                          </Border>
-                        </Popup>
-                      </Grid>
-                      <Button Margin="0,0,4,4" Content="Open conversation text"
-                              Command="{Binding OpenConversationTextCommand}"
-                              Style="{StaticResource SmallRoundButtonStyle}"
-                              AutomationProperties.Name="Open conversation text"
-                              AutomationProperties.HelpText="Opens a fixed copy of the whole conversation in a read-only editor tab." />
-                      <Button Margin="0,0,4,4" Content="Cancel"
-                              Command="{Binding CancelConversationTextCommand}"
-                              Visibility="{Binding IsConversationTextLoading, Converter={StaticResource BoolToVis}}"
-                              Style="{StaticResource SmallRoundButtonStyle}"
-                              AutomationProperties.Name="Cancel opening conversation text" />
-                      <Button Margin="0,0,4,4" Content="Load older"
-                              Command="{Binding LoadOlderHistoryCommand}"
-                              Style="{StaticResource SmallRoundButtonStyle}" />
-                      <Button Margin="0,0,4,4" Content="Refresh history"
-                              Command="{Binding RefreshHistoryCommand}"
-                              Visibility="{Binding IsHistoryStale, Converter={StaticResource BoolToVis}}"
-                              Style="{StaticResource SmallRoundButtonStyle}" />
-                      <Button Margin="0,0,4,4" Content="Refresh attachments"
-                              Command="{Binding RefreshAttachmentsCommand}"
-                              Style="{StaticResource SmallRoundButtonStyle}" />
-                      <Button Margin="0,0,4,4" Content="Load more conversations"
-                              Command="{Binding LoadMoreCommand}"
-                              Style="{StaticResource SmallRoundButtonStyle}" />
-                    </WrapPanel>
-                    <ItemsControl MaxHeight="130" ItemsSource="{Binding ThreadAttachments}"
-                                  AutomationProperties.Name="Conversation attachment metadata">
-                      <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                          <StackPanel Margin="2,3">
-                            <TextBlock FontWeight="SemiBold" Text="{Binding DisplayText}" TextWrapping="Wrap" />
-                            <TextBlock Opacity="0.75" FontSize="10" Text="{Binding StatusText}" TextWrapping="Wrap" />
-                            <WrapPanel Margin="0,3,0,0">
-                              <Button Content="Preview" Command="{Binding FileActions.PreviewCommand}" Visibility="{Binding FileActions.CanPreview, Converter={StaticResource BoolToVis}}" Style="{StaticResource SmallRoundButtonStyle}" AutomationProperties.Name="Preview saved attachment" />
-                              <Button Margin="4,0,0,0" Content="Open in Visual Studio" Command="{Binding FileActions.OpenCommand}" Visibility="{Binding FileActions.CanOpen, Converter={StaticResource BoolToVis}}" Style="{StaticResource SmallRoundButtonStyle}" AutomationProperties.Name="Open saved attachment in Visual Studio" />
-                              <Button Margin="4,0,0,0" Content="Reveal" Command="{Binding FileActions.RevealCommand}" Visibility="{Binding FileActions.CanReveal, Converter={StaticResource BoolToVis}}" Style="{StaticResource SmallRoundButtonStyle}" AutomationProperties.Name="Reveal saved attachment" />
-                            </WrapPanel>
-                            <ContentControl Content="{Binding FileActions.PreviewFragment}" Visibility="{Binding FileActions.HasPreview, Converter={StaticResource BoolToVis}}" AutomationProperties.Name="Verified saved attachment preview" />
-                            <TextBlock Text="{Binding FileActions.ActionStatusText}" TextWrapping="Wrap" Visibility="{Binding FileActions.HasActionStatus, Converter={StaticResource BoolToVis}}" AutomationProperties.LiveSetting="Polite" />
-                            <WrapPanel Margin="0,3,0,0">
-                              <Button Content="Remove saved attachment" Command="{Binding RemoveCommand}"
-                                      Visibility="{Binding CanRemove, Converter={StaticResource BoolToVis}}"
-                                      Style="{StaticResource SmallRoundButtonStyle}" />
-                              <StackPanel Margin="6,0,0,0" Orientation="Horizontal"
-                                          Visibility="{Binding IsRemovalConfirmationOpen, Converter={StaticResource BoolToVis}}">
-                                <TextBlock VerticalAlignment="Center" Text="Remove metadata from this conversation?" TextWrapping="Wrap" />
-                                <Button Margin="6,0,0,0" Content="Confirm" Command="{Binding ConfirmRemoveCommand}"
-                                        Style="{StaticResource SmallRoundButtonStyle}" />
-                                <Button Margin="4,0,0,0" Content="Cancel" Command="{Binding CancelRemoveCommand}"
-                                        Style="{StaticResource SmallRoundButtonStyle}" />
-                              </StackPanel>
-                            </WrapPanel>
-                          </StackPanel>
-                        </DataTemplate>
-                      </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                    <TextBlock Margin="2,2" Opacity="0.75" FontSize="10"
-                               Text="{Binding ThreadAttachmentsStatusText}"
-                               TextWrapping="Wrap"
-                               AutomationProperties.LiveSetting="Polite" />
-                  </StackPanel>
-                  <ListBox Background="Transparent"
-                           BorderThickness="0"
-                           Foreground="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowTextBrushKey}}"
-                           ItemsSource="{Binding ThreadRows}"
-                           SelectedItem="{Binding SelectedThreadRow, Mode=TwoWay}"
-                           ItemContainerStyle="{StaticResource SelectableRowStyle}"
-                           ScrollViewer.CanContentScroll="True"
-                           VirtualizingPanel.IsVirtualizing="True">
-                    <ListBox.ItemTemplate>
-                      <DataTemplate>
-                        <StackPanel AutomationProperties.Name="{Binding AccessibilityName}">
-                          <Grid>
-                            <Grid.ColumnDefinitions>
-                              <ColumnDefinition Width="*" />
-                              <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Grid.Column="0" FontWeight="SemiBold"
-                                       Style="{StaticResource SelectableContentTextStyle}"
-                                       Text="{Binding Preview}"
-                                       TextTrimming="CharacterEllipsis" />
-                            <TextBlock Grid.Column="1" Margin="8,0,0,0" FontWeight="SemiBold"
-                                       Style="{StaticResource SelectableContentTextStyle}"
-                                       Text="{Binding ReadStateBadgeText}"
-                                       Visibility="{Binding IsUnread, Converter={StaticResource BoolToVis}}"
-                                       AutomationProperties.Name="Unread conversation" />
-                          </Grid>
-                          <TextBlock Opacity="0.65"
-                                     FontSize="10"
-                                     Style="{StaticResource SelectableContentTextStyle}"
-                                     Text="{Binding Cwd}"
-                                     TextTrimming="CharacterEllipsis" />
-                          <TextBlock Margin="0,2,0,0" Opacity="0.8" FontSize="10"
-                                     Style="{StaticResource SelectableContentTextStyle}"
-                                     Text="{Binding SectionName}"
-                                     TextTrimming="CharacterEllipsis"
-                                     Visibility="{Binding HasSectionName, Converter={StaticResource BoolToVis}}" />
-                          <TextBlock Margin="0,2,0,0" Opacity="0.85" FontSize="10"
-                                     Style="{StaticResource SelectableContentTextStyle}"
-                                     Text="{Binding SearchSnippet}"
-                                     TextWrapping="Wrap"
-                                     Visibility="{Binding HasSearchSnippet, Converter={StaticResource BoolToVis}}" />
-                        </StackPanel>
-                      </DataTemplate>
-                    </ListBox.ItemTemplate>
-                  </ListBox>
-                </DockPanel>
-              </Border>
-            </Popup>
-          </Grid>
-
+          <!-- Opens the history surface inside the conversation viewport. -->
+          <Button Content="&#xE81C;" ToolTip="{Binding HistoryHeaderText}"
+                  Command="{Binding ToggleHistoryCommand}"
+                  AutomationProperties.Name="{Binding HistoryHeaderText}"
+                  Style="{StaticResource IconButtonStyle}" />
           <Button Content="&#xE721;" ToolTip="Search conversation" Margin="2,0,0,0"
                   AutomationProperties.Name="Search conversation"
                   Command="{Binding OpenTranscriptSearchCommand}"
@@ -2251,6 +1915,384 @@
           </DataTemplate>
         </ListBox.ItemTemplate>
       </ListBox>
+        <!-- The history surface stays in the conversation viewport so it remains owned and clipped by the Visual Studio tool window. -->
+        <Grid Grid.Row="1" Panel.ZIndex="20" Margin="8" ClipToBounds="True"
+              Visibility="{Binding IsHistoryOpen, Converter={StaticResource BoolToVis}}">
+          <Border CornerRadius="6" BorderThickness="1" Focusable="True"
+                  KeyboardNavigation.TabNavigation="Cycle"
+                  TextElement.Foreground="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowTextBrushKey}}"
+                  Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
+                  BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}">
+            <Border.InputBindings>
+              <KeyBinding Key="Escape" Command="{Binding CloseHistoryCommand}" />
+            </Border.InputBindings>
+            <Grid Margin="8">
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+              </Grid.RowDefinitions>
+              <ScrollViewer Grid.Row="0" MaxHeight="120"
+                            VerticalScrollBarVisibility="Auto"
+                            HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
+                <DockPanel Margin="0,0,0,6" LastChildFill="True">
+                  <WrapPanel DockPanel.Dock="Right" HorizontalAlignment="Right">
+                    <Button Margin="0,0,4,0" Content="{Binding HistoryViewResetButtonText}"
+                            Command="{Binding ResetHistoryViewCommand}"
+                            ToolTip="{Binding HistoryViewResetHelpText}"
+                            Style="{StaticResource SmallRoundButtonStyle}"
+                            AutomationProperties.Name="{Binding HistoryViewResetAutomationName}"
+                            AutomationProperties.HelpText="{Binding HistoryViewResetHelpText}" />
+                    <Button Content="{Binding HistoryCloseButtonText}"
+                            Command="{Binding CloseHistoryCommand}"
+                            Style="{StaticResource SmallRoundButtonStyle}"
+                            AutomationProperties.Name="{Binding HistoryCloseButtonText}" />
+                  </WrapPanel>
+                  <TextBlock FontWeight="SemiBold" FontSize="14" Text="{Binding HistoryHeaderText}"
+                             AutomationProperties.Name="{Binding HistoryHeaderText}" />
+                </DockPanel>
+                <Grid Margin="0,0,0,6">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                  </Grid.ColumnDefinitions>
+                  <ComboBox Grid.Column="0" Margin="0,0,4,0"
+                            ItemsSource="{Binding ThreadListScopes}"
+                            DisplayMemberPath="DisplayText"
+                            SelectedValuePath="Id"
+                            SelectedValue="{Binding SelectedThreadListScopeId, Mode=TwoWay}"
+                            ToolTip="{Binding ThreadListScopeToolTipText}"
+                            AutomationProperties.Name="{Binding ThreadListScopeAutomationName}"
+                            AutomationProperties.HelpText="{Binding ThreadListScopeHelpText}" />
+                  <CheckBox Grid.Column="1" Margin="4,0,8,0" VerticalAlignment="Center"
+                            Content="{Binding ArchivedToggleText}"
+                            IsChecked="{Binding ShowArchivedThreads, Mode=TwoWay}"
+                            AutomationProperties.Name="{Binding ArchivedToggleAutomationName}" />
+                  <ComboBox Grid.Column="2"
+                            ItemsSource="{Binding ThreadSections}"
+                            DisplayMemberPath="Name"
+                            SelectedValuePath="Id"
+                            SelectedValue="{Binding SelectedThreadSectionId, Mode=TwoWay}"
+                            ToolTip="{Binding SectionFilterToolTipText}"
+                            AutomationProperties.Name="{Binding ThreadSectionsAutomationName}" />
+                </Grid>
+                <DockPanel Margin="0,0,0,4">
+                  <Button DockPanel.Dock="Right" Margin="4,0,0,0" Content="{Binding HistorySearchButtonText}"
+                          Command="{Binding SearchHistoryCommand}"
+                          Style="{StaticResource SmallRoundButtonStyle}"
+                          AutomationProperties.Name="{Binding HistorySearchButtonAutomationName}" />
+                  <TextBox x:Name="HistorySearchInput"
+                           Text="{Binding HistorySearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                           ToolTip="{Binding HistorySearchToolTipText}"
+                           AutomationProperties.Name="{Binding HistorySearchAutomationName}" />
+                </DockPanel>
+                <TextBlock Margin="2,2" Text="{Binding HistoryStatusText}" TextWrapping="Wrap"
+                           Visibility="{Binding HasHistoryStatusText, Converter={StaticResource BoolToVis}}"
+                           AutomationProperties.LiveSetting="Polite" />
+                <TextBlock Margin="2,2" Text="{Binding ThreadManagementStatusText}" TextWrapping="Wrap"
+                           Visibility="{Binding HasThreadManagementStatus, Converter={StaticResource BoolToVis}}"
+                           AutomationProperties.LiveSetting="Polite" />
+                </StackPanel>
+              </ScrollViewer>
+              <Border Grid.Row="1" MaxHeight="140" Margin="2,4" Padding="6" BorderThickness="1" Focusable="True"
+                      FocusManager.IsFocusScope="True"
+                      FocusManager.FocusedElement="{Binding ElementName=CancelThreadMutationButton}"
+                      BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
+                      Visibility="{Binding IsThreadMutationConfirmationOpen, Converter={StaticResource BoolToVis}}">
+                <Border.InputBindings>
+                  <KeyBinding Key="Escape" Command="{Binding CancelThreadMutationCommand}" />
+                </Border.InputBindings>
+                <Grid>
+                  <Grid.RowDefinitions>
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                  </Grid.RowDefinitions>
+                  <ScrollViewer Grid.Row="0" MaxHeight="90" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                      <TextBlock FontWeight="SemiBold" Text="{Binding ThreadMutationConfirmHeading}" />
+                      <TextBlock Margin="0,4,0,0" Text="{Binding ThreadMutationConfirmationText}"
+                                 TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                    </StackPanel>
+                  </ScrollViewer>
+                  <WrapPanel Grid.Row="1" Margin="0,6,0,0" HorizontalAlignment="Right">
+                    <Button x:Name="ConfirmThreadMutationButton" Margin="0,0,4,0" Content="{Binding ThreadMutationConfirmButtonText}"
+                            Command="{Binding ConfirmThreadMutationCommand}"
+                            Style="{StaticResource SmallRoundButtonStyle}"
+                            AutomationProperties.Name="{Binding ThreadMutationConfirmAutomationName}" />
+                    <Button x:Name="CancelThreadMutationButton" IsCancel="True" Content="{Binding ThreadMutationCancelButtonText}"
+                            Command="{Binding CancelThreadMutationCommand}"
+                            Style="{StaticResource SmallRoundButtonStyle}"
+                            AutomationProperties.Name="{Binding ThreadMutationCancelAutomationName}" />
+                  </WrapPanel>
+                </Grid>
+              </Border>
+              <ListBox Grid.Row="2" Background="Transparent"
+                         BorderThickness="0"
+                         Foreground="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowTextBrushKey}}"
+                         ItemsSource="{Binding ThreadRows}"
+                         SelectedItem="{Binding SelectedThreadRow, Mode=TwoWay}"
+                         ItemContainerStyle="{StaticResource SelectableRowStyle}"
+                         ScrollViewer.CanContentScroll="True"
+                         VirtualizingPanel.IsVirtualizing="True"
+                         VirtualizingPanel.VirtualizationMode="Recycling"
+                         AutomationProperties.Name="{Binding HistoryListAutomationName}">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate>
+                      <StackPanel AutomationProperties.Name="{Binding AccessibilityName}">
+                        <Grid>
+                          <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                          </Grid.ColumnDefinitions>
+                          <TextBlock Grid.Column="0" FontWeight="SemiBold"
+                                     Style="{StaticResource SelectableContentTextStyle}"
+                                     Text="{Binding Preview}"
+                                     TextTrimming="CharacterEllipsis" />
+                          <TextBlock Grid.Column="1" Margin="8,0,0,0" FontWeight="SemiBold"
+                                     Style="{StaticResource SelectableContentTextStyle}"
+                                     Text="{Binding ReadStateBadgeText}"
+                                     Visibility="{Binding IsUnread, Converter={StaticResource BoolToVis}}"
+                                     AutomationProperties.Name="Unread conversation" />
+                        </Grid>
+                        <TextBlock Opacity="0.65"
+                                   FontSize="10"
+                                   Style="{StaticResource SelectableContentTextStyle}"
+                                   Text="{Binding Cwd}"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Margin="0,2,0,0" Opacity="0.8" FontSize="10"
+                                   Style="{StaticResource SelectableContentTextStyle}"
+                                   Text="{Binding SectionName}"
+                                   TextTrimming="CharacterEllipsis"
+                                   Visibility="{Binding HasSectionName, Converter={StaticResource BoolToVis}}" />
+                        <TextBlock Margin="0,2,0,0" Opacity="0.85" FontSize="10"
+                                   Style="{StaticResource SelectableContentTextStyle}"
+                                   Text="{Binding SearchSnippet}"
+                                   TextWrapping="Wrap"
+                                   Visibility="{Binding HasSearchSnippet, Converter={StaticResource BoolToVis}}" />
+                      </StackPanel>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+              <Button Grid.Row="3" Margin="0,4,0,0" Content="Load more conversations"
+                      Command="{Binding LoadMoreCommand}"
+                      Style="{StaticResource SmallRoundButtonStyle}"
+                      AutomationProperties.Name="Load more conversations" />
+              <Expander Grid.Row="4" Margin="0,6,0,0" MaxHeight="320"
+                        Style="{StaticResource CommandOutputExpanderStyle}" Visibility="Visible"
+                        IsExpanded="{Binding IsHistoryDetailsExpanded, Mode=TwoWay}"
+                        Header="{Binding HistoryDetailsHeaderText}"
+                        AutomationProperties.Name="{Binding HistoryDetailsHeaderText}">
+                <ScrollViewer MaxHeight="280" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel>
+                        <StackPanel Margin="0,0,0,6"
+                                    Visibility="{Binding IsLinkedForkFeatureAvailable, Converter={StaticResource BoolToVis}}">
+                          <TextBlock Margin="2,2" FontWeight="SemiBold" Text="Related conversations" />
+                          <WrapPanel>
+                            <Button Margin="0,0,4,4" Content="Create linked fork"
+                                    Command="{Binding CreateLinkedForkCommand}"
+                                    Style="{StaticResource SmallRoundButtonStyle}"
+                                    AutomationProperties.Name="Create linked fork from selected conversation"
+                                    AutomationProperties.HelpText="Creates a persistent child conversation with its own history." />
+                            <Button Margin="0,0,4,4" Content="Show related"
+                                    Command="{Binding LoadRelatedConversationsCommand}"
+                                    Style="{StaticResource SmallRoundButtonStyle}"
+                                    AutomationProperties.Name="Show linked conversations" />
+                            <Button Margin="0,0,4,4" Content="Return to parent"
+                                    Command="{Binding ReturnToLinkedParentCommand}"
+                                    Style="{StaticResource SmallRoundButtonStyle}"
+                                    AutomationProperties.Name="Return to parent conversation" />
+                            <Button Margin="0,0,4,4" Content="Load more related"
+                                    Command="{Binding LoadMoreRelatedConversationsCommand}"
+                                    Visibility="{Binding HasMoreRelatedConversations, Converter={StaticResource BoolToVis}}"
+                                    Style="{StaticResource SmallRoundButtonStyle}"
+                                    AutomationProperties.Name="Load more linked conversations" />
+                          </WrapPanel>
+                          <ItemsControl ItemsSource="{Binding RelatedConversations}"
+                                        Visibility="{Binding HasRelatedConversations, Converter={StaticResource BoolToVis}}"
+                                        AutomationProperties.Name="Related conversations">
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate>
+                                <Button Margin="2,1" HorizontalContentAlignment="Left"
+                                        Content="{Binding Preview}"
+                                        Command="{Binding NavigateCommand}"
+                                        Style="{StaticResource SmallRoundButtonStyle}"
+                                        AutomationProperties.Name="{Binding Preview}" />
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                          <TextBlock Margin="2,2" Text="{Binding LinkedForkStatusText}"
+                                     TextWrapping="Wrap"
+                                     AutomationProperties.LiveSetting="Polite" />
+                        </StackPanel>
+                        <StackPanel Margin="0,6,0,0">
+                          <TextBlock Margin="2,4" Text="{Binding ConversationTextStatusText}" TextWrapping="Wrap"
+                                     Visibility="{Binding HasConversationTextStatus, Converter={StaticResource BoolToVis}}"
+                                     AutomationProperties.LiveSetting="Polite" />
+                          <TextBlock Margin="2,2,2,4" Opacity="0.75"
+                                     Text="Unread markers and read-state controls are available on a compatible App Server with Experimental API enabled. New replies stay unread until you mark them read."
+                                     TextWrapping="Wrap"
+                                     Visibility="{Binding ShowReadStateExperimentalNotice, Converter={StaticResource BoolToVis}}"
+                                     AutomationProperties.Name="Experimental read-state availability"
+                                     AutomationProperties.LiveSetting="Polite" />
+                          <TextBlock Margin="2,0,2,4" Opacity="0.75" Text="{Binding HistoryTurnSummaryText}"
+                                     Visibility="{Binding IsHistoryOnly, Converter={StaticResource BoolToVis}}" />
+                          <WrapPanel Margin="2,0,2,4">
+                            <Button Margin="0,0,4,4" Content="{Binding ThreadArchiveActionText}"
+                                    Command="{Binding ArchiveThreadCommand}"
+                                    Visibility="{Binding HasSelectedThread, Converter={StaticResource BoolToVis}}"
+                                    Style="{StaticResource SmallRoundButtonStyle}"
+                                    AutomationProperties.Name="{Binding ThreadArchiveAutomationName}" />
+                            <Button Margin="0,0,4,4" Content="{Binding ThreadDeleteButtonText}"
+                                    Command="{Binding DeleteThreadCommand}"
+                                    Visibility="{Binding HasSelectedThread, Converter={StaticResource BoolToVis}}"
+                                    Style="{StaticResource SmallRoundButtonStyle}"
+                                    AutomationProperties.Name="{Binding ThreadDeleteAutomationName}" />
+                            <TextBlock Margin="0,0,4,4" Text="{Binding ThreadManagementDeleteUnavailableText}"
+                                       Visibility="{Binding ShowThreadManagementDeleteUnavailable, Converter={StaticResource BoolToVis}}"
+                                       TextWrapping="Wrap" />
+                          </WrapPanel>
+                          <DockPanel Margin="2,0,2,4" LastChildFill="False"
+                                     Visibility="{Binding ShowThreadRevertControls, Converter={StaticResource BoolToVis}}">
+                            <ComboBox Width="180" Margin="0,0,4,4"
+                                      ItemsSource="{Binding ThreadTurns}"
+                                      DisplayMemberPath="DisplayLabel"
+                                      SelectedValuePath="Id"
+                                      SelectedValue="{Binding SelectedRevertTurnId, Mode=TwoWay}"
+                                      ToolTip="{Binding ThreadRevertTurnSelectorToolTip}"
+                                      AutomationProperties.Name="{Binding ThreadRevertTurnSelectorAutomationName}" />
+                            <Button Margin="0,0,4,4" Content="{Binding ThreadRevertButtonText}"
+                                    Command="{Binding RevertThreadCommand}"
+                                    Style="{StaticResource SmallRoundButtonStyle}"
+                                    AutomationProperties.Name="{Binding ThreadRevertButtonAutomationName}" />
+                          </DockPanel>
+                          <StackPanel Margin="2,0,2,4"
+                                      Visibility="{Binding ShowSelectedThreadReadState, Converter={StaticResource BoolToVis}}">
+                            <TextBlock Text="{Binding SelectedThreadReadStateText}"
+                                       AutomationProperties.LiveSetting="Polite" />
+                            <TextBlock Text="{Binding ThreadReadStateStatusText}"
+                                       TextWrapping="Wrap"
+                                       AutomationProperties.LiveSetting="Polite" />
+                            <WrapPanel Margin="0,3,0,0">
+                              <Button Margin="0,0,4,4" Content="Mark as read"
+                                      Command="{Binding MarkSelectedThreadReadCommand}"
+                                      Visibility="{Binding CanMarkSelectedThreadRead, Converter={StaticResource BoolToVis}}"
+                                      AutomationProperties.Name="Mark selected conversation as read"
+                                      AutomationProperties.HelpText="Marks the selected conversation as read using its current server revision."
+                                      Style="{StaticResource SmallRoundButtonStyle}" />
+                              <Button Margin="0,0,4,4" Content="Mark as unread"
+                                      Command="{Binding MarkSelectedThreadUnreadCommand}"
+                                      Visibility="{Binding CanMarkSelectedThreadUnread, Converter={StaticResource BoolToVis}}"
+                                      AutomationProperties.Name="Mark selected conversation as unread"
+                                      AutomationProperties.HelpText="Marks the selected conversation as unread using its current server revision."
+                                      Style="{StaticResource SmallRoundButtonStyle}" />
+                            </WrapPanel>
+                          </StackPanel>
+                          <WrapPanel>
+                            <Button Margin="0,0,4,4" Content="Join conversation"
+                                    Command="{Binding JoinThreadCommand}"
+                                    Visibility="{Binding IsHistoryOnly, Converter={StaticResource BoolToVis}}"
+                                    Style="{StaticResource SmallRoundButtonStyle}"
+                                    AutomationProperties.Name="Join selected conversation" />
+                            <StackPanel Margin="0,0,4,4"
+                                        Visibility="{Binding IsConversationMemoryFeatureAvailable, Converter={StaticResource BoolToVis}}">
+                              <Button Content="This conversation's memory"
+                                      Command="{Binding ReadConversationMemoryCommand}"
+                                      Style="{StaticResource SmallRoundButtonStyle}"
+                                      AutomationProperties.Name="Read this conversation's memory"
+                                      AutomationProperties.HelpText="Reads and displays the selected joined conversation's memory summary." />
+                              <Border Margin="0,4,0,0" Padding="8" CornerRadius="6" BorderThickness="1"
+                                      Visibility="{Binding IsConversationMemoryOpen, Converter={StaticResource BoolToVis}}"
+                                        Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
+                                        BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}">
+                                <StackPanel>
+                                  <TextBlock Text="This conversation's memory"
+                                             FontWeight="SemiBold"
+                                             Margin="2,0,2,6" />
+                                  <TextBlock Text="{Binding ConversationMemoryStatusText}"
+                                             TextWrapping="Wrap"
+                                             AutomationProperties.LiveSetting="Polite" />
+                                  <TextBox Text="{Binding ConversationMemoryText, Mode=OneWay}"
+                                           IsReadOnly="True"
+                                           TextWrapping="Wrap"
+                                           Visibility="{Binding HasConversationMemoryText, Converter={StaticResource BoolToVis}}"
+                                           AutomationProperties.Name="Conversation memory summary"
+                                           AutomationProperties.HelpText="Read-only memory summary for the joined conversation." />
+                                  <Button Content="Close"
+                                          HorizontalAlignment="Right"
+                                          Margin="0,8,0,0"
+                                          Command="{Binding CloseConversationMemoryCommand}"
+                                          Style="{StaticResource SmallRoundButtonStyle}"
+                                          AutomationProperties.Name="Close conversation memory" />
+                                </StackPanel>
+                              </Border>
+                            </StackPanel>
+                            <Button Margin="0,0,4,4" Content="Open conversation text"
+                                    Command="{Binding OpenConversationTextCommand}"
+                                    Style="{StaticResource SmallRoundButtonStyle}"
+                                    AutomationProperties.Name="Open conversation text"
+                                    AutomationProperties.HelpText="Opens a fixed copy of the whole conversation in a read-only editor tab." />
+                            <Button Margin="0,0,4,4" Content="Cancel"
+                                    Command="{Binding CancelConversationTextCommand}"
+                                    Visibility="{Binding IsConversationTextLoading, Converter={StaticResource BoolToVis}}"
+                                    Style="{StaticResource SmallRoundButtonStyle}"
+                                    AutomationProperties.Name="Cancel opening conversation text" />
+                            <Button Margin="0,0,4,4" Content="Load older"
+                                    Command="{Binding LoadOlderHistoryCommand}"
+                                    Style="{StaticResource SmallRoundButtonStyle}" />
+                            <Button Margin="0,0,4,4" Content="Refresh history"
+                                    Command="{Binding RefreshHistoryCommand}"
+                                    Visibility="{Binding IsHistoryStale, Converter={StaticResource BoolToVis}}"
+                                    Style="{StaticResource SmallRoundButtonStyle}" />
+                            <Button Margin="0,0,4,4" Content="Refresh attachments"
+                                    Command="{Binding RefreshAttachmentsCommand}"
+                                    Style="{StaticResource SmallRoundButtonStyle}" />
+                          </WrapPanel>
+                          <ItemsControl ItemsSource="{Binding ThreadAttachments}"
+                                        AutomationProperties.Name="Conversation attachment metadata">
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate>
+                                <StackPanel Margin="2,3">
+                                  <TextBlock FontWeight="SemiBold" Text="{Binding DisplayText}" TextWrapping="Wrap" />
+                                  <TextBlock Opacity="0.75" FontSize="10" Text="{Binding StatusText}" TextWrapping="Wrap" />
+                                  <WrapPanel Margin="0,3,0,0">
+                                    <Button Content="Preview" Command="{Binding FileActions.PreviewCommand}" Visibility="{Binding FileActions.CanPreview, Converter={StaticResource BoolToVis}}" Style="{StaticResource SmallRoundButtonStyle}" AutomationProperties.Name="Preview saved attachment" />
+                                    <Button Margin="4,0,0,0" Content="Open in Visual Studio" Command="{Binding FileActions.OpenCommand}" Visibility="{Binding FileActions.CanOpen, Converter={StaticResource BoolToVis}}" Style="{StaticResource SmallRoundButtonStyle}" AutomationProperties.Name="Open saved attachment in Visual Studio" />
+                                    <Button Margin="4,0,0,0" Content="Reveal" Command="{Binding FileActions.RevealCommand}" Visibility="{Binding FileActions.CanReveal, Converter={StaticResource BoolToVis}}" Style="{StaticResource SmallRoundButtonStyle}" AutomationProperties.Name="Reveal saved attachment" />
+                                  </WrapPanel>
+                                  <ContentControl Content="{Binding FileActions.PreviewFragment}" Visibility="{Binding FileActions.HasPreview, Converter={StaticResource BoolToVis}}" AutomationProperties.Name="Verified saved attachment preview" />
+                                  <TextBlock Text="{Binding FileActions.ActionStatusText}" TextWrapping="Wrap" Visibility="{Binding FileActions.HasActionStatus, Converter={StaticResource BoolToVis}}" AutomationProperties.LiveSetting="Polite" />
+                                  <WrapPanel Margin="0,3,0,0">
+                                    <Button Content="Remove saved attachment" Command="{Binding RemoveCommand}"
+                                            Visibility="{Binding CanRemove, Converter={StaticResource BoolToVis}}"
+                                            Style="{StaticResource SmallRoundButtonStyle}" />
+                                    <StackPanel Margin="6,0,0,0" Orientation="Horizontal"
+                                                Visibility="{Binding IsRemovalConfirmationOpen, Converter={StaticResource BoolToVis}}">
+                                      <TextBlock VerticalAlignment="Center" Text="Remove metadata from this conversation?" TextWrapping="Wrap" />
+                                      <Button Margin="6,0,0,0" Content="Confirm" Command="{Binding ConfirmRemoveCommand}"
+                                              Style="{StaticResource SmallRoundButtonStyle}" />
+                                      <Button Margin="4,0,0,0" Content="Cancel" Command="{Binding CancelRemoveCommand}"
+                                              Style="{StaticResource SmallRoundButtonStyle}" />
+                                    </StackPanel>
+                                  </WrapPanel>
+                                </StackPanel>
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                          <TextBlock Margin="2,2" Opacity="0.75" FontSize="10"
+                                     Text="{Binding ThreadAttachmentsStatusText}"
+                                     TextWrapping="Wrap"
+                                     AutomationProperties.LiveSetting="Polite" />
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+              </Expander>
+            </Grid>
+          </Border>
+        </Grid>
     </Grid>
 
     <!-- Compact authentication recovery row. Local Gateway OAuth exposes explicit actions;

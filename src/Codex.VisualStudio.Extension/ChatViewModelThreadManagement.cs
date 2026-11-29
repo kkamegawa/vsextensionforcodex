@@ -12,10 +12,13 @@ public sealed partial class ChatViewModel
 {
     private const int MaximumThreadMutationMessageLength = 512;
 
+    internal long ThreadListScopeGeneration => Interlocked.Read(ref threadListScopeGeneration);
+
     private static readonly bool[] ThreadArchiveStates = [false, true];
     private bool showArchivedThreads;
     private string historySearchText = string.Empty;
     private string? selectedThreadSectionId;
+    private bool isHistoryDetailsExpanded;
     private string? selectedRevertTurnId;
     private string? pendingThreadMutation;
     private string? pendingMutationThreadId;
@@ -23,6 +26,7 @@ public sealed partial class ChatViewModel
     private string? pendingMutationBeforeTurnId;
     private string? activeThreadSearchRequestId;
     private HashSet<string>? activeSearchEligibleThreads;
+    private long activeHistorySearchScopeGeneration = -1;
     private readonly List<ThreadSearchHit> accumulatedHistorySearchHits = [];
     private readonly HashSet<string> accumulatedHistorySearchIds = new(StringComparer.Ordinal);
     private IReadOnlyList<ThreadSearchHit> activeHistorySearchPartialHits = Array.Empty<ThreadSearchHit>();
@@ -94,6 +98,13 @@ public sealed partial class ChatViewModel
     }
 
     [DataMember]
+    public bool IsHistoryDetailsExpanded
+    {
+        get => isHistoryDetailsExpanded;
+        set => SetProperty(ref isHistoryDetailsExpanded, value);
+    }
+
+    [DataMember]
     public string? SelectedRevertTurnId
     {
         get => selectedRevertTurnId;
@@ -130,7 +141,16 @@ public sealed partial class ChatViewModel
         : (IsJapaneseUi ? "アーカイブ" : "Archive");
 
     [DataMember] public string ArchivedToggleText => IsJapaneseUi ? "アーカイブ済みの会話を表示" : "Show archived conversations";
+    [DataMember] public string HistoryHeaderText => IsJapaneseUi ? "会話履歴" : "Conversation history";
+    [DataMember] public string HistoryCloseButtonText => IsJapaneseUi ? "閉じる" : "Close history";
+    [DataMember] public string HistoryListAutomationName => IsJapaneseUi ? "会話履歴一覧" : "Conversation history list";
     [DataMember] public string HistorySearchButtonText => IsJapaneseUi ? "検索" : "Search";
+    [DataMember] public string HistoryViewResetButtonText => IsJapaneseUi ? "初期状態に戻す" : "Reset";
+    [DataMember] public string HistoryViewResetAutomationName => IsJapaneseUi ? "会話履歴を初期状態に戻す" : "Reset conversation history view";
+    [DataMember] public string HistoryViewResetHelpText => IsJapaneseUi
+        ? "検索と絞り込み、履歴の選択、関連会話を解除して、すべての未アーカイブ会話を表示します。現在の会話はそのままです。"
+        : "Clears the search, filters, history selection, and related conversations, then shows all unarchived conversations. The active conversation stays open.";
+    [DataMember] public string HistoryDetailsHeaderText => IsJapaneseUi ? "現在の会話と操作" : "Current conversation and actions";
     [DataMember] public string HistorySearchToolTipText => IsJapaneseUi ? "会話のタイトルとメッセージを検索" : "Search conversation titles and messages";
     [DataMember] public string SectionFilterToolTipText => IsJapaneseUi ? "セクションで会話を絞り込む" : "Filter conversations by section";
     [DataMember] public string ThreadMutationConfirmHeading => pendingThreadMutation switch { "delete" => IsJapaneseUi ? "会話の削除を確認" : "Confirm conversation deletion", "revert" => IsJapaneseUi ? "会話を戻すことを確認" : "Confirm conversation revert", _ => IsJapaneseUi ? "会話の変更を確認" : "Confirm conversation change" };
@@ -194,6 +214,7 @@ public sealed partial class ChatViewModel
     public bool HasSelectedThread => SelectedThread is not null;
 
     private AsyncCommand? searchHistoryCommand;
+    private AsyncCommand? resetHistoryViewCommand;
     private AsyncCommand? archiveThreadCommand;
     private AsyncCommand? deleteThreadCommand;
     private AsyncCommand? revertThreadCommand;
@@ -201,6 +222,7 @@ public sealed partial class ChatViewModel
     private AsyncCommand? cancelThreadMutationCommand;
 
     [DataMember] public AsyncCommand SearchHistoryCommand => searchHistoryCommand ??= new AsyncCommand(SearchHistoryAsync, () => !string.IsNullOrWhiteSpace(HistorySearchText));
+    [DataMember] public AsyncCommand ResetHistoryViewCommand => resetHistoryViewCommand ??= new AsyncCommand(ResetHistoryViewAsync);
     [DataMember] public AsyncCommand ArchiveThreadCommand => archiveThreadCommand ??= new AsyncCommand(ArchiveSelectedThreadAsync, () => SelectedThread is { } t && !IsThreadRunning(t.Id) && Status.State == WorkerConnectionState.Ready);
     [DataMember] public AsyncCommand DeleteThreadCommand => deleteThreadCommand ??= new AsyncCommand(RequestDeleteSelectedThreadAsync, () => CanDeleteSelectedThread);
     [DataMember] public AsyncCommand RevertThreadCommand => revertThreadCommand ??= new AsyncCommand(RequestRevertSelectedThreadAsync, () => CanRevertSelectedThread);
@@ -556,6 +578,77 @@ public sealed partial class ChatViewModel
             lifetime.Token).ConfigureAwait(false);
     }
 
+    private async Task ResetHistoryViewAsync()
+    {
+        CancellationTokenSource? retiredSearch = null;
+        await OnUiAsync(() =>
+        {
+            // Invalidate an already queued scope selection before applying the reset defaults.
+            Interlocked.Increment(ref threadListScopeSelectionGeneration);
+            if (selectedThreadListScopeId != AllConversationsScopeId)
+            {
+                selectedThreadListScopeId = AllConversationsScopeId;
+                OnPropertyChanged(nameof(SelectedThreadListScopeId));
+            }
+
+            if (showArchivedThreads)
+            {
+                showArchivedThreads = false;
+                OnPropertyChanged(nameof(ShowArchivedThreads));
+                OnPropertyChanged(nameof(ThreadArchiveActionText));
+            }
+
+            if (!string.Equals(selectedThreadSectionId, string.Empty, StringComparison.Ordinal))
+            {
+                selectedThreadSectionId = string.Empty;
+                OnPropertyChanged(nameof(SelectedThreadSectionId));
+            }
+
+            if (historySearchText.Length > 0)
+            {
+                historySearchText = string.Empty;
+                OnPropertyChanged(nameof(HistorySearchText));
+            }
+
+            useThreadListTitleSearchFallback = false;
+            nextCursor = null;
+            ClearHistoryRowSelection();
+            SelectedRevertTurnId = null;
+            ClearRelatedConversationsForHistoryReset();
+            ClearPendingThreadMutation();
+            IsHistoryDetailsExpanded = false;
+
+            if (historyManagementStatusText.Length > 0)
+            {
+                historyManagementStatusText = string.Empty;
+                OnPropertyChanged(nameof(ThreadManagementStatusText));
+                OnPropertyChanged(nameof(HasThreadManagementStatus));
+            }
+
+            // Publish the new view state before advancing its generations. A concurrent
+            // search either retires with the old generation or observes the complete defaults.
+            lock (threadHistoryStateGate)
+            {
+                lock (historySearchCancellationGate)
+                {
+                    threadListWorkingDirectories = null;
+                    accumulatedHistorySearchHits.Clear();
+                    accumulatedHistorySearchIds.Clear();
+                    activeHistorySearchPartialHits = Array.Empty<ThreadSearchHit>();
+                    activeSearchEligibleThreads = null;
+                    Interlocked.Increment(ref threadListScopeGeneration);
+                    retiredSearch = RetireHistorySearchAndAdvanceGenerationLocked();
+                }
+            }
+
+            SearchHistoryCommand.RaiseCanExecuteChanged();
+            NotifyThreadManagementCanExecuteChanged();
+        }).ConfigureAwait(false);
+
+        retiredSearch?.Cancel();
+        await RefreshManagedThreadListAsync().ConfigureAwait(false);
+    }
+
     private ListThreadsRequest CreateManagedThreadListRequest(IReadOnlyList<string>? workingDirectories, string? cursor = null)
         => new()
         {
@@ -614,15 +707,25 @@ public sealed partial class ChatViewModel
         useThreadListTitleSearchFallback = !settings.ExperimentalApiEnabled;
         var cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         CancellationToken cancellationToken = cancellation.Token;
+        long scopeGeneration;
+        IReadOnlyList<string>? workingDirectories;
         long requestGeneration;
-        lock (historySearchCancellationGate)
+        CancellationTokenSource? previousSearch;
+        lock (threadHistoryStateGate)
         {
-            activeThreadSearchRequestId = null;
-            activeSearchEligibleThreads = null;
-            historySearchCancellation?.Cancel();
-            historySearchCancellation = cancellation;
-            requestGeneration = Interlocked.Increment(ref historyManagementGeneration);
+            lock (historySearchCancellationGate)
+            {
+                scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
+                workingDirectories = threadListWorkingDirectories?.ToArray();
+                activeThreadSearchRequestId = null;
+                activeSearchEligibleThreads = null;
+                previousSearch = historySearchCancellation;
+                historySearchCancellation = cancellation;
+                requestGeneration = Interlocked.Increment(ref historyManagementGeneration);
+                Interlocked.Exchange(ref activeHistorySearchScopeGeneration, scopeGeneration);
+            }
         }
+        previousSearch?.Cancel();
         lock (threadHistoryStateGate)
         {
             accumulatedHistorySearchHits.Clear();
@@ -637,6 +740,7 @@ public sealed partial class ChatViewModel
             await RefreshCompleteLinkedForkIndexAsync(owner, cancellationToken).ConfigureAwait(false);
             if (cancellationToken.IsCancellationRequested
                 || requestGeneration != Interlocked.Read(ref historyManagementGeneration)
+                || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
                 || !IsCurrentOwner(owner))
             {
                 return;
@@ -645,11 +749,12 @@ public sealed partial class ChatViewModel
             if (settings.ExperimentalApiEnabled)
             {
                 HashSet<string>? eligibleThreads = await LoadEligibleSearchThreadIdsAsync(
-                    owner, threadListWorkingDirectories, cancellationToken).ConfigureAwait(false);
+                    owner, workingDirectories, scopeGeneration, cancellationToken).ConfigureAwait(false);
                 lock (historySearchCancellationGate)
                 {
                     if (cancellationToken.IsCancellationRequested
                         || requestGeneration != Interlocked.Read(ref historyManagementGeneration)
+                        || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
                         || !IsCurrentOwner(owner))
                     {
                         return;
@@ -668,6 +773,7 @@ public sealed partial class ChatViewModel
                     {
                         if (cancellationToken.IsCancellationRequested
                             || requestGeneration != Interlocked.Read(ref historyManagementGeneration)
+                            || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
                             || !IsCurrentOwner(owner))
                         {
                             return;
@@ -682,6 +788,7 @@ public sealed partial class ChatViewModel
                         {
                             if (!cancellationToken.IsCancellationRequested
                                 && requestGeneration == Interlocked.Read(ref historyManagementGeneration)
+                                && scopeGeneration == Interlocked.Read(ref threadListScopeGeneration)
                                 && IsCurrentOwner(owner)
                                 && string.Equals(activeThreadSearchRequestId, requestId, StringComparison.Ordinal))
                             {
@@ -702,6 +809,7 @@ public sealed partial class ChatViewModel
                         cancellationToken).ConfigureAwait(false);
                     if (cancellationToken.IsCancellationRequested
                         || requestGeneration != Interlocked.Read(ref historyManagementGeneration)
+                        || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
                         || !IsCurrentOwner(owner))
                     {
                         return;
@@ -742,6 +850,7 @@ public sealed partial class ChatViewModel
                         {
                             if (cancellation.IsCancellationRequested
                                 || requestGeneration != Interlocked.Read(ref historyManagementGeneration)
+                                || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
                                 || !IsCurrentOwner(owner)
                                 || !string.Equals(activeThreadSearchRequestId, requestId, StringComparison.Ordinal))
                             {
@@ -793,6 +902,7 @@ public sealed partial class ChatViewModel
             {
                 if (!cancellationToken.IsCancellationRequested
                     && requestGeneration == Interlocked.Read(ref historyManagementGeneration)
+                    && scopeGeneration == Interlocked.Read(ref threadListScopeGeneration)
                     && IsCurrentOwner(owner))
                 {
                     historyManagementStatusText = IsJapaneseUi ? "検索できませんでした。再試行してください。" : "Search failed. Try again.";
@@ -808,6 +918,7 @@ public sealed partial class ChatViewModel
             lock (historySearchCancellationGate)
             {
                 currentSearch = requestGeneration == Interlocked.Read(ref historyManagementGeneration)
+                    && scopeGeneration == Interlocked.Read(ref threadListScopeGeneration)
                     && IsCurrentOwner(owner);
                 if (currentSearch)
                 {
@@ -827,7 +938,9 @@ public sealed partial class ChatViewModel
             {
                 await OnUiAsync(() =>
                 {
-                    if (requestGeneration != Interlocked.Read(ref historyManagementGeneration) || !IsCurrentOwner(owner))
+                    if (requestGeneration != Interlocked.Read(ref historyManagementGeneration)
+                        || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
+                        || !IsCurrentOwner(owner))
                     {
                         return;
                     }
@@ -848,6 +961,7 @@ public sealed partial class ChatViewModel
                 lock (historySearchCancellationGate)
                 {
                     if (requestGeneration == Interlocked.Read(ref historyManagementGeneration)
+                        && scopeGeneration == Interlocked.Read(ref threadListScopeGeneration)
                         && IsCurrentOwner(owner))
                     {
                         activeSearchEligibleThreads = null;
@@ -891,14 +1005,23 @@ public sealed partial class ChatViewModel
 
     private void CancelHistorySearchAndAdvanceGeneration()
     {
+        CancellationTokenSource? previousSearch;
         lock (historySearchCancellationGate)
         {
-            activeThreadSearchRequestId = null;
-            CancellationTokenSource? previous = historySearchCancellation;
-            historySearchCancellation = null;
-            previous?.Cancel();
-            Interlocked.Increment(ref historyManagementGeneration);
+            previousSearch = RetireHistorySearchAndAdvanceGenerationLocked();
         }
+        previousSearch?.Cancel();
+    }
+
+    // Caller holds historySearchCancellationGate. Scope changes use this while also holding
+    // threadHistoryStateGate so a new search cannot capture the new scope before cancellation.
+    private CancellationTokenSource? RetireHistorySearchAndAdvanceGenerationLocked()
+    {
+        activeThreadSearchRequestId = null;
+        CancellationTokenSource? previousSearch = historySearchCancellation;
+        historySearchCancellation = null;
+        Interlocked.Increment(ref historyManagementGeneration);
+        return previousSearch;
     }
 
     private Task OnThreadSearchPartialAsync(WorkerNotification<ThreadSearchPartialEvent> notification)
@@ -918,11 +1041,14 @@ public sealed partial class ChatViewModel
         }
 
         long expectedGeneration = Interlocked.Read(ref historyManagementGeneration);
+        long expectedScopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
         _ = OnUiAsync(() =>
         {
             lock (threadHistoryStateGate)
             {
                 if (expectedGeneration == Interlocked.Read(ref historyManagementGeneration)
+                    && expectedScopeGeneration == Interlocked.Read(ref threadListScopeGeneration)
+                    && expectedScopeGeneration == Interlocked.Read(ref activeHistorySearchScopeGeneration)
                     && IsCurrentOwner(owner)
                     && !string.IsNullOrWhiteSpace(activeThreadSearchRequestId)
                     && string.Equals(notification.Value.RequestId, activeThreadSearchRequestId, StringComparison.Ordinal))
@@ -1014,10 +1140,17 @@ public sealed partial class ChatViewModel
     internal async Task<HashSet<string>?> LoadEligibleSearchThreadIdsAsync(
         OwnerSnapshot owner,
         IReadOnlyList<string>? workingDirectories,
+        long expectedScopeGeneration,
         CancellationToken cancellationToken)
     {
         long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
-        if (!showArchivedThreads && string.IsNullOrWhiteSpace(selectedThreadSectionId) && workingDirectories is null)
+        long scopeGeneration = expectedScopeGeneration;
+        IReadOnlyList<string>? workingDirectorySnapshot = workingDirectories?.ToArray();
+        if (scopeGeneration != Interlocked.Read(ref threadListScopeGeneration))
+        {
+            return [];
+        }
+        if (!showArchivedThreads && string.IsNullOrWhiteSpace(selectedThreadSectionId) && workingDirectorySnapshot is null)
         {
             return null;
         }
@@ -1032,9 +1165,12 @@ public sealed partial class ChatViewModel
                 Cursor = cursor,
                 Archived = showArchivedThreads,
                 SectionId = string.IsNullOrWhiteSpace(selectedThreadSectionId) ? null : selectedThreadSectionId,
-                WorkingDirectories = workingDirectories,
+                WorkingDirectories = workingDirectorySnapshot,
             }, owner), cancellationToken).ConfigureAwait(false);
-            if (!IsCurrentOwner(owner) || historyGeneration != Interlocked.Read(ref historyManagementGeneration) || !MatchesOwner(page, owner))
+            if (!IsCurrentOwner(owner)
+                || historyGeneration != Interlocked.Read(ref historyManagementGeneration)
+                || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
+                || !MatchesOwner(page, owner))
             {
                 return [];
             }
@@ -1047,6 +1183,11 @@ public sealed partial class ChatViewModel
             cursor = page.NextCursor;
             if (string.IsNullOrWhiteSpace(cursor))
             {
+                if (scopeGeneration != Interlocked.Read(ref threadListScopeGeneration))
+                {
+                    return [];
+                }
+
                 return allowed;
             }
 
@@ -1121,6 +1262,8 @@ public sealed partial class ChatViewModel
     private static ThreadMutationResult CreateThreadMutationFailureResult(StreamJsonRpc.RemoteInvocationException exception)
         => new()
         {
+            // Only Worker-side rejections known to happen before dispatch are definite failures.
+            // Upstream and unknown RPC errors may have arrived after the mutation was sent.
             OutcomeUnknown = exception.ErrorCode is not (WorkerErrorCodes.ConnectionOperationRejected or WorkerErrorCodes.PreDispatchRejected),
             Message = exception.Message,
         };
@@ -1202,6 +1345,7 @@ public sealed partial class ChatViewModel
         pendingMutationThreadId = thread.Id;
         pendingMutationThreadTitle = SafeThreadTitle(thread.Id);
         pendingMutationBeforeTurnId = null;
+        IsHistoryDetailsExpanded = false;
         NotifyThreadMutationConfirmationChanged();
         return Task.CompletedTask;
     }
@@ -1218,11 +1362,18 @@ public sealed partial class ChatViewModel
         pendingMutationThreadId = thread.Id;
         pendingMutationThreadTitle = SafeThreadTitle(thread.Id);
         pendingMutationBeforeTurnId = SelectedRevertTurnId;
+        IsHistoryDetailsExpanded = false;
         NotifyThreadMutationConfirmationChanged();
         return Task.CompletedTask;
     }
 
     private Task CancelThreadMutationAsync()
+    {
+        ClearPendingThreadMutation();
+        return Task.CompletedTask;
+    }
+
+    private void ClearPendingThreadMutation()
     {
         pendingThreadMutation = null;
         pendingMutationOwner = null;
@@ -1230,7 +1381,6 @@ public sealed partial class ChatViewModel
         pendingMutationThreadTitle = null;
         pendingMutationBeforeTurnId = null;
         NotifyThreadMutationConfirmationChanged();
-        return Task.CompletedTask;
     }
 
     private async Task ConfirmThreadMutationAsync()
@@ -1421,7 +1571,7 @@ public sealed partial class ChatViewModel
         HistoryStatusText = string.Empty;
         if (pendingMutationOwner is OwnerSnapshot pendingOwner && pendingOwner != owner)
         {
-            _ = CancelThreadMutationAsync();
+            ClearPendingThreadMutation();
         }
 
         return true;

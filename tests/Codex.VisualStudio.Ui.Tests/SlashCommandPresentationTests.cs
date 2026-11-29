@@ -231,6 +231,80 @@ public sealed class SlashCommandPresentationTests
         Assert.AreEqual("True", composer.Attribute("AcceptsReturn")?.Value);
     }
 
+    [TestMethod]
+    public void Xaml_HistoryPanelStaysInTheToolWindowAndGivesTheListTheFlexibleArea()
+    {
+        XDocument document = LoadXaml();
+        XElement resetButton = document
+            .Descendants(Presentation + "Button")
+            .Single(element => element.Attribute("Command")?.Value == "{Binding ResetHistoryViewCommand}");
+        XElement historyPanel = resetButton
+            .Ancestors(Presentation + "Grid")
+            .Single(element => element.Attribute("Visibility")?.Value == "{Binding IsHistoryOpen, Converter={StaticResource BoolToVis}}");
+        XElement hostGrid = historyPanel.Parent!.Name == Presentation + "Grid"
+            ? (XElement)historyPanel.Parent
+            : throw new AssertFailedException("The history panel must be a child of the Visual Studio conversation grid.");
+        XElement historyList = historyPanel
+            .Descendants(Presentation + "ListBox")
+            .Single(element => element.Attribute("ItemsSource")?.Value == "{Binding ThreadRows}");
+        XElement loadMoreHistory = historyPanel.Descendants(Presentation + "Button")
+            .Single(element => element.Attribute("Command")?.Value == "{Binding LoadMoreCommand}");
+        XElement details = historyPanel.Descendants(Presentation + "Expander").Single();
+
+        Assert.AreEqual("1", historyPanel.Attribute("Grid.Row")?.Value,
+            "History must overlay the flexible transcript viewport inside the tool window.");
+        Assert.IsNull(historyPanel.Ancestors(Presentation + "Popup").FirstOrDefault(),
+            "History must not create a floating window outside the Visual Studio tool window.");
+        XElement[] hostRows = hostGrid
+            .Element(Presentation + "Grid.RowDefinitions")!
+            .Elements(Presentation + "RowDefinition")
+            .ToArray();
+        Assert.AreEqual("*", hostRows[1].Attribute("Height")?.Value,
+            "The history surface must use the flexible transcript row.");
+        Assert.AreEqual("2", historyList.Attribute("Grid.Row")?.Value);
+        Assert.AreEqual("3", loadMoreHistory.Attribute("Grid.Row")?.Value);
+        Assert.IsNull(loadMoreHistory.Ancestors(Presentation + "Expander").FirstOrDefault(),
+            "History pagination must be accessible without expanding conversation details.");
+        Assert.IsNull(historyList.Attribute("MinHeight"),
+            "The conversation list must be allowed to shrink with a short tool-window viewport instead of clipping the panel.");
+        Assert.AreEqual("True", historyList.Attribute("VirtualizingPanel.IsVirtualizing")?.Value);
+        Assert.AreEqual("Recycling", historyList.Attribute("VirtualizingPanel.VirtualizationMode")?.Value);
+        Assert.AreEqual("{Binding ResetHistoryViewCommand}", resetButton.Attribute("Command")?.Value);
+        Assert.AreEqual("4", details.Attribute("Grid.Row")?.Value);
+        Assert.AreEqual("{Binding IsHistoryDetailsExpanded, Mode=TwoWay}", details.Attribute("IsExpanded")?.Value);
+        Assert.AreEqual("{StaticResource CommandOutputExpanderStyle}", details.Attribute("Style")?.Value,
+            "The details expander must use the Visual Studio themed header and glyph.");
+        Assert.AreEqual("Visible", details.Attribute("Visibility")?.Value,
+            "The expander style must not inherit its command-output-only collapsed default.");
+        Assert.AreEqual("320", details.Attribute("MaxHeight")?.Value,
+            "The details region must stay bounded so the tool-window panel can allocate space to the history list.");
+        Assert.AreEqual("280", details
+            .Descendants(Presentation + "ScrollViewer")
+            .Single()
+            .Attribute("MaxHeight")?.Value);
+        Assert.IsFalse(details.Descendants(Presentation + "ItemsControl")
+            .Any(element => element.Attribute("MaxHeight") is not null),
+            "Related conversations and attachments must remain reachable through the details scroll region.");
+        XElement headerScrollViewer = historyPanel
+            .Descendants(Presentation + "ScrollViewer")
+            .Single(element => element.Attribute("Grid.Row")?.Value == "0"
+                && element.Attribute("MaxHeight")?.Value == "120");
+        Assert.AreEqual("120", headerScrollViewer.Attribute("MaxHeight")?.Value,
+            "History filters and status must scroll within a bounded header on short tool-window viewports.");
+
+        XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
+        XElement historySearch = historyPanel.Descendants(Presentation + "TextBox")
+            .Single(element => element.Attribute(xaml + "Name")?.Value == "HistorySearchInput");
+        Assert.AreEqual("{Binding HistorySearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}",
+            historySearch.Attribute("Text")?.Value);
+        Assert.IsTrue(document.Root!
+            .Descendants(Presentation + "DataTrigger")
+            .Any(trigger => trigger.Attribute("Binding")?.Value == "{Binding IsHistoryOpen}"
+                && trigger.Element(Presentation + "Setter")?.Attribute("Property")?.Value == "FocusManager.FocusedElement"
+                && trigger.Element(Presentation + "Setter")?.Attribute("Value")?.Value == "{Binding ElementName=HistorySearchInput}"),
+            "Opening the history panel must move keyboard focus into its search controls.");
+    }
+
     private static void AssertKeyBinding(
         IEnumerable<XElement> bindings,
         string key,

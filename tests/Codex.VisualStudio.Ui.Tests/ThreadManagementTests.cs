@@ -114,6 +114,51 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ExplicitUnknownMutationResultRemainsOutcomeUnknown()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ArchiveThreadHandler = (_, _) => Task.FromResult(new ThreadMutationResult
+            {
+                Succeeded = false,
+                OutcomeUnknown = true,
+                Message = "The server connection was lost while archiving.",
+            }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-mutation-unknown", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-mutation-unknown" };
+
+        await RunCommandAsync(vm.ArchiveThreadCommand);
+
+        Assert.IsTrue(vm.ThreadManagementStatusText.Contains("outcome is unknown", StringComparison.Ordinal)
+            || vm.ThreadManagementStatusText.Contains("結果を確認できません", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task ExplicitUnknownUnarchiveMutationResultRemainsOutcomeUnknown()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            UnarchiveThreadHandler = (_, _) => Task.FromResult(new ThreadMutationResult
+            {
+                Succeeded = false,
+                OutcomeUnknown = true,
+                Message = "The server connection was lost while unarchiving.",
+            }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-unarchive-unknown", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-unarchive-unknown", Archived = true };
+
+        await RunCommandAsync(vm.ArchiveThreadCommand);
+
+        Assert.AreEqual(1, bridge.UnarchiveThreadCallCount);
+        Assert.IsTrue(vm.ThreadManagementStatusText.Contains("outcome is unknown", StringComparison.Ordinal)
+            || vm.ThreadManagementStatusText.Contains("結果を確認できません", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public async Task RevertMutationUsesKnownRejectionsAsDefiniteFailures()
     {
         foreach ((int errorCode, bool expectedUnknown) in new[]
@@ -226,6 +271,33 @@ public sealed partial class ViewModelTests
 
     private static bool IsHistoryLoading(ChatViewModel viewModel)
         => (bool)typeof(ChatViewModel).GetField("isHistoryLoading", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(viewModel)!;
+
+    [TestMethod]
+    public async Task ExplicitUnknownRevertMutationResultRemainsOutcomeUnknown()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            RevertThreadHandler = (_, _) => Task.FromResult(new ThreadMutationResult
+            {
+                Succeeded = false,
+                OutcomeUnknown = true,
+                Message = "The server connection was lost while reverting.",
+            }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-revert-unknown", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-revert-unknown" };
+        typeof(ChatViewModel).GetProperty(nameof(ChatViewModel.IsThreadJoined))!
+            .GetSetMethod(nonPublic: true)!.Invoke(vm, [true]);
+        vm.ThreadTurns.Add(new ThreadTurnOptionViewModel("turn-before", "Turn before · completed"));
+        vm.SelectedRevertTurnId = "turn-before";
+
+        await RunCommandAsync(vm.RevertThreadCommand);
+        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
+
+        Assert.IsTrue(vm.ThreadManagementStatusText.Contains("outcome is unknown", StringComparison.Ordinal)
+            || vm.ThreadManagementStatusText.Contains("結果を確認できません", StringComparison.Ordinal));
+    }
 
     [TestMethod]
     public async Task DeleteMutationUsesKnownRejectionsAsDefiniteFailures()
@@ -658,7 +730,11 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         ChatViewModel.OwnerSnapshot owner = vm.CaptureOwnerSnapshot();
-        Task<HashSet<string>?> load = vm.LoadEligibleSearchThreadIdsAsync(owner, EligibleSearchWorkingDirectories, CancellationToken.None);
+        Task<HashSet<string>?> load = vm.LoadEligibleSearchThreadIdsAsync(
+            owner,
+            EligibleSearchWorkingDirectories,
+            vm.ThreadListScopeGeneration,
+            CancellationToken.None);
 #pragma warning disable VSTHRD003
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() => load);
 #pragma warning restore VSTHRD003
@@ -913,11 +989,450 @@ public sealed partial class ViewModelTests
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         ChatViewModel.OwnerSnapshot owner = vm.CaptureOwnerSnapshot();
-        Task<HashSet<string>?> load = vm.LoadEligibleSearchThreadIdsAsync(owner, EligibleSearchWorkingDirectories, CancellationToken.None);
+        Task<HashSet<string>?> load = vm.LoadEligibleSearchThreadIdsAsync(
+            owner,
+            EligibleSearchWorkingDirectories,
+            vm.ThreadListScopeGeneration,
+            CancellationToken.None);
 #pragma warning disable VSTHRD003
         await Assert.ThrowsExactlyAsync<InvalidDataException>(() => load);
 #pragma warning restore VSTHRD003
         Assert.AreEqual(100, bridge.ListThreadsCallCount, "Pagination must stop at the documented 100-page bound.");
+    }
+
+    [TestMethod]
+    public async Task EligibleThreadSearchDropsPageFromRetiredFolderScope()
+    {
+        var pageStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pageCompletion = new TaskCompletionSource<ThreadPage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var folderScopeRefreshReadCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int holdNextFolderScopedRead = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ThreadListScopesResult = new ThreadListScopesResult { CurrentFolder = @"C:\workspace" },
+            ListThreadsRequestHandler = async (request, cancellationToken) =>
+            {
+                if (request.WorkingDirectories is null
+                    || !request.WorkingDirectories.SequenceEqual(EligibleSearchWorkingDirectories, StringComparer.OrdinalIgnoreCase))
+                {
+                    return new ThreadPage();
+                }
+
+                if (cancellationToken == CancellationToken.None
+                    && Interlocked.Exchange(ref holdNextFolderScopedRead, 0) == 1)
+                {
+                    pageStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+                    return await pageCompletion.Task;
+#pragma warning restore VSTHRD003
+                }
+
+                folderScopeRefreshReadCompleted.TrySetResult();
+                return new ThreadPage();
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("eligible-search-scope", 1, 1));
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        vm.SelectedThreadListScopeId = ChatViewModel.CurrentFolderScopeId;
+        await folderScopeRefreshReadCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitUntilAsync(() => bridge.LastListThreadsRequest?.WorkingDirectories is { } folders
+            && folders.SequenceEqual(EligibleSearchWorkingDirectories, StringComparer.OrdinalIgnoreCase));
+        long scopeGeneration = vm.ThreadListScopeGeneration;
+        Volatile.Write(ref holdNextFolderScopedRead, 1);
+        Task<HashSet<string>?> load = vm.LoadEligibleSearchThreadIdsAsync(
+            vm.CaptureOwnerSnapshot(),
+            EligibleSearchWorkingDirectories,
+            scopeGeneration,
+            CancellationToken.None);
+        await pageStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        vm.SelectedThreadListScopeId = ChatViewModel.AllConversationsScopeId;
+        await WaitUntilAsync(() => bridge.LastListThreadsRequest?.WorkingDirectories is null);
+        pageCompletion.SetResult(new ThreadPage { Threads = [new ThreadSummary { Id = "retired-folder-thread" }] });
+#pragma warning disable VSTHRD003
+        HashSet<string>? eligible = await load;
+#pragma warning restore VSTHRD003
+
+        Assert.IsNotNull(eligible);
+        Assert.AreEqual(0, eligible.Count, "A page from a retired folder scope must not contribute eligible IDs.");
+    }
+
+    [TestMethod]
+    public async Task SearchPartialFromRetiredFolderScopeIsDropped()
+    {
+        var searchStarted = new TaskCompletionSource<ThreadSearchRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var searchCompletion = new TaskCompletionSource<ThreadSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replacementSearchStarted = new TaskCompletionSource<ThreadSearchRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int searchCalls = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ThreadListScopesResult = new ThreadListScopesResult { CurrentFolder = @"C:\workspace" },
+            ListThreadsRequestHandler = (request, _) => Task.FromResult(new ThreadPage
+            {
+                Threads = request.WorkingDirectories is null
+                    ? []
+                    : [
+                        new ThreadSummary { Id = "retired-partial" },
+                        new ThreadSummary { Id = "retired-final" },
+                    ],
+            }),
+            SearchThreadsHandler = async (request, _) =>
+            {
+                if (Interlocked.Increment(ref searchCalls) == 1)
+                {
+                    searchStarted.TrySetResult(request);
+#pragma warning disable VSTHRD003
+                    return await searchCompletion.Task;
+#pragma warning restore VSTHRD003
+                }
+
+                replacementSearchStarted.TrySetResult(request);
+                return new ThreadSearchResult
+                {
+                    Results = [new ThreadSearchHit
+                    {
+                        Thread = new ThreadSummary { Id = "replacement-search-result", Preview = "Replacement result" },
+                        Snippet = "replacement search completed",
+                    }],
+                };
+            },
+        };
+        using var vm = new ChatViewModel(
+            bridge,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }));
+        await bridge.PublishStateAsync(OwnerStatus("history-search-partial-scope", 1, 1));
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        vm.SelectedThreadListScopeId = ChatViewModel.CurrentFolderScopeId;
+        await WaitUntilAsync(() => bridge.LastListThreadsRequest?.WorkingDirectories is { } folders
+            && folders.SequenceEqual(EligibleSearchWorkingDirectories, StringComparer.OrdinalIgnoreCase));
+        vm.HistorySearchText = "needle";
+
+        Task search = vm.SearchHistoryAsync();
+        ThreadSearchRequest request = await searchStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        vm.SelectedThreadListScopeId = ChatViewModel.AllConversationsScopeId;
+        await replacementSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitUntilAsync(() => vm.ThreadRows.Any(row => row.SearchSnippet == "replacement search completed"));
+        await bridge.RaiseThreadSearchPartialAsync(new WorkerNotification<ThreadSearchPartialEvent>
+        {
+            Value = new ThreadSearchPartialEvent
+            {
+                RequestId = request.RequestId!,
+                Results = [new ThreadSearchHit { Thread = new ThreadSummary { Id = "retired-partial" } }],
+            },
+            StatePartitionFingerprint = request.StatePartitionFingerprint,
+            OwnerGeneration = request.OwnerGeneration,
+            ConnectionGeneration = request.ConnectionGeneration,
+        });
+        Assert.IsFalse(vm.ThreadRows.Any(row => row.Id == "retired-partial"),
+            "A partial result from a retired scope must not enter the history list.");
+        Assert.IsTrue(vm.ThreadRows.Any(row => row.Id == "replacement-search-result"),
+            "The replacement search must finish before checking that a stale partial did not replace its result.");
+
+        searchCompletion.SetResult(new ThreadSearchResult
+        {
+            Results = [new ThreadSearchHit { Thread = new ThreadSummary { Id = "retired-final" } }],
+        });
+#pragma warning disable VSTHRD003
+        await search;
+#pragma warning restore VSTHRD003
+        Assert.IsFalse(vm.ThreadRows.Any(row => row.Id == "retired-final"),
+            "A final result from a retired scope must remain discarded.");
+    }
+
+    [TestMethod]
+    public async Task SearchResultFromRetiredFolderScopeIsDropped()
+    {
+        var searchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var searchCompletion = new TaskCompletionSource<ThreadSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var replacementSearchStarted = new TaskCompletionSource<ThreadSearchRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int searchCalls = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ThreadListScopesResult = new ThreadListScopesResult { CurrentFolder = @"C:\workspace" },
+            ListThreadsRequestHandler = (request, _) => Task.FromResult(new ThreadPage
+            {
+                Threads = request.WorkingDirectories is null
+                    ? []
+                    : [new ThreadSummary { Id = "folder-eligible" }],
+            }),
+            SearchThreadsHandler = async (request, _) =>
+            {
+                if (Interlocked.Increment(ref searchCalls) == 1)
+                {
+                    searchStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+                    return await searchCompletion.Task;
+#pragma warning restore VSTHRD003
+                }
+
+                replacementSearchStarted.TrySetResult(request);
+                return new ThreadSearchResult
+                {
+                    Results = [new ThreadSearchHit
+                    {
+                        Thread = new ThreadSummary { Id = "replacement-search-result", Preview = "Replacement result" },
+                        Snippet = "replacement search completed",
+                    }],
+                };
+            },
+        };
+        using var vm = new ChatViewModel(
+            bridge,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }));
+        await bridge.PublishStateAsync(OwnerStatus("history-search-scope", 1, 1));
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        vm.SelectedThreadListScopeId = ChatViewModel.CurrentFolderScopeId;
+        await WaitUntilAsync(() => bridge.LastListThreadsRequest?.WorkingDirectories is { } folders
+            && folders.SequenceEqual(EligibleSearchWorkingDirectories, StringComparer.OrdinalIgnoreCase));
+        vm.HistorySearchText = "needle";
+
+        Task search = vm.SearchHistoryAsync();
+        await searchStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        vm.SelectedThreadListScopeId = ChatViewModel.AllConversationsScopeId;
+        await replacementSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitUntilAsync(() => vm.ThreadRows.Any(row => row.SearchSnippet == "replacement search completed"));
+        searchCompletion.TrySetResult(new ThreadSearchResult
+        {
+            Results = [new ThreadSearchHit { Thread = new ThreadSummary { Id = "folder-eligible" }, Snippet = "stale" }],
+        });
+#pragma warning disable VSTHRD003
+        await search;
+#pragma warning restore VSTHRD003
+
+        Assert.IsFalse(vm.ThreadRows.Any(row => row.Id == "folder-eligible" && row.SearchSnippet == "stale"),
+            "A result from a retired folder scope must not repopulate the history list.");
+        Assert.IsTrue(vm.ThreadRows.Any(row => row.SearchSnippet == "replacement search completed"),
+            "The replacement search must complete before the retired result is released.");
+    }
+
+    [TestMethod]
+    public async Task SelectingNewHistoryScopeRestartsSearchForThatScope()
+    {
+        var firstSearchStarted = new TaskCompletionSource<ThreadSearchRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstSearchCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scopedSearchStarted = new TaskCompletionSource<ThreadSearchRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scopedListFilterStarted = new TaskCompletionSource<IReadOnlyList<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int searchCalls = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ThreadListScopesResult = new ThreadListScopesResult { CurrentFolder = @"C:\workspace" },
+            ListThreadsRequestHandler = (request, _) =>
+            {
+                bool currentFolder = request.WorkingDirectories is not null
+                    && request.WorkingDirectories.SequenceEqual(EligibleSearchWorkingDirectories, StringComparer.OrdinalIgnoreCase);
+                if (currentFolder)
+                {
+                    scopedListFilterStarted.TrySetResult(request.WorkingDirectories!.ToArray());
+                }
+
+                return Task.FromResult(new ThreadPage
+                {
+                    Threads = currentFolder
+                        ? [
+                            new ThreadSummary { Id = "current-folder-match", Preview = "Current folder result" },
+                            new ThreadSummary { Id = "current-folder-search-match", Preview = "Current folder search result" },
+                        ]
+                        : [],
+                });
+            },
+            SearchThreadsHandler = async (request, cancellationToken) =>
+            {
+                if (Interlocked.Increment(ref searchCalls) == 1)
+                {
+                    firstSearchStarted.TrySetResult(request);
+                    try
+                    {
+                        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        firstSearchCanceled.TrySetResult();
+                        throw;
+                    }
+                }
+
+                scopedSearchStarted.TrySetResult(request);
+                return new ThreadSearchResult
+                {
+                    Results = [new ThreadSearchHit
+                    {
+                        Thread = new ThreadSummary { Id = "current-folder-search-match", Preview = "Current folder search result" },
+                        Snippet = "needle in current folder",
+                    }],
+                };
+            },
+        };
+        using var vm = new ChatViewModel(
+            bridge,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }));
+        await bridge.PublishStateAsync(OwnerStatus("history-search-restart", 1, 1));
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        await WaitUntilAsync(() => vm.ThreadListScopes.Any(scope => scope.Id == ChatViewModel.CurrentFolderScopeId));
+        vm.HistorySearchText = "needle";
+
+        Task firstSearch = vm.SearchHistoryAsync();
+        await firstSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        vm.SelectedThreadListScopeId = ChatViewModel.CurrentFolderScopeId;
+
+        ThreadSearchRequest scopedRequest = await scopedSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        IReadOnlyList<string> scopedDirectories = await scopedListFilterStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await firstSearchCanceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitUntilAsync(() => vm.ThreadRows.Any(row => row.SearchSnippet == "needle in current folder"));
+        await firstSearch;
+
+        Assert.AreEqual(2, searchCalls);
+        Assert.AreEqual("needle", scopedRequest.SearchTerm);
+        CollectionAssert.AreEqual(EligibleSearchWorkingDirectories, scopedDirectories.ToArray());
+        Assert.IsTrue(vm.ThreadRows.Any(row => row.SearchSnippet == "needle in current folder"),
+            "The replacement search must contribute a search result, not just a row from thread/list.");
+    }
+
+    [TestMethod]
+    public void SelectedThreadRow_IgnoresBindingNullDuringListRebuild()
+    {
+        using var vm = new ChatViewModel(
+            new FakeWorkerBridge(),
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        var activeThread = new ThreadSummary { Id = "active-history", Preview = "Active conversation" };
+        vm.SelectedThread = activeThread;
+        vm.Threads.Add(activeThread);
+        ThreadHistoryRowViewModel selectedRow = vm.ThreadRows.Single();
+        vm.SelectedThreadRow = selectedRow;
+
+        bool wroteTransientNullDuringRebuild = false;
+        vm.ThreadRows.CollectionChanged += (_, args) =>
+        {
+            if (args.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset)
+            {
+                wroteTransientNullDuringRebuild = true;
+                vm.SelectedThreadRow = null;
+            }
+        };
+        vm.Threads.Clear();
+        vm.Threads.Add(activeThread);
+
+        Assert.IsTrue(wroteTransientNullDuringRebuild);
+        Assert.AreSame(selectedRow, vm.SelectedThreadRow,
+            "A transient null write from WPF must not suppress the active row when the list is rebuilt.");
+        Assert.IsTrue(vm.ThreadRows.Contains(selectedRow));
+
+        vm.SelectedThreadRow = null;
+        Assert.IsNull(vm.SelectedThreadRow, "An explicit null selection outside a rebuild must clear the history row selection.");
+        Assert.AreSame(activeThread, vm.SelectedThread, "Clearing the history row selection must keep the active conversation open.");
+    }
+
+    [TestMethod]
+    public async Task ResetHistoryViewRestoresDefaultsAndKeepsTheActiveConversation()
+    {
+        var searchStarted = new TaskCompletionSource<ThreadSearchRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var searchCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSearch = new TaskCompletionSource<ThreadSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+            ThreadListScopesResult = new ThreadListScopesResult { CurrentFolder = @"C:\repo" },
+            ThreadSectionsResult = new ThreadSectionsResult
+            {
+                Sections = [new ThreadSectionInfo { Id = "inbox", Name = "Inbox" }],
+            },
+            ListThreadsRequestHandler = (request, _) => Task.FromResult(new ThreadPage
+            {
+                Threads = [new ThreadSummary { Id = "active-history", Preview = "Active conversation" }],
+            }),
+            SearchThreadsHandler = async (request, cancellationToken) =>
+            {
+                searchStarted.TrySetResult(request);
+                using CancellationTokenRegistration registration = cancellationToken.Register(() => searchCanceled.TrySetResult());
+#pragma warning disable VSTHRD003
+                return await releaseSearch.Task;
+#pragma warning restore VSTHRD003
+            },
+        };
+        using var vm = new ChatViewModel(
+            bridge,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }));
+        await bridge.PublishStateAsync(OwnerStatus("history-reset", 1, 1));
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        await WaitUntilAsync(() => vm.ThreadListScopes.Any(scope => scope.Id == ChatViewModel.CurrentFolderScopeId));
+
+        vm.SelectedThread = new ThreadSummary { Id = "active-history", Preview = "Active conversation" };
+        vm.SelectedThreadListScopeId = ChatViewModel.CurrentFolderScopeId;
+        await WaitUntilAsync(() => bridge.LastListThreadsRequest?.WorkingDirectories is { Count: 1 });
+        await WaitUntilAsync(() => vm.ThreadRows.Any(row => row.Id == "active-history"));
+        vm.SelectedThreadRow = vm.ThreadRows.First(row => row.Id == "active-history");
+        vm.ShowArchivedThreads = true;
+        await WaitUntilAsync(() => bridge.LastListThreadsRequest?.Archived == true);
+        vm.SelectedThreadSectionId = "inbox";
+        await WaitUntilAsync(() => bridge.LastListThreadsRequest?.SectionId == "inbox");
+        vm.HistorySearchText = "needle";
+        vm.IsHistoryDetailsExpanded = true;
+        vm.SelectedRevertTurnId = "turn-before";
+        vm.RelatedConversations.Add(new LinkedForkConversationViewModel(
+            new ThreadSummary { Id = "related-history", Preview = "Related conversation" },
+            "Related conversation",
+            _ => Task.CompletedTask));
+
+        Assert.AreEqual("active-history", vm.SelectedThreadRow?.Id);
+        Assert.IsTrue(vm.IsHistoryDetailsExpanded);
+        Assert.AreEqual(1, vm.RelatedConversations.Count);
+        await RunCommandAsync(vm.DeleteThreadCommand);
+        Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
+        Assert.IsFalse(vm.IsHistoryDetailsExpanded, "Opening a destructive confirmation must keep the details controls out of its way.");
+
+        Task search = vm.SearchHistoryAsync();
+        ThreadSearchRequest activeRequest = await searchStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual("needle", activeRequest.SearchTerm);
+
+        int listCallsBeforeReset = bridge.ListThreadsCallCount;
+        await RunCommandAsync(vm.ResetHistoryViewCommand);
+        await searchCanceled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitUntilAsync(() => bridge.ListThreadsCallCount > listCallsBeforeReset
+            && bridge.LastListThreadsRequest is
+            {
+                Archived: false,
+                SectionId: null,
+                SearchTerm: null,
+                WorkingDirectories: null,
+            });
+        releaseSearch.TrySetResult(new ThreadSearchResult
+        {
+            Results = [new ThreadSearchHit
+            {
+                Thread = new ThreadSummary { Id = "stale-history-result", Preview = "Stale search result" },
+                Snippet = "stale result from the previous view",
+            }],
+        });
+#pragma warning disable VSTHRD003
+        await search.WaitAsync(TimeSpan.FromSeconds(10));
+#pragma warning restore VSTHRD003
+
+        Assert.AreEqual(ChatViewModel.AllConversationsScopeId, vm.SelectedThreadListScopeId);
+        Assert.IsFalse(vm.ShowArchivedThreads);
+        Assert.AreEqual(string.Empty, vm.SelectedThreadSectionId);
+        Assert.AreEqual(string.Empty, vm.HistorySearchText);
+        Assert.IsFalse(vm.IsHistoryDetailsExpanded);
+        Assert.IsNull(vm.SelectedThreadRow);
+        Assert.AreEqual("active-history", vm.SelectedThread?.Id,
+            "Resetting the history view must not switch the conversation that is already open.");
+        Assert.IsNull(vm.SelectedRevertTurnId);
+        Assert.IsFalse(vm.IsThreadMutationConfirmationOpen);
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount,
+            "Reset dismisses the destructive confirmation without dispatching a mutation.");
+        Assert.AreEqual(0, vm.RelatedConversations.Count);
+        Assert.AreEqual(string.Empty, vm.LinkedForkStatusText);
+        Assert.AreEqual(string.Empty, vm.ThreadManagementStatusText);
+        Assert.IsFalse(bridge.LastListThreadsRequest?.Archived ?? true);
+        Assert.IsNull(bridge.LastListThreadsRequest?.SectionId);
+        Assert.IsNull(bridge.LastListThreadsRequest?.SearchTerm);
+        Assert.IsNull(bridge.LastListThreadsRequest?.WorkingDirectories);
+        Assert.IsFalse(vm.ThreadRows.Any(row => row.Id == "stale-history-result"),
+            "A late result from the canceled search must not repopulate the reset list.");
     }
 
     [TestMethod]

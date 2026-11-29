@@ -409,6 +409,20 @@ public sealed partial class ChatViewModel
             && generation == Volatile.Read(ref linkedForkRequestGeneration)
             && string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal);
 
+    private void ClearRelatedConversationsForHistoryReset()
+    {
+        Interlocked.Increment(ref linkedForkRequestGeneration);
+        RelatedConversations.Clear();
+        relatedConversationsParentId = null;
+        relatedConversationsNextCursor = null;
+        LinkedForkStatusText = string.Empty;
+        OnPropertyChanged(nameof(HasRelatedConversations));
+        OnPropertyChanged(nameof(HasMoreRelatedConversations));
+        LoadRelatedConversationsCommand.RaiseCanExecuteChanged();
+        LoadMoreRelatedConversationsCommand.RaiseCanExecuteChanged();
+        ReturnToLinkedParentCommand.RaiseCanExecuteChanged();
+    }
+
     private void OnLinkedForkContextChanged(object? sender, PropertyChangedEventArgs args)
     {
         if (args.PropertyName is nameof(Status) or nameof(SelectedThread) or nameof(IsThreadJoined))

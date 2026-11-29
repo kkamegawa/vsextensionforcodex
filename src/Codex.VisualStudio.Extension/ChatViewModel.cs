@@ -110,6 +110,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private InterruptibilityDiagnostic? lastInterruptibilityDiagnostic;
     private WorkerStatus status = new() { State = WorkerConnectionState.Disconnected, Message = "Open Codex to connect." };
     private ThreadSummary? selectedThread;
+    private bool historyRowSelectionCleared;
+    private bool isRebuildingThreadRows;
     private string? providerRejectedThreadId;
     private long selectedThreadGeneration;
     private string composerText = string.Empty;
@@ -452,14 +454,42 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     [DataMember]
     public ThreadHistoryRowViewModel? SelectedThreadRow
     {
-        get => selectedThread is null ? null : FindThreadRow(selectedThread.Id);
+        get => historyRowSelectionCleared || selectedThread is null ? null : FindThreadRow(selectedThread.Id);
         set
         {
-            if (value is not null && !string.Equals(selectedThread?.Id, value.Id, StringComparison.Ordinal))
+            if (value is null)
+            {
+                // WPF can write null synchronously while the bound ListBox items are rebuilt.
+                // Outside that rebuild, a null is an explicit request to clear the row selection.
+                if (!isRebuildingThreadRows)
+                {
+                    ClearHistoryRowSelection();
+                }
+
+                return;
+            }
+
+            historyRowSelectionCleared = false;
+            if (!string.Equals(selectedThread?.Id, value.Id, StringComparison.Ordinal))
             {
                 SelectedThread = value.Thread;
             }
+            else
+            {
+                OnPropertyChanged(nameof(SelectedThreadRow));
+            }
         }
+    }
+
+    private void ClearHistoryRowSelection()
+    {
+        if (historyRowSelectionCleared)
+        {
+            return;
+        }
+
+        historyRowSelectionCleared = true;
+        OnPropertyChanged(nameof(SelectedThreadRow));
     }
 
     public ObservableCollection<ChatItemViewModel> Items { get; } = new();
@@ -2006,6 +2036,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref selectedThread, value))
             {
+                historyRowSelectionCleared = false;
                 OnManagedSelectedThreadChanged();
                 ResetTranscriptSearchForThreadChange();
                 lock (threadHistoryStateGate)
@@ -2179,8 +2210,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     [DataMember]
     public bool IsComposerEmpty => string.IsNullOrEmpty(composerText);
 
-    // Two-way bound to the thread-history Popup.IsOpen. The History, Usage, and connection-target
-    // flyouts are mutually exclusive.
+    // Two-way bound to the in-tree thread-history panel. The History, Usage, and
+    // connection-target flyouts are mutually exclusive.
     [DataMember]
     public bool IsHistoryOpen
     {
@@ -2628,6 +2659,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     public bool HasHistoryNotice => IsHistoryOnly || IsHistoryStale || !string.IsNullOrWhiteSpace(ThreadAttachmentsStatusText);
 
     [DataMember]
+    public bool HasHistoryStatusText => !string.IsNullOrWhiteSpace(HistoryStatusText);
+
+    [DataMember]
     public bool IsHistoryStale
     {
         get => historyIsStale;
@@ -2647,7 +2681,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     public string HistoryStatusText
     {
         get => field;
-        private set => SetProperty(ref field, value);
+        private set
+        {
+            if (SetProperty(ref field, value))
+            {
+                OnPropertyChanged(nameof(HasHistoryStatusText));
+            }
+        }
     } = string.Empty;
 
     [DataMember]
@@ -4198,13 +4238,21 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void RebuildThreadRows()
     {
-        threadRows.Clear();
-        foreach (ThreadSummary thread in Threads)
+        isRebuildingThreadRows = true;
+        try
         {
-            threadRows.Add(GetOrCreateThreadRow(thread));
-        }
+            threadRows.Clear();
+            foreach (ThreadSummary thread in Threads)
+            {
+                threadRows.Add(GetOrCreateThreadRow(thread));
+            }
 
-        PruneThreadRows();
+            PruneThreadRows();
+        }
+        finally
+        {
+            isRebuildingThreadRows = false;
+        }
     }
 
     private void PruneThreadRows()

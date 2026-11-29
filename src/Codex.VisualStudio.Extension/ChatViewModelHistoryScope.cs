@@ -34,6 +34,7 @@ public sealed partial class ChatViewModel
     private OwnerSnapshot? threadListScopesOwner;
     private IReadOnlyList<string>? threadListWorkingDirectories;
     private long threadListScopeGeneration;
+    private long threadListScopeSelectionGeneration;
     private int threadListReloadPending;
 
     [DataMember]
@@ -59,7 +60,8 @@ public sealed partial class ChatViewModel
         {
             if (value is not null && SetProperty(ref selectedThreadListScopeId, value))
             {
-                _ = ApplyThreadListScopeAsync(value);
+                long selectionGeneration = Interlocked.Increment(ref threadListScopeSelectionGeneration);
+                _ = ApplyThreadListScopeAsync(value, selectionGeneration);
             }
         }
     }
@@ -108,23 +110,44 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private async Task ApplyThreadListScopeAsync(string scopeId)
+    private async Task ApplyThreadListScopeAsync(string scopeId, long selectionGeneration)
     {
         try
         {
+            bool applied = false;
             await OnUiAsync(() =>
             {
-                threadListWorkingDirectories = scopeId switch
+                if (selectionGeneration != Interlocked.Read(ref threadListScopeSelectionGeneration)
+                    || !string.Equals(selectedThreadListScopeId, scopeId, StringComparison.Ordinal))
                 {
-                    CurrentFolderScopeId when threadListScopes?.CurrentFolder is { } folder => [folder],
-                    RepositoryWorktreesScopeId when threadListScopes is { WorktreeFolders.Count: >= MinimumWorktreesForScope } scopes => scopes.WorktreeFolders,
-                    _ => null,
-                };
-                Interlocked.Increment(ref threadListScopeGeneration);
-                CancelHistorySearchAndAdvanceGeneration();
+                    return;
+                }
+
+                CancellationTokenSource? retiredSearch;
+                lock (threadHistoryStateGate)
+                {
+                    lock (historySearchCancellationGate)
+                    {
+                        threadListWorkingDirectories = scopeId switch
+                        {
+                            CurrentFolderScopeId when threadListScopes?.CurrentFolder is { } folder => [folder],
+                            RepositoryWorktreesScopeId when threadListScopes is { WorktreeFolders.Count: >= MinimumWorktreesForScope } scopes => scopes.WorktreeFolders.ToArray(),
+                            _ => null,
+                        };
+                        Interlocked.Increment(ref threadListScopeGeneration);
+                        retiredSearch = RetireHistorySearchAndAdvanceGenerationLocked();
+                    }
+                }
+                retiredSearch?.Cancel();
                 nextCursor = null;
                 RaiseCommandStates();
+                applied = true;
             }).ConfigureAwait(false);
+
+            if (!applied)
+            {
+                return;
+            }
 
             if (settings.ExperimentalApiEnabled && !string.IsNullOrWhiteSpace(historySearchText))
             {
@@ -189,8 +212,17 @@ public sealed partial class ChatViewModel
     {
         threadListScopes = null;
         threadListScopesOwner = null;
-        threadListWorkingDirectories = null;
-        Interlocked.Increment(ref threadListScopeGeneration);
+        CancellationTokenSource? retiredSearch;
+        lock (threadHistoryStateGate)
+        {
+            lock (historySearchCancellationGate)
+            {
+                threadListWorkingDirectories = null;
+                Interlocked.Increment(ref threadListScopeGeneration);
+                retiredSearch = RetireHistorySearchAndAdvanceGenerationLocked();
+            }
+        }
+        retiredSearch?.Cancel();
         Volatile.Write(ref threadListReloadPending, 0);
         ThreadListScopes.Clear();
         ThreadListScopes.Add(new ThreadListScopeOption(AllConversationsScopeId, IsJapaneseUi ? "すべて" : "All"));
