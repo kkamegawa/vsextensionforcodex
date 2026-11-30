@@ -1264,3 +1264,11 @@ Tracking: Issue #284 under Issue #269. Approved platform plan: `plan/2026-11-15/
 - [x] Preserve the existing VSIX artifact filename and draft release behavior. Supply the repository and tag explicitly, verify the remote tag still resolves to the validated commit, and require an existing tag during draft creation.
 - [x] Parsed the staged YAML and PowerShell blocks. Mocked GitHub commands verify the explicit repository, escaped tag lookup, API failure and moved-tag rejection, and unchanged VSIX asset label. Three- and four-part numeric tag versions normalize correctly. No real release was created.
 - [ ] Manual validation-only execution is supplied by the next stacked change; this refactor remains tag-triggered only. Actual .NET 10 release-workflow execution and Visual Studio 18.12 acceptance remain outstanding.
+### 2026-11-30: Release validation stack, step 2
+
+Tracking: Issue #284 under Issue #269; stacked on PR #346. Approved platform plan: `plan/2026-11-15/vs2026-dotnet10-codex-cli-0-169`.
+
+- [x] Added manual workflow dispatch that runs the existing .NET 10 restore, build, all tests, package inspection, and evidence upload with read-only repository contents permission. The tag ancestry step, release VSIX artifact upload, and write-enabled publication job remain tag-push-only.
+- [x] Derive the manual VSIX version from the repository's single unconditional `VersionPrefix`. Reject missing, duplicate, conditioned, and nonnumeric values; retain tag version normalization for tag-triggered releases.
+- [x] Staged YAML and extracted PowerShell validation passed. Mock cases cover the current manual version, three- and four-part tag versions, malformed tags, and missing/duplicate/conditioned properties. No real release was created during these checks.
+- [x] Before creating the second PR, Release workflow dispatch run 46440402641 at commit 5660dde passed with .NET SDK 10.0.404: 0 build warnings/errors, Core 870 passed, UI 800 passed, zero skips/retries, and all 24 VSIX inspection checks passed. The tag ancestry step and release artifact upload were skipped, and the publish job was skipped; no tag or release was created. The recorded execution used the stacked branch; Issue #284 closes when the verified stack reaches main.

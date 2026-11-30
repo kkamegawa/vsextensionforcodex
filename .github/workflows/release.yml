@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -24,6 +25,7 @@ jobs:
 
       - name: Verify tag is on main branch
         id: verify_tag
+        if: github.event_name == 'push'
         shell: pwsh
         run: |
           # Ensure the tagged commit is reachable from origin/main so that releases are only
@@ -44,14 +46,24 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          # vX.Y.Z   -> X.Y.Z.0  (three-part tags get a zero revision digit)
-          # vX.Y.Z.W -> X.Y.Z.W  (four-part tags are used as-is for hotfix re-publishes)
-          $rawTag = $env:RELEASE_TAG
-          $semver = $rawTag.TrimStart('v')
-          if ($semver -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
-            throw "Tag '$rawTag' does not match the required version format. Expected vX.Y.Z or vX.Y.Z.W (numeric parts only)."
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $rawTag = $env:RELEASE_TAG
+            $semver = $rawTag.TrimStart('v')
+            if ($semver -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+              throw "Tag '$rawTag' does not match the required version format. Expected vX.Y.Z or vX.Y.Z.W (numeric parts only)."
+            }
+            $vsixVersion = if ($semver.Split('.').Count -eq 3) { "$semver.0" } else { $semver }
           }
-          $vsixVersion = if ($semver.Split('.').Count -eq 3) { "$semver.0" } else { $semver }
+          else {
+            [xml]$buildProps = Get-Content -LiteralPath 'Directory.Build.props' -Raw
+            $versionNodes = @($buildProps.SelectNodes('/Project/PropertyGroup/VersionPrefix'))
+            if ($versionNodes.Count -ne 1) { throw "Expected exactly one VersionPrefix in Directory.Build.props; found $($versionNodes.Count)." }
+            $versionNode = $versionNodes[0]
+            if ($versionNode.ParentNode.Attributes['Condition'] -or $versionNode.Attributes['Condition']) { throw "Directory.Build.props VersionPrefix must be unconditional." }
+            $semver = $versionNode.InnerText.Trim()
+            if ($semver -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw "Directory.Build.props VersionPrefix '$semver' must contain three or four numeric components." }
+            $vsixVersion = if ($semver.Split('.').Count -eq 3) { "$semver.0" } else { $semver }
+          }
           Write-Host "VSIX version: $vsixVersion"
           "vsix_version=$vsixVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
@@ -166,6 +178,7 @@ jobs:
           "vsix_name=$($vsix.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Upload VSIX artifact
+        if: github.event_name == 'push'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: CodexForVisualStudio-vsix
