@@ -16,10 +16,60 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     private readonly RemoteStartupLimits limits;
     private readonly RemoteWatchdogTiming watchdogTiming;
     private readonly TimeProvider timeProvider;
-    private static readonly Regex ProviderEndpointUrlRegex = new(
-        @"(?i)(?<![a-z0-9])(?:[a-z][a-z0-9+.-]*://|//)[^\s<>""'']+|(?<![a-z0-9])(?:localhost|(?:[a-z0-9-]+\.)+[a-z0-9-]+|(?:\d{1,3}\.){3}\d{1,3})(?::\d+(?:[/?#][^\s<>""'']*)?|[/?#][^\s<>""'']*)|\[(?:[0-9a-f:.%]+)\](?::\d+(?:[/?#][^\s<>""'']*)?|[/?#][^\s<>""'']*)",
+    private static readonly Regex ProviderEndpointCandidateRegex = new(
+        @"(?i)(?<![a-z0-9])(?:[a-z][a-z0-9+.-]*://|//)[^\s<>""'']+|\[[^\]\s]+\](?::\d+)?(?:[/\\?#][^\s<>""'']*)?|(?<![a-z0-9])(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+|localhost|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?:[/\\?#][^\s<>""'']*)?\.?|(?<![a-z0-9])(?:[0-9a-f]{0,4}:){2,}[0-9a-f:.]+\.?",
         RegexOptions.CultureInvariant | RegexOptions.Compiled,
         TimeSpan.FromMilliseconds(100));
+    private static readonly Regex VersionAssignmentPrefixRegex = new(
+        @"(?i)(?:\b(?:(?:assembly|file|product)\s*)?version\s*(?:[=:]\s*)?|\brequires\s+version\s+|\bv\s*[=:]\s*)$",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+    private static readonly Regex VersionHintPrefixRegex = new(
+        @"(?i)(?:\bassembly\s+|\bbuild(?:\s+version)?\s*(?:[=:]\s*)?)$",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+    private static readonly Regex DottedAssemblyTypePrefixRegex = new(
+        @"(?i)\b(?:Microsoft|System|Windows|Newtonsoft|OpenAI|Azure|Codex|StreamJsonRpc)(?:\.[A-Z][A-Za-z0-9_]*)+\s*$",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+    private static readonly Regex EndpointLabelPrefixRegex = new(
+        @"(?i)\b[a-z0-9_-]*(?:endpoint|host|server|address|gateway|url|uri)[a-z0-9_-]*\s*[:=]\s*$",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+    private static readonly Regex FilePathLabelPrefixRegex = new(
+        @"(?i)\b(?:relative|relativepath|file|filepath|source|sourcepath|directory|folder|workingdirectory|projectpath|root|bin|src)\s*[:=]\s*$",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(100));
+    // Bare hostnames can resemble dotted namespaces. Require a full host shape and
+    // suppress PascalCase namespace-style names unless the surrounding key says host/endpoint.
+    private static readonly HashSet<string> BareHostSuffixes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "com", "org", "net", "edu", "gov", "mil", "int", "biz", "info", "name", "pro", "aero", "coop", "museum",
+        "io", "ai", "dev", "app", "cloud", "online", "tech", "site", "xyz", "me", "tv", "co",
+        "uk", "de", "jp", "fr", "ca", "au", "nz", "ch", "se", "no", "fi", "es", "it", "nl", "be", "eu", "cn", "kr", "us", "in", "br", "ru", "za", "sg", "tw", "hk", "ie", "dk", "pl", "cz", "at", "pt", "gr", "tr", "mx", "ar", "cl", "il", "sa", "ae",
+        "local", "localhost", "internal", "corp", "lan", "home", "test", "invalid", "example", "onion",
+    };
+    private static readonly HashSet<string> TwoLabelBareHostSuffixes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "com", "org", "net", "edu", "gov", "mil", "int", "biz",
+        "io", "ai", "dev", "app", "cloud", "online", "tech", "site", "xyz", "me", "tv", "co",
+        "uk", "de", "jp", "fr", "ca", "au", "nz", "ch", "se", "no", "fi", "es", "it", "nl", "be", "eu", "cn", "kr", "us", "in", "br", "ru", "za", "sg", "tw", "hk", "ie", "dk", "cz", "at", "pt", "gr", "tr", "mx", "ar", "cl", "il", "sa", "ae", "cc", "md", "py", "sh", "rs",
+    };
+    private static readonly HashSet<string> EndpointLikeHostLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "api", "auth", "db", "database", "endpoint", "gateway", "host", "hostname", "mcp", "server", "service", "svc", "url", "uri", "www",
+    };
+    private static readonly HashSet<string> EndpointPathHostSuffixes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "com", "org", "net", "edu", "gov", "mil", "int", "biz", "info", "name", "pro", "aero", "coop", "museum",
+        "io", "ai", "dev", "app", "cloud", "online", "tech", "site", "xyz", "me", "tv", "co",
+        "uk", "de", "jp", "fr", "ca", "au", "nz", "ch", "se", "no", "fi", "es", "it", "nl", "be", "eu", "cn", "kr", "us", "in", "br", "ru", "za", "sg", "tw", "hk", "ie", "dk", "pl", "cz", "at", "pt", "gr", "tr", "mx", "ar", "cl", "il", "sa", "ae", "cc", "md", "py", "sh", "rs",
+        "local", "localhost", "internal", "corp", "lan", "home", "test", "invalid", "example", "onion",
+    };
+    private static readonly HashSet<string> FileDiagnosticExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "bat", "c", "cc", "cfg", "clj", "cljs", "cljc", "cmd", "config", "cpp", "cxx", "cs", "cshtml", "csproj", "csx", "css", "dart", "dll", "elm", "erl", "ex", "exe", "fs", "fsproj", "go", "gradle", "groovy", "h", "haskell", "hh", "hpp", "hrl", "hs", "html", "ini", "ipynb", "java", "js", "jsx", "json", "kt", "kts", "less", "log", "lua", "md", "mjs", "cjs", "php", "pl", "pdb", "properties", "props", "ps1", "psd1", "psm1", "py", "r", "razor", "rb", "rs", "scala", "scss", "sh", "sln", "slnx", "sql", "swift", "targets", "toml", "ts", "tsx", "txt", "vb", "vbproj", "vue", "xaml", "xml", "yaml", "yml",
+    };
     private readonly string workerInstanceId = Guid.NewGuid().ToString("N");
     private readonly SemaphoreSlim connectionTransitionGate = new(1, 1);
 
@@ -71,6 +121,8 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         this.timeProvider = timeProvider ?? TimeProvider.System;
         session.ConversationEventReceived += PublishEventAsync;
         session.ThreadReadStateChanged += PublishThreadReadStateChangedAsync;
+        session.ThreadSearchPartial += PublishThreadSearchPartialAsync;
+        session.ThreadHistoryChanged += PublishThreadHistoryChangedAsync;
         session.ApprovalRequested += PublishApprovalAsync;
         session.ApprovalResolved += PublishApprovalResolvedAsync;
         session.AccountStatusChanged += PublishAccountStatusAsync;
@@ -1039,7 +1091,10 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     {
         try
         {
-            string sanitized = ProviderEndpointUrlRegex.Replace(redactor.Redact(message), "[endpoint redacted]");
+            string redactedMessage = redactor.Redact(message);
+            string sanitized = ProviderEndpointCandidateRegex.Replace(
+                redactedMessage,
+                match => RedactEndpointCandidate(match.Value, redactedMessage, match.Index));
             return sanitized.Length > 512
                 ? string.Concat(sanitized.AsSpan(0, 511), "…")
                 : sanitized;
@@ -1049,6 +1104,244 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
             return "The app-server returned an error whose details could not be safely processed.";
         }
     }
+
+    private static string RedactEndpointCandidate(string candidate, string message, int candidateStart)
+    {
+        int contentLength = candidate.Length;
+        while (contentLength > 0 && candidate[contentLength - 1] is '.' or ',' or ';' or '!' or '?')
+        {
+            contentLength--;
+        }
+
+        string endpoint = candidate[..contentLength];
+        string punctuation = candidate[contentLength..];
+        int contextStart = Math.Max(0, candidateStart - 128);
+        string versionContext = message.Substring(contextStart, candidateStart - contextStart);
+        bool hasEndpointLabel = EndpointLabelPrefixRegex.IsMatch(versionContext);
+        bool isVersionLiteral = !hasEndpointLabel
+            && IsIpv4Literal(endpoint)
+            && (VersionAssignmentPrefixRegex.IsMatch(versionContext)
+                || (!IsPrivateOrLoopbackIpv4(endpoint)
+                    && (VersionHintPrefixRegex.IsMatch(versionContext)
+                        || DottedAssemblyTypePrefixRegex.IsMatch(versionContext))));
+        bool followsPathSeparator = candidateStart > 0 && message[candidateStart - 1] is '/' or '\\';
+        bool hasUncServerPrefix = candidateStart >= 2
+            && message[candidateStart - 1] == '\\'
+            && message[candidateStart - 2] == '\\';
+        bool hasFilePathLabel = FilePathLabelPrefixRegex.IsMatch(versionContext);
+        bool hasExplicitEndpointSyntax = endpoint.StartsWith("//", StringComparison.Ordinal)
+            || endpoint.Contains("://", StringComparison.OrdinalIgnoreCase)
+            || endpoint.StartsWith('[')
+            || IsIpLiteral(endpoint)
+            || HasExplicitPortSyntax(endpoint);
+        if (!hasEndpointLabel
+            && !hasExplicitEndpointSyntax
+            && !hasUncServerPrefix
+            && (followsPathSeparator || hasFilePathLabel))
+        {
+            return candidate;
+        }
+
+        return !isVersionLiteral && IsProviderEndpoint(endpoint, hasEndpointLabel)
+            ? string.Concat("[endpoint redacted]", punctuation)
+            : candidate;
+    }
+
+    private static bool IsProviderEndpoint(string candidate, bool hasEndpointLabel)
+    {
+        if (candidate.StartsWith("//", StringComparison.Ordinal)
+            || candidate.Contains("://", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (candidate.Length > 0 && candidate[0] == '[')
+        {
+            int closingBracket = candidate.IndexOf(']');
+            if (closingBracket <= 1)
+            {
+                return false;
+            }
+
+            return System.Net.IPAddress.TryParse(candidate[1..closingBracket], out System.Net.IPAddress? bracketedAddress)
+                && bracketedAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+        }
+
+        if (IsIpLiteral(candidate))
+        {
+            return true;
+        }
+
+        int pathStart = candidate.IndexOfAny(['/', '\\', '?', '#']);
+        bool hasExplicitPath = pathStart >= 0;
+        string hostAndPort = pathStart >= 0 ? candidate[..pathStart] : candidate;
+        string host = hostAndPort;
+        bool hasExplicitPort = false;
+        int port = 0;
+        int colon = hostAndPort.LastIndexOf(':');
+        if (colon >= 0)
+        {
+            if (hostAndPort.IndexOf(':') != colon
+                || !int.TryParse(hostAndPort.AsSpan(colon + 1), out port)
+                || port is < 0 or > 65535)
+            {
+                return false;
+            }
+
+            host = hostAndPort[..colon];
+            hasExplicitPort = true;
+        }
+
+        if (IsIpLiteral(host))
+        {
+            return true;
+        }
+
+        if (string.Equals(host.TrimEnd('.'), "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        bool hasFileDiagnosticPath = hasExplicitPath && HasFileDiagnosticPath(candidate[pathStart..]);
+        return IsRecognizedDnsHost(host, hasExplicitPort, hasExplicitPath, hasEndpointLabel, hasFileDiagnosticPath, port);
+    }
+
+    private static bool IsIpLiteral(string value)
+    {
+        if (value.Contains(':'))
+        {
+            return System.Net.IPAddress.TryParse(value, out System.Net.IPAddress? address)
+                && address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6;
+        }
+
+        return IsIpv4Literal(value);
+    }
+
+    private static bool IsIpv4Literal(string value)
+    {
+        string[] octets = value.Split('.');
+        return octets.Length == 4
+            && octets.All(octet => byte.TryParse(octet, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _));
+    }
+
+    private static bool IsPrivateOrLoopbackIpv4(string value)
+    {
+        string[] octets = value.Split('.');
+        if (octets.Length != 4
+            || !octets.All(octet => byte.TryParse(octet, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out _)))
+        {
+            return false;
+        }
+
+        byte first = byte.Parse(octets[0], System.Globalization.CultureInfo.InvariantCulture);
+        byte second = byte.Parse(octets[1], System.Globalization.CultureInfo.InvariantCulture);
+        return first is 0 or 10 or 127
+            || (first == 169 && second == 254)
+            || (first == 172 && second is >= 16 and <= 31)
+            || (first == 192 && second == 168)
+            || (first == 100 && second is >= 64 and <= 127);
+    }
+
+    private static bool HasExplicitPortSyntax(string candidate)
+    {
+        int pathStart = candidate.IndexOfAny(['/', '\\', '?', '#']);
+        string hostAndPort = pathStart >= 0 ? candidate[..pathStart] : candidate;
+        int colon = hostAndPort.LastIndexOf(':');
+        return colon > 0
+            && hostAndPort.IndexOf(':') == colon
+            && int.TryParse(hostAndPort.AsSpan(colon + 1), out int port)
+            && port is >= 0 and <= 65535;
+    }
+
+    private static bool HasFileDiagnosticPath(string pathAndQuery)
+    {
+        int queryStart = pathAndQuery.IndexOfAny(['?', '#']);
+        string path = queryStart >= 0 ? pathAndQuery[..queryStart] : pathAndQuery;
+        int segmentStart = Math.Max(path.LastIndexOf('/'), path.LastIndexOf('\\')) + 1;
+        string fileName = path[segmentStart..];
+        int extensionStart = fileName.LastIndexOf('.');
+        return extensionStart >= 0
+            && extensionStart < fileName.Length - 1
+            && FileDiagnosticExtensions.Contains(fileName[(extensionStart + 1)..]);
+    }
+
+    private static bool IsRecognizedDnsHost(
+        string host,
+        bool hasExplicitPort,
+        bool hasExplicitPath,
+        bool hasEndpointLabel,
+        bool hasFileDiagnosticPath,
+        int port)
+    {
+        string normalized = host.TrimEnd('.');
+        if (string.Equals(normalized, "localhost", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string[] labels = normalized.Split('.');
+        if (labels.Length < 2
+            || labels.Any(label => label.Length is < 1 or > 63
+                || label[0] == '-'
+                || label[^1] == '-'
+                || label.Any(character => !char.IsAsciiLetterOrDigit(character) && character != '-')))
+        {
+            return false;
+        }
+
+        if (hasExplicitPath)
+        {
+            if (hasEndpointLabel)
+            {
+                return true;
+            }
+
+            if (LooksLikePascalCaseNamespace(labels))
+            {
+                return false;
+            }
+
+            return !hasFileDiagnosticPath
+                || EndpointPathHostSuffixes.Contains(labels[^1])
+                || !FileDiagnosticExtensions.Contains(labels[^1]);
+        }
+
+        if (hasExplicitPort)
+        {
+            if (!FileDiagnosticExtensions.Contains(labels[^1]) || hasEndpointLabel)
+            {
+                return true;
+            }
+
+            if (EndpointLikeHostLabels.Contains(labels[0]))
+            {
+                return true;
+            }
+
+            // A real high port on a .pl host is unambiguous enough to redact; for other
+            // extensions a numeric suffix is more likely to be a source line.
+            return string.Equals(labels[^1], "pl", StringComparison.OrdinalIgnoreCase)
+                && port > 1023;
+        }
+
+        // A two-label dotted name is just as likely to be a namespace, property, or
+        // filename as a host. Keep the reserved example domain useful in diagnostics,
+        // but require an additional label for other bare DNS candidates.
+        return hasEndpointLabel
+            || (labels.Length >= 2
+                && labels[0].Length > 1
+                && !LooksLikePascalCaseNamespace(labels)
+                && (labels.Length >= 3
+                    ? BareHostSuffixes.Contains(labels[^1])
+                    : TwoLabelBareHostSuffixes.Contains(labels[^1]))
+                && !FileDiagnosticExtensions.Contains(labels[^1]));
+    }
+
+    private static bool LooksLikePascalCaseNamespace(string[] labels)
+        => labels.Length >= 2
+            && labels.All(label => char.IsUpper(label[0]))
+            && (labels.Any(label => label.Length > 1 && label.Skip(1).Any(char.IsLower))
+                || string.Equals(string.Join('.', labels), "ASP.NET", StringComparison.OrdinalIgnoreCase));
 
     private static string? ReadProviderErrorCode(JsonElement? errorData)
         => errorData is { ValueKind: JsonValueKind.Object } element
@@ -1083,11 +1376,75 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
+    internal async Task<T> ExecuteOwnerScopedMutationAsync<T>(
+        OwnerScopedRequest request,
+        Func<Task<T>> operation,
+        CancellationToken cancellationToken)
+        where T : WorkerGenerationResult
+    {
+        // Invoke the session operation while the transition gate is still held. The session method
+        // captures its ConnectionContext synchronously before its first await; releasing the gate
+        // between owner validation and that capture could route a destructive request to a newer
+        // account or connection. Do not await the operation itself while holding the gate because
+        // its response can wait on notifications that need the transition gate.
+        await connectionTransitionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        ConnectionTargetSnapshot captured;
+        Task<T> operationTask;
+        ConnectionTargetSnapshot? previous = requestEmissionTarget.Value;
+        try
+        {
+            captured = ValidateOwnerScope(request);
+            requestEmissionTarget.Value = captured;
+            operationTask = operation();
+        }
+        finally
+        {
+            requestEmissionTarget.Value = previous;
+            ReleaseTransitionGate();
+        }
+
+        T result;
+        try
+        {
+            result = await operationTask.ConfigureAwait(false);
+        }
+        catch (ThreadMutationPreDispatchRejectedException exception)
+        {
+            throw new LocalRpcException(redactor.Redact(exception.Message))
+            {
+                ErrorCode = WorkerErrorCodes.PreDispatchRejected,
+            };
+        }
+
+        result.StatePartitionFingerprint = captured.StatePartitionFingerprint;
+        result.OwnerGeneration = captured.OwnerGeneration;
+        result.ConnectionGeneration = captured.Generation;
+        return result;
+    }
+
     public Task<ThreadPage> ListThreadsAsync(ListThreadsRequest request, CancellationToken cancellationToken)
         => ExecuteOwnerScopedGenerationAsync(
             request,
-            () => session.ListThreadsAsync(request.Cursor, request.WorkingDirectories, cancellationToken),
+            () => session.ListThreadsAsync(request.Cursor, request.WorkingDirectories, request.Archived, request.SearchTerm, request.SectionId, request.IncludeAttachedThreads, cancellationToken),
             cancellationToken);
+
+    public Task<ThreadSectionsResult> ListThreadSectionsAsync(GetThreadListScopesRequest request, CancellationToken cancellationToken)
+        => ExecuteOwnerScopedGenerationAsync(request, () => session.ListThreadSectionsAsync(cancellationToken), cancellationToken);
+
+    public Task<ThreadMutationResult> ArchiveThreadAsync(ThreadMutationRequest request, CancellationToken cancellationToken)
+        => ExecuteOwnerScopedMutationAsync(request, () => session.ArchiveThreadAsync(request, cancellationToken), cancellationToken);
+
+    public Task<ThreadMutationResult> UnarchiveThreadAsync(ThreadMutationRequest request, CancellationToken cancellationToken)
+        => ExecuteOwnerScopedMutationAsync(request, () => session.UnarchiveThreadAsync(request, cancellationToken), cancellationToken);
+
+    public Task<ThreadMutationResult> DeleteThreadAsync(ThreadMutationRequest request, CancellationToken cancellationToken)
+        => ExecuteOwnerScopedMutationAsync(request, () => session.DeleteThreadAsync(request, cancellationToken), cancellationToken);
+
+    public Task<ThreadMutationResult> RevertThreadAsync(ThreadMutationRequest request, CancellationToken cancellationToken)
+        => ExecuteOwnerScopedMutationAsync(request, () => session.RevertThreadAsync(request, cancellationToken), cancellationToken);
+
+    public Task<ThreadSearchResult> SearchThreadsAsync(ThreadSearchRequest request, CancellationToken cancellationToken)
+        => ExecuteOwnerScopedGenerationAsync(request, () => session.SearchThreadsAsync(request, cancellationToken), cancellationToken);
 
     public Task<ThreadListScopesResult> GetThreadListScopesAsync(GetThreadListScopesRequest request, CancellationToken cancellationToken)
         => ExecuteOwnerScopedAsync(request, () => session.GetThreadListScopesAsync(cancellationToken), cancellationToken);
@@ -1564,6 +1921,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
             StopWatchdog();
             ObserveRemoteConnection(null);
             DetachProcessObservers();
+            DetachSessionObservers();
             await session.DisposeAsync().ConfigureAwait(false);
         }
         finally
@@ -1603,6 +1961,34 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
 
         connectionTransitionGate.Dispose();
         lifetime.Dispose();
+    }
+
+    private void DetachSessionObservers()
+    {
+        session.ConversationEventReceived -= PublishEventAsync;
+        session.ThreadReadStateChanged -= PublishThreadReadStateChangedAsync;
+        session.ThreadSearchPartial -= PublishThreadSearchPartialAsync;
+        session.ThreadHistoryChanged -= PublishThreadHistoryChangedAsync;
+        session.ApprovalRequested -= PublishApprovalAsync;
+        session.ApprovalResolved -= PublishApprovalResolvedAsync;
+        session.AccountStatusChanged -= PublishAccountStatusAsync;
+        session.ApprovalAuditRecorded -= PublishApprovalAuditAsync;
+        session.UserInputRequested -= PublishUserInputAsync;
+        session.UserInputResolved -= PublishUserInputResolvedAsync;
+        session.PermissionRequested -= PublishPermissionAsync;
+        session.PermissionResolved -= PublishPermissionResolvedAsync;
+        session.McpElicitationRequested -= PublishMcpElicitationAsync;
+        session.McpElicitationResolved -= PublishMcpElicitationResolvedAsync;
+        session.UnsupportedInteraction -= PublishUnsupportedInteractionAsync;
+        session.InteractionAuthStatusChanged -= PublishInteractionAuthStatusAsync;
+        session.ContextCompacted -= PublishContextCompactedAsync;
+        session.ReviewModeChanged -= PublishReviewModeChangedAsync;
+        session.ThreadGoalChanged -= PublishThreadGoalChangedAsync;
+        session.RateLimitsChanged -= PublishRateLimitsChangedAsync;
+        session.EffectiveApprovalStateChanged -= PublishEffectiveApprovalStateAsync;
+        session.SkillsChanged -= PublishSkillsChangedAsync;
+        session.ThreadAttachmentUpdated -= OnThreadAttachmentUpdatedAsync;
+        session.WindowsSandboxSetupCompleted -= PublishWindowsSandboxSetupChangedAsync;
     }
 
     private async Task<WorkerStatus> SetStatusAsync(
@@ -2021,6 +2407,32 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         await clientRpc.NotifyWithParameterObjectAsync(
             "observer/threadReadStateChanged",
             new { notification = Stamp(value) }).ConfigureAwait(false);
+    }
+
+    private async Task PublishThreadSearchPartialAsync(ThreadSearchPartialEvent value, CancellationToken cancellationToken)
+    {
+        if (!MatchesCurrentOwner(value) || !IsCurrentEmission() || clientRpc is null) return;
+        await clientRpc.NotifyWithParameterObjectAsync(
+            "observer/threadSearchPartial", new { notification = Stamp(value) }).ConfigureAwait(false);
+    }
+
+    private async Task PublishThreadHistoryChangedAsync(ThreadHistoryChangedEvent value, CancellationToken cancellationToken)
+    {
+        if (!MatchesCurrentOwner(value) || !IsCurrentEmission() || clientRpc is null) return;
+        await clientRpc.NotifyWithParameterObjectAsync(
+            "observer/threadHistoryChanged", new { notification = Stamp(value) }).ConfigureAwait(false);
+    }
+
+    private bool MatchesCurrentOwner(WorkerGenerationResult value)
+    {
+        ConnectionTargetSnapshot current = SnapshotTarget();
+        // Session connection generations advance only after session initialization begins, while
+        // Worker generations advance for every connection attempt. They can differ after a failed
+        // start/handshake followed by a successful retry. The session fences notifications against
+        // its captured ConnectionContext before raising these events; IsCurrentEmission additionally
+        // fences any request/process emission against the Worker target generation.
+        return value.OwnerGeneration == current.OwnerGeneration
+            && string.Equals(value.StatePartitionFingerprint, current.StatePartitionFingerprint, StringComparison.Ordinal);
     }
 
     private async Task PublishRateLimitsChangedAsync(RateLimitsResult value, CancellationToken cancellationToken)

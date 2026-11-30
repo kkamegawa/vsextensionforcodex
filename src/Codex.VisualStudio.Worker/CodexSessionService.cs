@@ -47,6 +47,18 @@ public partial interface ICodexSessionService : IAsyncDisposable
         remove { }
     }
 
+    event Func<ThreadSearchPartialEvent, CancellationToken, Task>? ThreadSearchPartial
+    {
+        add { }
+        remove { }
+    }
+
+    event Func<ThreadHistoryChangedEvent, CancellationToken, Task>? ThreadHistoryChanged
+    {
+        add { }
+        remove { }
+    }
+
     event Func<ApprovalRequest, CancellationToken, Task>? ApprovalRequested;
 
     event Func<string, CancellationToken, Task>? ApprovalResolved;
@@ -164,6 +176,21 @@ public partial interface ICodexSessionService : IAsyncDisposable
     Task<ThreadPage> ListThreadsAsync(string? cursor, CancellationToken cancellationToken);
 
     Task<ThreadPage> ListThreadsAsync(string? cursor, IReadOnlyList<string>? workingDirectories, CancellationToken cancellationToken);
+
+    Task<ThreadPage> ListThreadsAsync(string? cursor, IReadOnlyList<string>? workingDirectories, bool archived, string? searchTerm, string? sectionId, CancellationToken cancellationToken)
+        => ListThreadsAsync(cursor, workingDirectories, cancellationToken);
+
+    Task<ThreadPage> ListThreadsAsync(string? cursor, IReadOnlyList<string>? workingDirectories, bool archived, string? searchTerm, string? sectionId, bool includeAttachedThreads, CancellationToken cancellationToken)
+        => includeAttachedThreads
+            ? Task.FromException<ThreadPage>(new NotSupportedException("This session cannot request attached conversations in a complete thread list."))
+            : ListThreadsAsync(cursor, workingDirectories, archived, searchTerm, sectionId, cancellationToken);
+
+    Task<ThreadSectionsResult> ListThreadSectionsAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+    Task<ThreadMutationResult> ArchiveThreadAsync(ThreadMutationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+    Task<ThreadMutationResult> UnarchiveThreadAsync(ThreadMutationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+    Task<ThreadMutationResult> DeleteThreadAsync(ThreadMutationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+    Task<ThreadMutationResult> RevertThreadAsync(ThreadMutationRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
+    Task<ThreadSearchResult> SearchThreadsAsync(ThreadSearchRequest request, CancellationToken cancellationToken) => throw new NotSupportedException();
 
     Task<ThreadListScopesResult> GetThreadListScopesAsync(CancellationToken cancellationToken);
 
@@ -381,6 +408,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private readonly GitWorktreeScope gitWorktreeScope = new();
     private readonly Lock turnStateLock = new();
     private readonly HashSet<TurnKey> completedTurnIds = new();
+    private readonly Dictionary<(long ConnectionGeneration, string ThreadId), HashSet<BusyTurnIdentity>> knownBusyTurnsByThread = [];
     private string? activeRootTurnId;
     // Thread whose turn/start request is in flight. Its turn notifications can arrive before the
     // response updates ActiveThreadId, so they must not be treated as another thread's events.
@@ -449,6 +477,10 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     public event Func<ConversationEvent, CancellationToken, Task>? ConversationEventReceived;
 
     public event Func<ThreadReadStateChangedEvent, CancellationToken, Task>? ThreadReadStateChanged;
+
+    public event Func<ThreadSearchPartialEvent, CancellationToken, Task>? ThreadSearchPartial;
+
+    public event Func<ThreadHistoryChangedEvent, CancellationToken, Task>? ThreadHistoryChanged;
 
     public event Func<ApprovalRequest, CancellationToken, Task>? ApprovalRequested;
 
@@ -643,6 +675,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             completedTurnIds.Clear();
             interruptRequestedAt.Clear();
+            threadMutationsInFlight.Clear();
+            knownBusyTurnsByThread.Clear();
+            knownBusyThreadIds.Clear();
             pendingTurnThreadId = null;
             unconfirmedTurnThreadId = null;
             ActiveThreadId = null;
@@ -2144,7 +2179,10 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     }
 
     public Task<ThreadPage> ListThreadsAsync(string? cursor, CancellationToken cancellationToken)
-        => ListThreadsAsync(cursor, null, cancellationToken);
+        => ListThreadsAsync(cursor, null, false, null, null, cancellationToken);
+
+    public Task<ThreadPage> ListThreadsAsync(string? cursor, IReadOnlyList<string>? workingDirectories, CancellationToken cancellationToken)
+        => ListThreadsAsync(cursor, workingDirectories, false, null, null, cancellationToken);
 
     public async Task<ThreadListScopesResult> GetThreadListScopesAsync(CancellationToken cancellationToken)
     {
@@ -2162,18 +2200,47 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         return result;
     }
 
+    public Task<ThreadPage> ListThreadsAsync(
+        string? cursor,
+        IReadOnlyList<string>? workingDirectories,
+        bool archived,
+        string? searchTerm,
+        string? sectionId,
+        CancellationToken cancellationToken)
+        => ListThreadsAsync(cursor, workingDirectories, archived, searchTerm, sectionId, includeAttachedThreads: false, cancellationToken);
+
     public async Task<ThreadPage> ListThreadsAsync(
         string? cursor,
         IReadOnlyList<string>? workingDirectories,
+        bool archived,
+        string? searchTerm,
+        string? sectionId,
+        bool includeAttachedThreads,
         CancellationToken cancellationToken)
     {
+        if (cursor is { Length: > 256 }) throw new ArgumentException("Thread list cursor exceeds 256 characters.", nameof(cursor));
+        if (searchTerm is { Length: > 512 }) throw new ArgumentException("Thread search term exceeds 512 characters.", nameof(searchTerm));
+        if (sectionId is { Length: > 256 }) throw new ArgumentException("Thread section ID exceeds 256 characters.", nameof(sectionId));
         ConnectionContext context = RequireContext();
         var parameters = new Dictionary<string, object?>
         {
             ["cursor"] = cursor,
             ["limit"] = 25,
             ["sourceKinds"] = ThreadSourceKinds,
+            ["archived"] = archived,
         };
+        if (!string.IsNullOrWhiteSpace(searchTerm)) parameters["searchTerm"] = searchTerm.Trim();
+        if (!string.IsNullOrWhiteSpace(sectionId)) parameters["sectionId"] = sectionId;
+        if (includeAttachedThreads)
+        {
+            if (!context.ExperimentalApi || context.FeatureTier == CodexFeatureTier.Unsupported)
+            {
+                throw new NotSupportedException("This Codex app-server session cannot include attached conversations in a thread list.");
+            }
+
+            parameters["includeAttachedThreads"] = true;
+        }
+
         if (workingDirectories is not null)
         {
             parameters["cwd"] = workingDirectories;
@@ -2725,6 +2792,11 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         lock (turnStateLock)
         {
+            if (threadMutationsInFlight.Contains((context.Generation, request.ThreadId)))
+            {
+                throw new InvalidOperationException("A conversation operation is in progress for this conversation.");
+            }
+
             pendingTurnThreadId = request.ThreadId;
         }
 
@@ -2895,30 +2967,62 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }
 
         ConnectionContext context = RequireContext();
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.ThreadId);
         object target = CreateReviewTarget(request.Target);
-        JsonElement result = await SendRequiredOperationAsync(
-            "review/start",
-            new
-            {
-                threadId = request.ThreadId,
-                target,
-                delivery = "inline",
-            },
-            TimeSpan.FromSeconds(60),
-            cancellationToken).ConfigureAwait(false);
-        string? reviewThreadId = GetString(result, "reviewThreadId");
-        string? turnId = result.TryGetProperty("turn", out JsonElement turn)
-            ? GetString(turn, "id")
-            : null;
-        string? rootTurnId = result.TryGetProperty("turn", out turn)
-            ? GetString(turn, "rootTurnId")
-            : null;
-        string targetThreadId = reviewThreadId ?? request.ThreadId;
+        EnsureCurrent(context);
+        EnsureCredentialReady(context);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var reservationKey = (context.Generation, request.ThreadId);
         lock (turnStateLock)
         {
-            if (IsCurrent(context))
+            if (!IsCurrent(context))
             {
+                throw new InvalidOperationException("The connection changed before the review could start.");
+            }
+
+            if (pendingTurnThreadId is not null
+                || !threadMutationsInFlight.Add(reservationKey))
+            {
+                throw new InvalidOperationException("A turn start is in progress or a conversation operation is running.");
+            }
+
+            pendingTurnThreadId = request.ThreadId;
+        }
+
+        bool requestMayHaveBeenDispatched = false;
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            requestMayHaveBeenDispatched = true;
+            JsonElement result = await SendRequiredOperationAsync(
+                context,
+                "review/start",
+                new
+                {
+                    threadId = request.ThreadId,
+                    target,
+                    delivery = "inline",
+                },
+                TimeSpan.FromSeconds(60),
+                cancellationToken).ConfigureAwait(false);
+            string? reviewThreadId = GetString(result, "reviewThreadId");
+            string? turnId = result.TryGetProperty("turn", out JsonElement turn)
+                ? GetString(turn, "id")
+                : null;
+            string? rootTurnId = result.TryGetProperty("turn", out turn)
+                ? GetString(turn, "rootTurnId")
+                : null;
+            string targetThreadId = reviewThreadId ?? request.ThreadId;
+            lock (turnStateLock)
+            {
+                if (!IsCurrent(context))
+                {
+                    throw new JsonRpcConnectionClosedException("The app-server connection generation changed while starting the review.");
+                }
+
                 ResetTurnStateForThread(targetThreadId);
+                ClearUnconfirmedTurnLocked(targetThreadId);
                 ActiveThreadId = targetThreadId;
                 ActiveTurnId = null;
                 activeRootTurnId = null;
@@ -2930,12 +3034,63 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     activeRootTurnId = rootTurnId;
                 }
             }
+
+            return new StartReviewResult
+            {
+                ReviewThreadId = reviewThreadId,
+                TurnId = turnId,
+            };
         }
-        return new StartReviewResult
+        catch (JsonRpcRemoteException)
         {
-            ReviewThreadId = reviewThreadId,
-            TurnId = turnId,
-        };
+            // The app-server explicitly rejected the operation; no review turn was started.
+            throw;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            if (requestMayHaveBeenDispatched)
+            {
+                lock (turnStateLock)
+                {
+                    bool targetTurnIsActive = ActiveTurnId is not null
+                        && string.Equals(ActiveThreadId, request.ThreadId, StringComparison.Ordinal);
+                    if (IsCurrent(context) && !targetTurnIsActive)
+                    {
+                        unconfirmedTurnThreadId = request.ThreadId;
+                    }
+                }
+            }
+
+            // Preserve caller cancellation. If dispatch may have happened, the unconfirmed
+            // state above still prevents an unsafe conversation mutation until completion.
+            throw;
+        }
+        catch (Exception exception)
+        {
+            lock (turnStateLock)
+            {
+                bool targetTurnIsActive = ActiveTurnId is not null
+                    && string.Equals(ActiveThreadId, request.ThreadId, StringComparison.Ordinal);
+                if (IsCurrent(context) && !targetTurnIsActive)
+                {
+                    unconfirmedTurnThreadId = request.ThreadId;
+                }
+            }
+
+            throw new TurnStartOutcomeUnknownException(exception);
+        }
+        finally
+        {
+            lock (turnStateLock)
+            {
+                if (string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
+                {
+                    pendingTurnThreadId = null;
+                }
+
+                threadMutationsInFlight.Remove(reservationKey);
+            }
+        }
     }
 
     public async Task<ForkThreadResult> ForkThreadAsync(
@@ -3902,7 +4057,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         var request = new PermissionRequest
         {
             RequestId = entry.InteractionId,
-            ThreadId = GetString(parameters, "threadId") ?? string.Empty,
+            ThreadId = GetBoundedString(parameters, "threadId", 256) ?? string.Empty,
             TurnId = GetString(parameters, "turnId") ?? string.Empty,
             ItemId = GetString(parameters, "itemId"),
             Reason = redactor.Redact(GetString(parameters, "reason")),
@@ -4094,7 +4249,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         return new UserInputRequest
         {
             RequestId = requestId,
-            ThreadId = GetString(parameters, "threadId") ?? string.Empty,
+            ThreadId = GetBoundedString(parameters, "threadId", 256) ?? string.Empty,
             TurnId = GetString(parameters, "turnId") ?? string.Empty,
             ItemId = GetString(parameters, "itemId"),
             IsBlocking = GetBoolean(parameters, "isBlocking") == true,
@@ -4790,10 +4945,46 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 await ThreadReadStateChanged(
                     new ThreadReadStateChangedEvent
                     {
-                        ThreadId = GetString(parameters, "threadId") ?? string.Empty,
+                        ThreadId = GetBoundedString(parameters, "threadId", 256) ?? string.Empty,
                         State = ReadThreadReadState(parameters, "readState"),
                     },
                     cancellationToken).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        if (method is "thread/archived" or "thread/unarchived" or "thread/deleted" or "thread/reverted" or "thread/section/changed")
+        {
+            string? changedThreadId = GetBoundedString(parameters, "threadId", 256);
+            Func<ThreadHistoryChangedEvent, CancellationToken, Task>? handlers = ThreadHistoryChanged;
+            if (!string.IsNullOrWhiteSpace(changedThreadId) && handlers is not null)
+            {
+                var change = new ThreadHistoryChangedEvent
+                {
+                    ThreadId = changedThreadId,
+                    ChangeKind = method,
+                    SectionId = GetBoundedString(parameters, "sectionId", 256),
+                    StatePartitionFingerprint = context.StatePartitionFingerprint,
+                    OwnerGeneration = context.OwnerGeneration,
+                    ConnectionGeneration = context.Generation,
+                };
+                foreach (Func<ThreadHistoryChangedEvent, CancellationToken, Task> handler in handlers.GetInvocationList()
+                    .Cast<Func<ThreadHistoryChangedEvent, CancellationToken, Task>>())
+                {
+                    try
+                    {
+                        await handler(change, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception exception)
+                    {
+                        WorkerDiagnostics.Write("thread history notification subscriber failed", exception);
+                    }
+                }
             }
 
             return;
@@ -4821,15 +5012,27 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             string? startedRootTurnId = GetString(startedTurn, "rootTurnId");
             lock (turnStateLock)
             {
+                bool trackedThread = IsTrackedTurnThreadLocked(threadId);
                 // A late turn/started notification must not revive a completed turn.
                 if (startedTurnId is not null
-                    && IsTrackedTurnThreadLocked(threadId)
                     && !IsTurnCompletedLocked(context.Generation, threadId, startedTurnId, startedRootTurnId))
                 {
-                    ActiveTurnId = startedTurnId;
-                    activeRootTurnId = startedRootTurnId;
+                    if (threadId is not null)
+                    {
+                        RecordKnownBusyTurnLocked(context.Generation, threadId, startedTurnId, startedRootTurnId);
+                    }
+
                     turnId = startedTurnId;
-                    ClearUnconfirmedTurnLocked(threadId);
+                    if (trackedThread)
+                    {
+                        ActiveTurnId = startedTurnId;
+                        activeRootTurnId = startedRootTurnId;
+                        ClearUnconfirmedTurnLocked(threadId);
+                    }
+                    else
+                    {
+                        suppressTurnEvent = true;
+                    }
                 }
                 else
                 {
@@ -4841,19 +5044,32 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             // The wire shape is { threadId, turn: { id } }; a top-level turnId is accepted only as
             // a fallback so the (generation, thread, turn) key is never lost for a real completion.
-            string? completedId = turnId
+            string? notifiedTurnId = turnId
                 ?? (parameters.TryGetProperty("turn", out JsonElement completedTurn)
                     ? GetString(completedTurn, "id")
                     : null);
+            string? completedId = notifiedTurnId;
             string? completedRootTurnId = parameters.TryGetProperty("turn", out JsonElement completedTurnForRoot)
                 ? GetString(completedTurnForRoot, "rootTurnId")
                 : null;
             bool otherThread;
+            string? completedThreadId;
             lock (turnStateLock)
             {
                 otherThread = !IsTrackedTurnThreadLocked(threadId);
+                completedThreadId = threadId
+                    ?? (otherThread ? null : ActiveThreadId ?? pendingTurnThreadId ?? unconfirmedTurnThreadId);
                 completedId ??= otherThread ? null : ActiveTurnId;
-                RecordCompletedTurnLocked(context.Generation, threadId, completedId, completedRootTurnId);
+                if (completedThreadId is not null)
+                {
+                    CompleteKnownBusyTurnLocked(
+                        context.Generation,
+                        completedThreadId,
+                        notifiedTurnId,
+                        completedRootTurnId);
+                }
+
+                RecordCompletedTurnLocked(context.Generation, completedThreadId, completedId, completedRootTurnId);
 
                 if (!otherThread
                     && (completedId is null && completedRootTurnId is null
@@ -4865,13 +5081,13 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
                 if (!otherThread)
                 {
-                    ClearUnconfirmedTurnLocked(threadId);
+                    ClearUnconfirmedTurnLocked(completedThreadId);
                 }
             }
 
             turnId = completedId;
-            LogInterruptedTurnCompletion(context, threadId, completedId, parameters);
-            context.ApprovalGrants.EndTurn(threadId, completedId);
+            LogInterruptedTurnCompletion(context, completedThreadId, completedId, parameters);
+            context.ApprovalGrants.EndTurn(completedThreadId, completedId);
             if (otherThread)
             {
                 return;
@@ -4882,6 +5098,11 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             context.ApprovalGrants.EndThread(threadId);
             lock (turnStateLock)
             {
+                if (threadId is not null)
+                {
+                    ClearKnownBusyTurnsLocked(context.Generation, threadId);
+                }
+
                 if (string.Equals(ActiveThreadId, threadId, StringComparison.Ordinal))
                 {
                     ActiveThreadId = null;
@@ -5780,7 +6001,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             RequestId = requestId,
             Method = method,
-            ThreadId = GetString(parameters, "threadId") ?? string.Empty,
+            ThreadId = GetBoundedString(parameters, "threadId", 256) ?? string.Empty,
             TurnId = GetString(parameters, "turnId") ?? string.Empty,
             ItemId = GetString(parameters, "itemId"),
             Risk = policy.Risk,
@@ -5876,6 +6097,102 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
     // A turn event belongs to the tracked conversation when it names no thread, when no thread is
     // tracked yet, or when it names the active thread or the thread whose turn/start is in flight.
+    private void RecordKnownBusyTurnLocked(long generation, string threadId, string turnId, string? rootTurnId)
+    {
+        var key = (generation, threadId);
+        if (!knownBusyTurnsByThread.TryGetValue(key, out HashSet<BusyTurnIdentity>? turns))
+        {
+            turns = [];
+            knownBusyTurnsByThread.Add(key, turns);
+        }
+
+        turns.Add(new BusyTurnIdentity(turnId, rootTurnId));
+        knownBusyThreadIds.Add(key);
+    }
+
+    private void CompleteKnownBusyTurnLocked(
+        long generation,
+        string threadId,
+        string? completedTurnId,
+        string? completedRootTurnId)
+    {
+        var key = (generation, threadId);
+        if (!knownBusyTurnsByThread.TryGetValue(key, out HashSet<BusyTurnIdentity>? turns))
+        {
+            // Also retire a legacy marker if it exists without per-turn identities.
+            knownBusyThreadIds.Remove(key);
+            return;
+        }
+
+        if (completedTurnId is null && completedRootTurnId is null)
+        {
+            // A thread-scoped completion without identity is the only completion signal for
+            // this thread; retain the pre-identity behavior and avoid leaving it busy forever.
+            ClearKnownBusyTurnsLocked(generation, threadId);
+            return;
+        }
+
+        BusyTurnIdentity[] exactMatches = completedTurnId is null
+            ? []
+            : turns.Where(turn => string.Equals(turn.TurnId, completedTurnId, StringComparison.Ordinal)).ToArray();
+        if (exactMatches.Length > 0)
+        {
+            foreach (BusyTurnIdentity match in exactMatches)
+            {
+                turns.Remove(match);
+            }
+        }
+        else
+        {
+            BusyTurnIdentity[] aliases = turns.Where(turn =>
+                    (completedTurnId is not null
+                        && string.Equals(turn.RootTurnId, completedTurnId, StringComparison.Ordinal))
+                    || (completedRootTurnId is not null
+                        && (string.Equals(turn.TurnId, completedRootTurnId, StringComparison.Ordinal)
+                            || string.Equals(turn.RootTurnId, completedRootTurnId, StringComparison.Ordinal))))
+                .ToArray();
+            // A root alias may be shared by several turns. If the completion names only that
+            // root, it completes the root-scoped work as a unit; otherwise retain busy state
+            // when the alias cannot identify one turn unambiguously.
+            if (aliases.Length == 1)
+            {
+                turns.Remove(aliases[0]);
+            }
+            else if (aliases.Length > 1
+                && completedTurnId is null
+                && completedRootTurnId is not null)
+            {
+                foreach (BusyTurnIdentity alias in aliases)
+                {
+                    turns.Remove(alias);
+                }
+            }
+            else if (aliases.Length > 1
+                && completedRootTurnId is null
+                && completedTurnId is not null
+                && aliases.All(alias => string.Equals(alias.RootTurnId, completedTurnId, StringComparison.Ordinal)))
+            {
+                foreach (BusyTurnIdentity alias in aliases)
+                {
+                    turns.Remove(alias);
+                }
+            }
+        }
+
+        if (turns.Count == 0)
+        {
+            knownBusyTurnsByThread.Remove(key);
+            knownBusyThreadIds.Remove(key);
+        }
+    }
+
+    private void ClearKnownBusyTurnsLocked(long generation, string threadId)
+    {
+        var key = (generation, threadId);
+        knownBusyTurnsByThread.Remove(key);
+        knownBusyThreadIds.Remove(key);
+    }
+
     private bool IsTrackedTurnThreadLocked(string? threadId)
         => threadId is null
             || (ActiveThreadId is null && pendingTurnThreadId is null && unconfirmedTurnThreadId is null)
@@ -6135,6 +6452,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             completedTurnIds.Clear();
             interruptRequestedAt.Clear();
+            threadMutationsInFlight.Clear();
+            knownBusyTurnsByThread.Clear();
+            knownBusyThreadIds.Clear();
             pendingTurnThreadId = null;
             unconfirmedTurnThreadId = null;
             ActiveThreadId = null;
@@ -6574,6 +6894,13 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }
 
         string? preview = GetBoundedString(thread, "preview", MaxThreadPreviewBytes);
+        string? sectionId = null;
+        string? sectionName = null;
+        if (thread.TryGetProperty("section", out JsonElement section) && section.ValueKind == JsonValueKind.Object)
+        {
+            sectionId = GetBoundedString(section, "id", 256);
+            sectionName = GetBoundedString(section, "name", 512);
+        }
         return new ThreadSummary
         {
             Id = threadId,
@@ -6586,6 +6913,10 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             EffectiveModelId = ReadEffectiveModelId(thread),
             ModelProviderId = ReadModelProviderId(thread),
             ModelProviderName = ReadModelProviderName(thread),
+            LinkedParentThreadId = GetBoundedString(thread, "attachedToThreadId", 256),
+            Archived = GetBoolean(thread, "archived") == true,
+            SectionId = sectionId,
+            SectionName = sectionName,
             DisabledPluginIds = ReadStringArray(thread, "disabledPluginIds", 128),
         };
     }
@@ -8225,6 +8556,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         IReadOnlyDictionary<string, Dictionary<string, string>> OptionLabelsByQuestion);
 
     private readonly record struct TurnKey(long Generation, string? ThreadId, string TurnId);
+
+    private readonly record struct BusyTurnIdentity(string TurnId, string? RootTurnId);
 
     private sealed class ConnectionContext
     {

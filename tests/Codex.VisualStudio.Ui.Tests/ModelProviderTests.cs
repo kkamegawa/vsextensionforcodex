@@ -136,6 +136,29 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_NewThreadFromSavedConversationDoesNotUseHiddenProviderSelection()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+
+        vm.SelectedModelProviderId = "azure";
+        await WaitForAsync(() => bridge.LastListModelsRequest?.ModelProviderId == "azure");
+        vm.SelectedThread = new ThreadSummary { Id = "saved-thread", ModelProviderId = "openai" };
+
+        await RunCommandAsync(vm.NewThreadCommand);
+
+        Assert.AreEqual(1, bridge.StartThreadCallCount);
+        Assert.IsNotNull(bridge.LastStartThreadRequest);
+        Assert.IsFalse(vm.ShowModelProviderSelector, "The saved-thread view hides the new-thread provider selector.");
+        Assert.IsNull(bridge.LastStartThreadRequest!.ModelProviderId, "A hidden old selection must not override the app-server default.");
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_SavedThreadProviderLoadsModelsAndOAuthWhenCatalogIsNotLoaded()
     {
         var bridge = new FakeWorkerBridge
@@ -270,7 +293,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_NewThreadUnknownProviderErrorShowsSanitizedDetailsAndUnknownOutcome()
+    public async Task ChatViewModel_NewThreadUnknownProviderErrorReportsUnknownOutcomeWithoutShowingDetails()
     {
         const string message = "Provider request failed at [endpoint redacted].";
         var bridge = new FakeWorkerBridge
@@ -289,8 +312,10 @@ public sealed partial class ViewModelTests
 
         Assert.AreEqual(1, bridge.StartThreadCallCount);
         Assert.IsNull(vm.SelectedThread);
-        Assert.AreEqual(message, vm.ModelProviderStatusText);
-        StringAssert.Contains(vm.RecoveryStatusText, "outcome is unknown");
+        Assert.AreEqual(string.Empty, vm.ModelProviderStatusText, "An unknown dispatched outcome is reported by the recovery status, not as a definite provider rejection.");
+        Assert.IsFalse(vm.ShowModelProviderStatus);
+        Assert.IsFalse(string.IsNullOrWhiteSpace(vm.RecoveryStatusText), "The dispatched mutation exposes its recovery status.");
+        Assert.IsFalse(vm.RecoveryStatusText.Contains(message, StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -1108,6 +1133,166 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_GatewayOAuthCancelRemainsAvailableWhileSelectedProviderStatusLoads()
+    {
+        var azureReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstAzureRead = new TaskCompletionSource<InteractionAuthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int azureReadCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+            ReadGatewayOAuthHandler = (request, _) =>
+            {
+                if (request.ProviderId == "openai")
+                {
+                    return Task.FromResult(new InteractionAuthStatus
+                    {
+                        IsLocal = true,
+                        IsSupported = true,
+                        ModelProviderId = "openai",
+                        State = InteractionAuthState.LoginPending,
+                    });
+                }
+
+                if (Interlocked.Increment(ref azureReadCount) == 1)
+                {
+                    azureReadStarted.TrySetResult();
+#pragma warning disable VSTHRD003 // The test releases this provider read after the cancel path is verified.
+                    return firstAzureRead.Task;
+#pragma warning restore VSTHRD003
+                }
+
+                return Task.FromResult(new InteractionAuthStatus
+                {
+                    IsLocal = true,
+                    IsSupported = true,
+                    ModelProviderId = request.ProviderId,
+                    State = InteractionAuthState.Unavailable,
+                });
+            },
+        };
+        IWorkerBridge recordingBridge = System.Reflection.DispatchProxy.Create<IWorkerBridge, GatewayOAuthCancelRecordingProxy>();
+        var cancelRecorder = (GatewayOAuthCancelRecordingProxy)(object)recordingBridge;
+        cancelRecorder.Inner = bridge;
+        int cancelAttempts = 0;
+        cancelRecorder.CancelHandler = (_, _) => Interlocked.Increment(ref cancelAttempts) == 1
+            ? Task.FromException<InteractionAuthStatus>(new IOException("The cancellation response was lost."))
+            : Task.FromResult(new InteractionAuthStatus
+            {
+                IsLocal = true,
+                IsSupported = true,
+                ModelProviderId = "openai",
+                State = InteractionAuthState.Unavailable,
+            });
+        using var vm = new ChatViewModel(recordingBridge, autoConnect: false);
+        await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await RunCommandAsync(vm.ReadGatewayOAuthCommand);
+        await WaitForAsync(() => vm.InteractionAuthStatus?.State == InteractionAuthState.LoginPending);
+
+        int readsBeforeSelection = bridge.ReadGatewayOAuthCallCount;
+        vm.SelectedModelProviderId = "azure";
+        await azureReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual(InteractionAuthState.LoginPending, vm.InteractionAuthStatus?.State);
+        Assert.IsTrue(vm.CancelGatewayOAuthCommand.CanExecute, "A pending OAuth flow remains cancellable while the newly selected provider status is loading.");
+        await RunCommandAsync(vm.CancelGatewayOAuthCommand);
+
+        Assert.AreEqual(1, cancelRecorder.CancelCallCount, "The first cancel attempt was dispatched exactly once.");
+        Assert.IsNotNull(cancelRecorder.LastCancelRequest);
+        Assert.AreEqual(InteractionAuthState.LoginPending, vm.InteractionAuthStatus?.State, "A lost cancel response must leave a still-pending flow retryable.");
+        Assert.IsTrue(vm.CancelGatewayOAuthCommand.CanExecute, "Cancel remains available when its own outcome is unknown.");
+
+        await RunCommandAsync(vm.CancelGatewayOAuthCommand);
+
+        Assert.AreEqual(2, cancelRecorder.CancelCallCount, "The explicit retry dispatches exactly one additional cancel.");
+        Assert.IsNotNull(cancelRecorder.LastCancelRequest);
+        Assert.IsTrue(bridge.ReadGatewayOAuthCallCount >= readsBeforeSelection + 2, "A confirmed cancel refreshes the currently selected provider after the operation.");
+        Assert.AreEqual("azure", bridge.LastReadGatewayOAuthRequest?.ProviderId, "Cancel carries no provider id; status refresh targets the current provider.");
+        Assert.IsTrue(typeof(OwnerScopedRequest).IsAssignableFrom(typeof(CancelGatewayOAuthRequest)));
+        Assert.IsNull(typeof(CancelGatewayOAuthRequest).GetProperty("ProviderId"), "The cancel RPC targets the pending app-server Gateway OAuth flow and is owner-scoped, not provider-scoped.");
+        Assert.AreEqual(bridge.LastReadGatewayOAuthRequest!.StatePartitionFingerprint, cancelRecorder.LastCancelRequest!.StatePartitionFingerprint);
+        Assert.AreEqual(bridge.LastReadGatewayOAuthRequest.OwnerGeneration, cancelRecorder.LastCancelRequest.OwnerGeneration);
+        Assert.AreEqual(bridge.LastReadGatewayOAuthRequest.ConnectionGeneration, cancelRecorder.LastCancelRequest.ConnectionGeneration);
+        firstAzureRead.TrySetResult(new InteractionAuthStatus
+        {
+            IsLocal = true,
+            IsSupported = true,
+            ModelProviderId = "azure",
+            State = InteractionAuthState.Unavailable,
+        });
+        await WaitForAsync(() => vm.InteractionAuthStatus?.State == InteractionAuthState.Unavailable);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_LateGatewayOAuthCancelFailureDoesNotReplaceAnotherProviderStatus()
+    {
+        var azureReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var azureRead = new TaskCompletionSource<InteractionAuthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelResult = new TaskCompletionSource<InteractionAuthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+            ReadGatewayOAuthHandler = (request, _) =>
+            {
+                if (request.ProviderId == "openai")
+                {
+                    return Task.FromResult(new InteractionAuthStatus
+                    {
+                        IsLocal = true,
+                        IsSupported = true,
+                        ModelProviderId = "openai",
+                        State = InteractionAuthState.LoginPending,
+                    });
+                }
+
+                azureReadStarted.TrySetResult();
+#pragma warning disable VSTHRD003 // The test publishes Azure's status before completing the older cancel request.
+                return azureRead.Task;
+#pragma warning restore VSTHRD003
+            },
+        };
+        IWorkerBridge recordingBridge = System.Reflection.DispatchProxy.Create<IWorkerBridge, GatewayOAuthCancelRecordingProxy>();
+        var cancelRecorder = (GatewayOAuthCancelRecordingProxy)(object)recordingBridge;
+        cancelRecorder.Inner = bridge;
+        cancelRecorder.CancelHandler = (_, _) =>
+        {
+            cancelStarted.TrySetResult();
+#pragma warning disable VSTHRD003 // The test completes the cancel response after the newer provider status arrives.
+            return cancelResult.Task;
+#pragma warning restore VSTHRD003
+        };
+        using var vm = new ChatViewModel(recordingBridge, autoConnect: false);
+        await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await RunCommandAsync(vm.ReadGatewayOAuthCommand);
+        await WaitForAsync(() => vm.InteractionAuthStatus?.State == InteractionAuthState.LoginPending);
+
+        Task cancelTask = RunCommandAsync(vm.CancelGatewayOAuthCommand);
+        await cancelStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        vm.SelectedModelProviderId = "azure";
+        await azureReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        azureRead.SetResult(new InteractionAuthStatus
+        {
+            IsLocal = true,
+            IsSupported = true,
+            ModelProviderId = "azure",
+            Message = "Azure provider status is current.",
+            State = InteractionAuthState.Unavailable,
+        });
+        await WaitForAsync(() => vm.InteractionAuthStatus?.State == InteractionAuthState.Unavailable
+            && vm.InteractionAuthStatus.StatusText == "Azure provider status is current.");
+
+        cancelResult.SetException(new IOException("The older cancellation response was lost."));
+        await cancelTask;
+
+        Assert.AreEqual(1, cancelRecorder.CancelCallCount);
+        Assert.AreEqual(InteractionAuthState.Unavailable, vm.InteractionAuthStatus?.State);
+        Assert.AreEqual("Azure provider status is current.", vm.InteractionAuthStatus?.StatusText);
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_StaleProviderCatalogFailureDoesNotReplaceTheCurrentStatus()
     {
         var staleCatalogStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1220,6 +1405,40 @@ public sealed partial class ViewModelTests
         Assert.IsNull(provider.BaseUrl);
         Assert.IsFalse(vm.ModelProviders.Any(value => value.Id.Contains('\r') || value.Id.Contains('\n')));
     }
+
+    // DispatchProxy creates a runtime-derived type from this base.
+#pragma warning disable CA1852
+    private class GatewayOAuthCancelRecordingProxy : System.Reflection.DispatchProxy
+    {
+        public FakeWorkerBridge Inner { get; set; } = null!;
+
+        public Func<CancelGatewayOAuthRequest, CancellationToken, Task<InteractionAuthStatus>>? CancelHandler { get; set; }
+
+        public int CancelCallCount { get; private set; }
+
+        public CancelGatewayOAuthRequest? LastCancelRequest { get; private set; }
+
+        protected override object? Invoke(System.Reflection.MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod is null || args is null)
+            {
+                throw new InvalidOperationException("The worker bridge proxy received an incomplete invocation.");
+            }
+
+            if (string.Equals(targetMethod.Name, nameof(IWorkerBridge.CancelGatewayOAuthAsync), StringComparison.Ordinal))
+            {
+                var request = (CancelGatewayOAuthRequest)args[0]!;
+                var cancellationToken = (CancellationToken)args[1]!;
+                CancelCallCount++;
+                LastCancelRequest = request;
+                return CancelHandler?.Invoke(request, cancellationToken)
+                    ?? Inner.CancelGatewayOAuthAsync(request, cancellationToken);
+            }
+
+            return targetMethod.Invoke(Inner, args);
+        }
+    }
+#pragma warning restore CA1852
 
     private static ListModelProvidersResult ProviderCatalog(string defaultProviderId)
         => new()

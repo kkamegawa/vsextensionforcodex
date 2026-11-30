@@ -167,6 +167,7 @@ public sealed partial class ChatViewModel
             }
 
             result.Thread.LinkedParentThreadId = parent.Id;
+            TrackLinkedForkRelationship(result.Thread);
             await OnUiAsync(() =>
             {
                 if (!IsCurrentLinkedForkRequest(owner, parent.Id, requestGeneration))
@@ -290,6 +291,7 @@ public sealed partial class ChatViewModel
                 foreach (ThreadSummary thread in result.RelatedThreads)
                 {
                     thread.LinkedParentThreadId = parentId;
+                    TrackLinkedForkRelationship(thread);
                     if (RelatedConversations.All(
                         item => !string.Equals(item.Thread.Id, thread.Id, StringComparison.Ordinal)))
                     {
@@ -406,6 +408,20 @@ public sealed partial class ChatViewModel
         => IsCurrentOwner(owner)
             && generation == Volatile.Read(ref linkedForkRequestGeneration)
             && string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal);
+
+    private void ClearRelatedConversationsForHistoryReset()
+    {
+        Interlocked.Increment(ref linkedForkRequestGeneration);
+        RelatedConversations.Clear();
+        relatedConversationsParentId = null;
+        relatedConversationsNextCursor = null;
+        LinkedForkStatusText = string.Empty;
+        OnPropertyChanged(nameof(HasRelatedConversations));
+        OnPropertyChanged(nameof(HasMoreRelatedConversations));
+        LoadRelatedConversationsCommand.RaiseCanExecuteChanged();
+        LoadMoreRelatedConversationsCommand.RaiseCanExecuteChanged();
+        ReturnToLinkedParentCommand.RaiseCanExecuteChanged();
+    }
 
     private void OnLinkedForkContextChanged(object? sender, PropertyChangedEventArgs args)
     {

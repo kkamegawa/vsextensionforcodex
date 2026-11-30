@@ -258,7 +258,7 @@ public sealed class WorkerRpcServiceTests
                 "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
                 "modelProvider/list" => throw new JsonRpcRemoteException(
                     -32000,
-                    $"Provider discovery failed: Bearer {secret}\nendpoint_https://user:credential@example.invalid/v1?api_key={secret}\nwebsocket=wss://user:credential@socket.example.invalid/v2\nunix=unix:///var/run/codex.sock\nrelative=//gateway.example.invalid/v1\nhost=api.example.invalid/v1\nlocal=localhost:4312\nipv6=[::1]:4312\ndiagnostics=file.txt v1.2.3 Node.js 0.169.0",
+                    $"Provider discovery failed: Bearer {secret}\nendpoint_HTTPS://user:credential@example.invalid/v1?api_key={secret}\nwebsocket=wss://user:credential@socket.example.invalid/v2\nunix=unix:///var/run/codex.sock\nrelative=//gateway.example.invalid/v1\nhost=api.example.invalid/v1\nhostOnly=alt.corp.example.com\nterminalDot=alt.corp.example.com.\nupper=API.EXAMPLE.COM\ntwoLabel=example.com\nlocalName=myhost.local:4312\nlocal=localhost:4312\nipv4=203.0.113.7\nipv4Terminal=203.0.113.7.\nipv6=[::1]:4312\nipv6Bare=[2001:db8::1]\nipv6Unbracketed=2001:db8::1",
                     JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
                 _ => JsonSerializer.SerializeToElement(new { }),
             },
@@ -275,11 +275,194 @@ public sealed class WorkerRpcServiceTests
                 CancellationToken.None));
 
         Assert.AreEqual(WorkerErrorCodes.UpstreamOperationFailed, exception.ErrorCode);
-        Assert.AreEqual("Provider discovery failed: Bearer [REDACTED]\nendpoint_[endpoint redacted]\nwebsocket=[endpoint redacted]\nunix=[endpoint redacted]\nrelative=[endpoint redacted]\nhost=[endpoint redacted]\nlocal=[endpoint redacted]\nipv6=[endpoint redacted]\ndiagnostics=file.txt v1.2.3 Node.js 0.169.0", exception.Message);
+        Assert.AreEqual("Provider discovery failed: Bearer [REDACTED]\nendpoint_[endpoint redacted]\nwebsocket=[endpoint redacted]\nunix=[endpoint redacted]\nrelative=[endpoint redacted]\nhost=[endpoint redacted]\nhostOnly=[endpoint redacted]\nterminalDot=[endpoint redacted].\nupper=[endpoint redacted]\ntwoLabel=[endpoint redacted]\nlocalName=[endpoint redacted]\nlocal=[endpoint redacted]\nipv4=[endpoint redacted]\nipv4Terminal=[endpoint redacted].\nipv6=[endpoint redacted]\nipv6Bare=[endpoint redacted]\nipv6Unbracketed=[endpoint redacted]", exception.Message);
         Assert.IsFalse(exception.Message.Contains(secret, StringComparison.Ordinal));
         Assert.IsFalse(exception.Message.Contains("example.invalid", StringComparison.Ordinal));
-        StringAssert.Contains(exception.Message, "diagnostics=file.txt v1.2.3 Node.js 0.169.0");
         Assert.IsNull(exception.ErrorData);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_PreservesNamespacesAndFileDiagnosticsWhileRedactingBareHost()
+    {
+        const string message = "file=Foo.Bar.Baz.cs:12,Program.cs:12,index.js:10,app.go:42,script.pl:12 array=args[0] [face] request.name,config.info,opts.local,Foo.Internal,Foo.Test,script.pl Version=1.0.0.0 ProductVersion=2.1.0.0 requires version 3.2.1.0 assembly 1.0.0.0 Culture=neutral,PublicKeyToken=abc,Version=4.3.2.1 ASP.NET,VB.Net,System.Net,Foo.Com,x.es,x.co,x.ar,Microsoft.Extensions.AI,Microsoft.Windows.SDK.NET,Foo.Bar.IO endpoint=API.EXAMPLE.COM.";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(
+            "file=Foo.Bar.Baz.cs:12,Program.cs:12,index.js:10,app.go:42,script.pl:12 array=args[0] [face] request.name,config.info,opts.local,Foo.Internal,Foo.Test,script.pl Version=1.0.0.0 ProductVersion=2.1.0.0 requires version 3.2.1.0 assembly 1.0.0.0 Culture=neutral,PublicKeyToken=[REDACTED],Version=4.3.2.1 ASP.NET,VB.Net,System.Net,Foo.Com,x.es,x.co,x.ar,Microsoft.Extensions.AI,Microsoft.Windows.SDK.NET,Foo.Bar.IO endpoint=[endpoint redacted].",
+            exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_PreservesRelativePathsAndFourPartVersions()
+    {
+        const string message = "sourcePath=Codex.VisualStudio.Worker/WorkerRpcService.cs relative=../Foo.Bar/baz.cs program=Program.cs:12 Version=1.0.0.0 ProductVersion=2.1.0.0 requires version 3.2.1.0 assembly 4.3.2.1 typeVersion=Microsoft.Foo 6.7.8.9 literalVersion=version 10.0.0.5 build=build 1.2.3.4 domainPath=example.com/v1 privatePath=api.foo.ai/v1 Culture=neutral,PublicKeyToken=abc,Version=5.6.7.8";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(
+            "sourcePath=Codex.VisualStudio.Worker/WorkerRpcService.cs relative=../Foo.Bar/baz.cs program=Program.cs:12 Version=1.0.0.0 ProductVersion=2.1.0.0 requires version 3.2.1.0 assembly 4.3.2.1 typeVersion=Microsoft.Foo 6.7.8.9 literalVersion=version 10.0.0.5 build=build 1.2.3.4 domainPath=[endpoint redacted] privatePath=[endpoint redacted] Culture=neutral,PublicKeyToken=[REDACTED],Version=5.6.7.8",
+            exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_RedactsBareTwoLabelHostsAndPreservesProperties()
+    {
+        const string message = "bare=contoso.com private=mycorp.io uppercase=API.EXAMPLE.COM namespace=Foo.Com property=request.name local=opts.local file=script.pl";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(
+            "bare=[endpoint redacted] private=[endpoint redacted] uppercase=[endpoint redacted] namespace=Foo.Com property=request.name local=opts.local file=script.pl",
+            exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_RedactsPrivateIpsAfterWeakVersionHints()
+    {
+        const string message = "build 10.0.0.5 System.Net 10.0.0.5 explicit Version=10.0.0.5 build 1.2.3.4";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(
+            "build [endpoint redacted] System.Net [endpoint redacted] explicit Version=10.0.0.5 build 1.2.3.4",
+            exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_RedactsEndpointPathsAndPreservesRelativePathsAndFileLines()
+    {
+        const string message = "ip=10.0.0.5/openapi.json local=localhost:8080/swagger.json domain=example.com/index.php private=api.foo.ai/v1/models.json pl=example.pl:8443 cc=api.example.cc:443 md=host.md:8080 source=script.pl:12 go=app.go:42 js=index.js:10 cs=Program.cs:12 highJs=index.js:1500 highPy=test_x.py:1500 lowPy=foo.bar.py:12 src=src/Codex.VisualStudio.Worker/Services bin=bin/Debug/net8.0/Foo bare=api.mycorp.io corp=db.corp.internal cluster=svc.cluster.local net=api.example.net refused=/10.0.0.5:8080";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(
+            "ip=[endpoint redacted] local=[endpoint redacted] domain=[endpoint redacted] private=[endpoint redacted] pl=[endpoint redacted] cc=[endpoint redacted] md=[endpoint redacted] source=script.pl:12 go=app.go:42 js=index.js:10 cs=Program.cs:12 highJs=index.js:1500 highPy=test_x.py:1500 lowPy=foo.bar.py:12 src=src/Codex.VisualStudio.Worker/Services bin=bin/Debug/net8.0/Foo bare=[endpoint redacted] corp=[endpoint redacted] cluster=[endpoint redacted] net=[endpoint redacted] refused=/[endpoint redacted]",
+            exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_RedactsUncEndpointWithoutTruncation()
+    {
+        const string message = "Provider endpoint unavailable: \\\\server.corp.example.com\\\\share";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual("Provider endpoint unavailable: \\\\[endpoint redacted]", exception.Message);
     }
 
     [TestMethod]
@@ -351,6 +534,213 @@ public sealed class WorkerRpcServiceTests
             Scoped(worker, new ResumeThreadRequest { ThreadId = "thread-1", UserConfirmed = true }),
             CancellationToken.None);
         Assert.AreEqual(resumeCallsBefore + 1, connection.Methods.Count(method => method == "thread/resume"));
+    }
+
+    [TestMethod]
+    public async Task ThreadHistoryNotificationAfterFailedStartUsesWorkerConnectionGeneration()
+    {
+        int starts = 0;
+        var connection = new StubConnection();
+        var host = new FakeProcessHost(connection)
+        {
+            OnStartLocal = _ => Interlocked.Increment(ref starts) == 1
+                ? Task.FromException(new IOException("local process failed before session initialization"))
+                : Task.CompletedTask,
+        };
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), host, session);
+        await using var client = new ClientChannel(worker);
+
+        WorkerStatus failed = await worker.ConnectAsync(Options(), CancellationToken.None);
+        Assert.AreEqual(WorkerConnectionState.Degraded, failed.State);
+
+        WorkerStatus ready = await worker.ConnectAsync(Options(), CancellationToken.None);
+        Assert.AreEqual(WorkerConnectionState.Ready, ready.State);
+        Assert.IsTrue(ready.Target!.Generation > session.ConnectionGeneration);
+
+        await connection.EmitNotificationAsync("thread/archived", new { threadId = "thread-after-retry" });
+        WorkerNotification<ThreadHistoryChangedEvent> notification = await client.ThreadHistoryChangedSeen
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual("thread-after-retry", notification.Value.ThreadId);
+        Assert.AreEqual(ready.Target.OwnerGeneration, notification.OwnerGeneration);
+        Assert.AreEqual(ready.Target.StatePartitionFingerprint, notification.StatePartitionFingerprint);
+        Assert.AreEqual(ready.Target.Generation, notification.ConnectionGeneration);
+    }
+
+    [TestMethod]
+    public async Task OwnerScopedMutationCapturesSessionContextBeforeReconnectCanChangeTarget()
+    {
+        var reconnectReachedProcessStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int starts = 0;
+        var host = new FakeProcessHost(new StubConnection())
+        {
+            OnStartLocal = _ =>
+            {
+                if (Interlocked.Increment(ref starts) == 2)
+                {
+                    reconnectReachedProcessStart.TrySetResult();
+                }
+
+                return Task.CompletedTask;
+            },
+        };
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), host, session);
+        WorkerStatus original = await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        var operationEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseOperation = new ManualResetEventSlim();
+        WorkerStatus? statusAtSessionCapture = null;
+        ThreadMutationRequest request = Scoped(worker, new ThreadMutationRequest { ThreadId = "thread-owner-bound" });
+        Task<ThreadMutationResult> mutationTask = Task.Run(() => worker.ExecuteOwnerScopedMutationAsync(
+            request,
+            () =>
+            {
+                operationEntered.TrySetResult();
+                if (!releaseOperation.Wait(TimeSpan.FromSeconds(5)))
+                {
+                    throw new TimeoutException("The test did not release the mutation operation.");
+                }
+
+                statusAtSessionCapture = worker.GetStatusAsync(CancellationToken.None).GetAwaiter().GetResult();
+                return Task.FromResult(new ThreadMutationResult());
+            },
+            CancellationToken.None));
+        await operationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Task<WorkerStatus> reconnectTask = worker.ConnectAsync(Options(), CancellationToken.None);
+        Assert.IsFalse(
+            reconnectReachedProcessStart.Task.IsCompleted,
+            "A reconnect must wait until the session operation has synchronously captured its connection context.");
+
+        releaseOperation.Set();
+        ThreadMutationResult result = await mutationTask.WaitAsync(TimeSpan.FromSeconds(5));
+        WorkerStatus reconnected = await reconnectTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual(original.Target!.Generation, statusAtSessionCapture!.Target!.Generation);
+        Assert.AreEqual(original.Target.OwnerGeneration, result.OwnerGeneration);
+        Assert.AreEqual(original.Target.Generation, result.ConnectionGeneration);
+        Assert.AreNotEqual(reconnected.Target!.Generation, result.ConnectionGeneration);
+    }
+
+    [TestMethod]
+    public async Task OwnerScopedMutationKeepsValidatedConnectionWhenReconnectOverlapsItsResponse()
+    {
+        var archiveDispatched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishArchive = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldConnection = new StubConnection
+        {
+            AsyncHandler = async (method, _, _) =>
+            {
+                if (method == "thread/archive")
+                {
+                    archiveDispatched.TrySetResult();
+                    return await finishArchive.Task;
+                }
+
+                return JsonSerializer.SerializeToElement(new { });
+            },
+        };
+        var newConnection = new StubConnection();
+        int starts = 0;
+        var host = new FakeProcessHost(oldConnection);
+        host.OnStartLocal = _ =>
+        {
+            if (Interlocked.Increment(ref starts) == 2)
+            {
+                host.ConnectionForTest = newConnection;
+            }
+
+            return Task.CompletedTask;
+        };
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), host, session);
+        WorkerStatus original = await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        Task<ThreadMutationResult> mutationTask = worker.ArchiveThreadAsync(
+            Scoped(worker, new ThreadMutationRequest { ThreadId = "thread-owner-bound" }),
+            CancellationToken.None);
+        await archiveDispatched.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        WorkerStatus reconnected = await worker.ConnectAsync(Options(), CancellationToken.None);
+        Assert.AreEqual(WorkerConnectionState.Ready, reconnected.State);
+        finishArchive.TrySetResult(JsonSerializer.SerializeToElement(new { }));
+        ThreadMutationResult result = await mutationTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsTrue(result.OutcomeUnknown, "A result retired with the original connection cannot be reported as success.");
+        Assert.AreEqual(original.Target!.OwnerGeneration, result.OwnerGeneration);
+        Assert.AreEqual(original.Target.Generation, result.ConnectionGeneration);
+        Assert.AreNotEqual(reconnected.Target!.Generation, result.ConnectionGeneration);
+        Assert.IsTrue(oldConnection.Methods.Contains("thread/archive"));
+        Assert.IsFalse(newConnection.Methods.Contains("thread/archive"), "The mutation must never be retargeted to the new connection.");
+    }
+
+    [TestMethod]
+    public async Task ThreadMutation_MapsActualDeleteAndRevertPreDispatchRejectionsAndPreservesOwnerError()
+    {
+        var connection = new StubConnection();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException deleteRejected = await Assert.ThrowsExactlyAsync<LocalRpcException>(() => worker.DeleteThreadAsync(
+            Scoped(worker, new ThreadMutationRequest { ThreadId = "thread-delete-pre-dispatch" }),
+            CancellationToken.None));
+        Assert.AreEqual(WorkerErrorCodes.PreDispatchRejected, deleteRejected.ErrorCode);
+        Assert.IsFalse(connection.Methods.Contains("thread/delete", StringComparer.Ordinal));
+
+        LocalRpcException revertRejected = await Assert.ThrowsExactlyAsync<LocalRpcException>(() => worker.RevertThreadAsync(
+            Scoped(worker, new ThreadMutationRequest { ThreadId = "thread-revert-pre-dispatch", UserConfirmed = true }),
+            CancellationToken.None));
+        Assert.AreEqual(WorkerErrorCodes.PreDispatchRejected, revertRejected.ErrorCode);
+        Assert.IsFalse(connection.Methods.Contains("thread/revert", StringComparer.Ordinal));
+
+        LocalRpcException archiveRejected = await Assert.ThrowsExactlyAsync<LocalRpcException>(() => worker.ArchiveThreadAsync(
+            Scoped(worker, new ThreadMutationRequest { ThreadId = "   " }),
+            CancellationToken.None));
+        Assert.AreEqual(WorkerErrorCodes.PreDispatchRejected, archiveRejected.ErrorCode);
+        Assert.IsFalse(connection.Methods.Contains("thread/archive", StringComparer.Ordinal));
+        ThreadMutationRequest staleOwner = Scoped(worker, new ThreadMutationRequest { ThreadId = "thread-stale-owner" });
+        staleOwner.OwnerGeneration++;
+        LocalRpcException ownerRejected = await Assert.ThrowsExactlyAsync<LocalRpcException>(() => worker.ArchiveThreadAsync(
+            staleOwner,
+            CancellationToken.None));
+        Assert.AreEqual(WorkerErrorCodes.ConnectionOperationRejected, ownerRejected.ErrorCode);
+        Assert.IsFalse(connection.Methods.Contains("thread/archive", StringComparer.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task ThreadMutation_MapsOnlyDedicatedPreDispatchFailureAndRedactsItsMessage()
+    {
+        const string secretValue = "thread-mutation-secret-value";
+        var redactor = new SecretRedactor();
+        using IDisposable secretLease = redactor.RegisterSecret(secretValue);
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(new StubConnection()), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+        ThreadMutationRequest request = Scoped(worker, new ThreadMutationRequest { ThreadId = "thread-redaction" });
+
+        LocalRpcException rejected = await Assert.ThrowsExactlyAsync<LocalRpcException>(() => worker.ExecuteOwnerScopedMutationAsync(
+            request,
+            () => Task.FromException<ThreadMutationResult>(new ThreadMutationPreDispatchRejectedException($"Policy rejected {secretValue}.", new InvalidOperationException("policy"))),
+            CancellationToken.None));
+
+        Assert.AreEqual(WorkerErrorCodes.PreDispatchRejected, rejected.ErrorCode);
+        Assert.IsFalse(rejected.Message.Contains(secretValue, StringComparison.Ordinal));
+        Assert.IsTrue(rejected.Message.Contains("[REDACTED]", StringComparison.Ordinal));
+
+        ObjectDisposedException disposed = await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => worker.ExecuteOwnerScopedMutationAsync(
+            request,
+            () => Task.FromException<ThreadMutationResult>(new ObjectDisposedException("thread mutation")),
+            CancellationToken.None));
+        Assert.AreEqual("thread mutation", disposed.ObjectName);
+
+        InvalidOperationException unexpected = await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => worker.ExecuteOwnerScopedMutationAsync(
+            request,
+            () => Task.FromException<ThreadMutationResult>(new InvalidOperationException("unexpected mutation failure")),
+            CancellationToken.None));
+        Assert.AreEqual("unexpected mutation failure", unexpected.Message);
     }
 
     [TestMethod]
@@ -706,12 +1096,15 @@ public sealed class WorkerRpcServiceTests
     public async Task Connect_RejectsPreviousContractVersion()
     {
         var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
-        await using var worker = new WorkerRpcService(new SecretRedactor(), new FakeProcessHost(), session);
+        var processHost = new FakeProcessHost();
+        await using var worker = new WorkerRpcService(new SecretRedactor(), processHost, session);
 
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(
             () => worker.ConnectAsync(new WorkerOptions { ContractVersion = ContractVersions.Current - 1 }, CancellationToken.None));
-    }
 
+        Assert.AreEqual(0, processHost.RemoteStarts, "The contract version gate runs before starting a legacy worker.");
+        Assert.AreEqual(0, processHost.LocalSandboxBackends.Count, "A legacy worker must not start with an incompatible contract.");
+    }
     [TestMethod]
     public async Task ThreadClosedChangesStatusOnlyForTheActiveThread()
     {
@@ -1920,6 +2313,8 @@ public sealed class WorkerRpcServiceTests
 
         public Task<WorkerNotification<AccountStatus>> AccountChangedSeen => observer.AccountChangedSeen;
 
+        public Task<WorkerNotification<ThreadHistoryChangedEvent>> ThreadHistoryChangedSeen => observer.ThreadHistoryChangedSeen;
+
         public WorkerStatus[] StateChanges => observer.StateChanges;
 
         public ConversationEvent[] ConversationEvents => observer.ConversationEvents;
@@ -1947,6 +2342,8 @@ public sealed class WorkerRpcServiceTests
             private readonly TaskCompletionSource networkDiagnosticSeen =
                 new(TaskCreationOptions.RunContinuationsAsynchronously);
             private readonly TaskCompletionSource<WorkerNotification<AccountStatus>> accountChangedSeen =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
+            private readonly TaskCompletionSource<WorkerNotification<ThreadHistoryChangedEvent>> threadHistoryChangedSeen =
                 new(TaskCreationOptions.RunContinuationsAsynchronously);
 
             public Task<WorkerStatus> TurnIdSeen => turnIdSeen.Task;
@@ -1977,6 +2374,8 @@ public sealed class WorkerRpcServiceTests
             }
 
             public Task<WorkerNotification<AccountStatus>> AccountChangedSeen => accountChangedSeen.Task;
+
+            public Task<WorkerNotification<ThreadHistoryChangedEvent>> ThreadHistoryChangedSeen => threadHistoryChangedSeen.Task;
 
             public WorkerStatus[] StateChanges
             {
@@ -2043,6 +2442,15 @@ public sealed class WorkerRpcServiceTests
                     accountChangedSeen.TrySetResult(args.Notification);
                 }
             }
+
+            [JsonRpcMethod("observer/threadHistoryChanged", UseSingleObjectParameterDeserialization = true)]
+            public void OnThreadHistoryChanged(ThreadHistoryChangedArgs args)
+            {
+                if (args.Notification is not null)
+                {
+                    threadHistoryChangedSeen.TrySetResult(args.Notification);
+                }
+            }
         }
 
         private sealed class StateChangedArgs
@@ -2055,6 +2463,12 @@ public sealed class WorkerRpcServiceTests
         {
             [JsonPropertyName("notification")]
             public WorkerNotification<AccountStatus>? Notification { get; set; }
+        }
+
+        private sealed class ThreadHistoryChangedArgs
+        {
+            [JsonPropertyName("notification")]
+            public WorkerNotification<ThreadHistoryChangedEvent>? Notification { get; set; }
         }
 
         private sealed class ConversationEventArgs
@@ -2096,7 +2510,9 @@ public sealed class WorkerRpcServiceTests
 
         public int? ProcessId => 4242;
 
-        public IJsonRpcConnection? Connection => connection;
+        public IJsonRpcConnection? Connection => ConnectionForTest ?? connection;
+
+        public IJsonRpcConnection? ConnectionForTest { get; set; }
 
         public string? CredentialFingerprint => GetCredentialFingerprint?.Invoke();
 
