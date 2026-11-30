@@ -1264,3 +1264,11 @@ Tracking: Issue #284 under Issue #269. Approved platform plan: `plan/2026-11-15/
 - [x] Preserve the existing VSIX artifact filename and draft release behavior. Supply the repository and tag explicitly, verify the remote tag still resolves to the validated commit, and require an existing tag during draft creation.
 - [x] Parsed the staged YAML and PowerShell blocks. Mocked GitHub commands verify the explicit repository, escaped tag lookup, API failure and moved-tag rejection, and unchanged VSIX asset label. Three- and four-part numeric tag versions normalize correctly. No real release was created.
 - [ ] Manual validation-only execution is supplied by the next stacked change; this refactor remains tag-triggered only. Actual .NET 10 release-workflow execution and Visual Studio 18.12 acceptance remain outstanding.
+### 2026-11-30: Release validation stack, step 2
+
+Tracking: Issue #284 under Issue #269; stacked on PR #346. Approved platform plan: `plan/2026-11-15/vs2026-dotnet10-codex-cli-0-169`.
+
+- [x] Added manual workflow dispatch that runs the existing .NET 10 restore, build, all tests, package inspection, and evidence upload with read-only repository contents permission. The tag ancestry step, release VSIX artifact upload, and write-enabled publication job remain tag-push-only.
+- [x] Derive the manual VSIX version from the repository's single unconditional `VersionPrefix`. Reject missing, duplicate, conditioned, and nonnumeric values; retain tag version normalization for tag-triggered releases.
+- [x] Staged YAML and extracted PowerShell validation passed. Mock cases cover the current manual version, three- and four-part tag versions, malformed tags, and missing/duplicate/conditioned properties. No real release was created during these checks.
+- [ ] Run the manual release validation workflow after the stack reaches main; Issue #284 remains open until its execution evidence is verified.
