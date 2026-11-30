@@ -1175,3 +1175,11 @@ Tracking: Issue #304 and PR #340. Approved plan: Conversation History Panel and 
 - The Authentication panel now retains its existing `HasInteractionAuthStatus` visibility when history is closed, and collapses only while history is open. The Composer similarly collapses for the history view and returns when it closes. No conversation or server state changes.
 
 Validation: Repository-selected .NET SDK 10.0.404. Release solution build and VSIX generation passed with 0 warnings and 0 errors. `git diff --check` passed. Claude review found no actionable findings; it confirmed the Composer has no local `Visibility` value overriding the trigger. The compact-window screenshots still need user re-verification in the Visual Studio Experimental Instance. No tests were run for this follow-up.
+
+### 2026-11-30: PR #340 minimum-height correction for history
+Tracking: Issue #304 and PR #340. Approved plan: Conversation History Panel and Reset.
+
+- Follow-up screenshots showed the shortest Experimental Instance viewport still clipped the history list and pagination. The root chat view's 360-pixel minimum height forced content below that viewport even after the Authentication panel and Composer were collapsed.
+- Kept the 360-pixel minimum for normal chat use, and set it to zero only while the history panel is open so the in-tree history surface can fit the actual tool-window viewport.
+
+Validation: Repository-selected .NET SDK 10.0.404. Release solution build and VSIX generation passed with 0 warnings and 0 errors. XAML XML parsing and `git diff --check` passed. Claude review found no actionable findings. Compact-height screenshot verification in the Visual Studio Experimental Instance remains pending. No tests were run for this follow-up.

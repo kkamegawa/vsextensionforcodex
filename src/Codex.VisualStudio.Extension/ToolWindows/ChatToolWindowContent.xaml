@@ -11,18 +11,19 @@
        Custom value converters cannot be used here (they would not resolve inside VS's WPF
        process), so the view model exposes pre-computed bool flags for BooleanToVisibility. -->
   <Grid MinWidth="300"
-        MinHeight="360"
         FocusManager.IsFocusScope="True"
         Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
         TextElement.Foreground="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowTextBrushKey}}">
     <Grid.Style>
       <Style TargetType="Grid">
+        <Setter Property="MinHeight" Value="360" />
         <Style.Triggers>
           <DataTrigger Binding="{Binding IsVisible, ElementName=TranscriptSearchInput}" Value="True">
             <Setter Property="FocusManager.FocusedElement" Value="{Binding ElementName=TranscriptSearchInput}" />
           </DataTrigger>
           <DataTrigger Binding="{Binding IsHistoryOpen}" Value="True">
             <Setter Property="FocusManager.FocusedElement" Value="{Binding ElementName=HistorySearchInput}" />
+            <Setter Property="MinHeight" Value="0" />
           </DataTrigger>
         </Style.Triggers>
       </Style>
