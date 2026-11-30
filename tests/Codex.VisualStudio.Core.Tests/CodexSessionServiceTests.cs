@@ -4033,6 +4033,18 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task LoginStartWithoutConnectionReturnsUnavailableStatus()
+    {
+        await using var service = CreateService();
+
+        StartAccountLoginResult result = await service.StartAccountLoginAsync(CancellationToken.None);
+
+        Assert.AreEqual(AccountState.Unavailable, result.Status.State);
+        Assert.AreEqual("Codex could not start ChatGPT sign-in.", result.Status.Message);
+        Assert.IsNull(result.AuthUrl);
+    }
+
+    [TestMethod]
     public async Task LoginStartUsesChatgptAndRejectsInsecureUrl()
     {
         var connection = new RecordingConnection

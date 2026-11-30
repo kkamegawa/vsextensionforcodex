@@ -1,4 +1,5 @@
-﻿using System.IO.Pipes;
+﻿using System.Globalization;
+using System.IO.Pipes;
 using Codex.VisualStudio.Contracts;
 using Codex.VisualStudio.Worker;
 using StreamJsonRpc;
@@ -7,6 +8,8 @@ using StreamJsonRpc;
 // (instead of CREATE_NO_WINDOW) so that codex app-server and its cmd.exe
 // children inherit a console and don't each pop up their own window; that
 // inherited console must stay hidden. See HiddenConsole and CodexProcessHost.
+WorkerUiCulture.ConfigureFromEnvironment();
+
 if (OperatingSystem.IsWindows())
 {
     HiddenConsole.Hide();
@@ -42,3 +45,36 @@ service.AttachClient(rpc);
 rpc.StartListening();
 await rpc.Completion.ConfigureAwait(false);
 return 0;
+
+internal static class WorkerUiCulture
+{
+    internal const string EnvironmentVariableName = "CODEX_WORKER_UI_CULTURE";
+
+    internal static void ConfigureFromEnvironment()
+    {
+        string? cultureName = Environment.GetEnvironmentVariable(EnvironmentVariableName);
+        Environment.SetEnvironmentVariable(EnvironmentVariableName, null);
+        Configure(cultureName);
+    }
+
+    internal static void Configure(string? cultureName)
+    {
+        if (string.IsNullOrWhiteSpace(cultureName))
+        {
+            return;
+        }
+
+        CultureInfo culture;
+        try
+        {
+            culture = CultureInfo.GetCultureInfo(cultureName);
+        }
+        catch (CultureNotFoundException)
+        {
+            return;
+        }
+
+        CultureInfo.DefaultThreadCurrentUICulture = culture;
+        CultureInfo.CurrentUICulture = culture;
+    }
+}

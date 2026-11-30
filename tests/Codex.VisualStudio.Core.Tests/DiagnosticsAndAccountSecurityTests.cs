@@ -962,6 +962,67 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task AccountSecuritySetupNoticeRemovalIsPublishedAfterFailedAccountReadRecovery()
+    {
+        int accountReads = 0;
+        int securityReads = 0;
+        var clearedNoticePublished = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var statuses = new System.Collections.Concurrent.ConcurrentQueue<AccountStatus>();
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => ReadAccountAsync(),
+                "account/securitySetup/read" => Task.FromResult(Interlocked.Increment(ref securityReads) == 1
+                    ? CreateNoticeResponse("account-1", "user-1", "https://security.example.test/setup")
+                    : JsonSerializer.SerializeToElement(new { notice = (object?)null })),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> ReadAccountAsync()
+        {
+            int read = Interlocked.Increment(ref accountReads);
+            return read == 2
+                ? Task.FromException<JsonElement>(new IOException("temporary account read failure"))
+                : Task.FromResult(AccountRead(read));
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        service.AccountStatusChanged += (value, _) =>
+        {
+            statuses.Enqueue(value);
+            if (value.State == AccountState.SignedIn
+                && value.SecuritySetupNotice is null
+                && Volatile.Read(ref accountReads) >= 3)
+            {
+                clearedNoticePublished.TrySetResult(value);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        AccountStatus initial = await service.GetAccountStatusAsync(CancellationToken.None);
+        await WaitForSecuritySetupReadCompletionAsync(service, expectedAttempts: 1);
+        AccountStatus noticed = statuses.Last(status => status.SecuritySetupNotice is not null);
+        AccountStatus failed = await service.GetAccountStatusAsync(CancellationToken.None);
+        Assert.AreEqual(AccountState.Unavailable, failed.State);
+
+        _ = await service.GetAccountStatusAsync(CancellationToken.None);
+        AccountStatus cleared = await clearedNoticePublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitForSecuritySetupReadCompletionAsync(service, expectedAttempts: 2);
+
+        Assert.IsNull(initial.SecuritySetupNotice);
+        Assert.IsNotNull(noticed.SecuritySetupNotice);
+        Assert.IsNull(cleared.SecuritySetupNotice,
+            "A successful retry that returns no notice must publish the removal after the previous read failure.");
+        Assert.IsTrue(cleared.SnapshotRevision > noticed.SnapshotRevision,
+            "A cleared snapshot must have a newer revision than the notice it replaces.");
+        Assert.AreEqual(2, securityReads);
+    }
+
+    [TestMethod]
     public async Task AccountSecuritySetupTransientFailuresAreBoundedPerIdentity()
     {
         int securityReads = 0;

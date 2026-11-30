@@ -39,6 +39,8 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     private JsonRpc? clientRpc;
     private WorkerStatus status = new() { State = WorkerConnectionState.Disconnected, Message = "Worker is disconnected." };
     private AccountStatus accountStatus = new();
+    // Scoped to the active target generation; older callbacks are fenced by target ownership.
+    private long accountStatusSnapshotRevision;
     private ConnectionTargetSnapshot target = new() { Kind = ConnectionTargetKind.Local };
     private long connectionGeneration;
     private long ownerGeneration;
@@ -177,6 +179,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         lock (targetGate)
         {
             target = newTarget;
+            accountStatusSnapshotRevision = 0;
             SaveTargetSnapshotLocked();
         }
         await SetStatusAsync(
@@ -801,8 +804,22 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
                 throw Rejected(ConnectionOperationRejectionReason.StaleGeneration);
             }
 
+            if (IsAccountStatusRevisionStale(value.SnapshotRevision, accountStatusSnapshotRevision))
+            {
+                return;
+            }
+
+            accountStatusSnapshotRevision = Math.Max(accountStatusSnapshotRevision, value.SnapshotRevision);
             accountStatus = value;
         }
+    }
+
+    private static bool IsAccountStatusRevisionStale(long incomingRevision, long currentRevision)
+    {
+        // Unstamped values may initialize an empty snapshot, but must not overwrite a versioned one.
+        return incomingRevision == 0
+            ? currentRevision > 0
+            : incomingRevision < currentRevision;
     }
 
     // The gate is held only while the request owner is validated against the current target, so a
@@ -2045,6 +2062,19 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
                 return;
             }
 
+            // Worker-generated fallback statuses are unversioned. Reuse the current watermark so
+            // they remain publishable without moving the session-owned revision sequence backward.
+            if (value.SnapshotRevision == 0 && accountStatusSnapshotRevision > 0)
+            {
+                value.SnapshotRevision = accountStatusSnapshotRevision;
+            }
+
+            if (IsAccountStatusRevisionStale(value.SnapshotRevision, accountStatusSnapshotRevision))
+            {
+                return;
+            }
+
+            accountStatusSnapshotRevision = Math.Max(accountStatusSnapshotRevision, value.SnapshotRevision);
             accountStatus = value;
         }
 
@@ -2378,6 +2408,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     private AccountStatus CloneAccountStatus() => new()
     {
         State = accountStatus.State,
+        SnapshotRevision = accountStatus.SnapshotRevision,
         PlanType = accountStatus.PlanType,
         Message = accountStatus.Message,
         WorkspaceId = accountStatus.WorkspaceId,

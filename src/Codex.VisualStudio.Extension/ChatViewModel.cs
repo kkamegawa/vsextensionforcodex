@@ -49,6 +49,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly string accountSecuritySetupAutomationName = LocalizedStrings.Get("Account.SecurityNotice.AutomationName");
     private readonly Lock accountStatusUpdateGate = new();
     private long accountStatusUpdateRevision;
+    private long latestAccountStatusSnapshotRevision;
+    private int catalogAccountReadPendingCount;
     private readonly TimeProvider timeProvider;
     private readonly ReentrantSemaphore usageRefreshGate = ExtensionConcurrency.CreateSemaphore();
     private int reviewThreadStartInFlight;
@@ -703,6 +705,18 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 long currentGeneration = value.Target?.Generation ?? 0;
                 observedStatePartitionFingerprint = currentPartition;
                 observedOwnerGeneration = currentOwnerGeneration;
+                bool accountRevisionBoundaryChanged = (previousGeneration ?? 0) != currentGeneration
+                    || !string.Equals(previousPartition, currentPartition, StringComparison.Ordinal)
+                    || previousOwnerGeneration != currentOwnerGeneration;
+                if (accountRevisionBoundaryChanged)
+                {
+                    lock (accountStatusUpdateGate)
+                    {
+                        latestAccountStatusSnapshotRevision = 0;
+                        accountStatusUpdateRevision++;
+                    }
+                }
+
                 if (!string.Equals(previousPartition, currentPartition, StringComparison.Ordinal)
                     || previousOwnerGeneration != currentOwnerGeneration)
                 {
@@ -3382,7 +3396,17 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         long accountStatusRevision = Interlocked.Read(ref accountStatusUpdateRevision);
-        AccountStatus accountStatus = await bridge.GetAccountStatusAsync(lifetime.Token).ConfigureAwait(false);
+        AccountStatus accountStatus;
+        Interlocked.Increment(ref catalogAccountReadPendingCount);
+        try
+        {
+            accountStatus = await bridge.GetAccountStatusAsync(lifetime.Token).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref catalogAccountReadPendingCount);
+        }
+
         if (!IsCurrentOwner(owner))
         {
             return false;
@@ -10350,11 +10374,21 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private Task DismissAccountSecuritySetupAsync()
     {
-        Account.DismissSecuritySetupNotice();
-        OnPropertyChanged(nameof(HasAccountSecuritySetupNotice));
-        OnPropertyChanged(nameof(HasAccountSecuritySetupAction));
-        DismissAccountSecuritySetupCommand.RaiseCanExecuteChanged();
-        OpenAccountSecuritySetupCommand.RaiseCanExecuteChanged();
+        bool dismissed;
+        lock (accountStatusUpdateGate)
+        {
+            dismissed = Account.DismissSecuritySetupNotice(deferNotifications: true);
+        }
+
+        if (dismissed)
+        {
+            Account.NotifySecuritySetupNoticeDismissed();
+            OnPropertyChanged(nameof(HasAccountSecuritySetupNotice));
+            OnPropertyChanged(nameof(HasAccountSecuritySetupAction));
+            DismissAccountSecuritySetupCommand.RaiseCanExecuteChanged();
+            OpenAccountSecuritySetupCommand.RaiseCanExecuteChanged();
+        }
+
         return Task.CompletedTask;
     }
 
@@ -10538,7 +10572,18 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         lock (accountStatusUpdateGate)
         {
-            if (value.State != AccountState.Checking)
+            if (IsStaleAccountStatusSnapshot(value))
+            {
+                return;
+            }
+
+            latestAccountStatusSnapshotRevision = Math.Max(latestAccountStatusSnapshotRevision, value.SnapshotRevision);
+            // The app-server emits Checking as part of the catalog's own account/read. That
+            // transient state belongs to the snapshot captured above. A later Checking event
+            // (for example, account/updated during model discovery) is independent and must
+            // invalidate that snapshot just like any other account update.
+            if (value.State != AccountState.Checking
+                || Volatile.Read(ref catalogAccountReadPendingCount) == 0)
             {
                 accountStatusUpdateRevision++;
             }
@@ -10551,16 +10596,20 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         lock (accountStatusUpdateGate)
         {
-            if (accountStatusUpdateRevision != expectedRevision)
+            if (accountStatusUpdateRevision != expectedRevision || IsStaleAccountStatusSnapshot(value))
             {
                 return false;
             }
 
+            latestAccountStatusSnapshotRevision = Math.Max(latestAccountStatusSnapshotRevision, value.SnapshotRevision);
             accountStatusUpdateRevision++;
             UpdateAccountCore(value);
             return true;
         }
     }
+
+    private bool IsStaleAccountStatusSnapshot(AccountStatus value)
+        => value.SnapshotRevision > 0 && value.SnapshotRevision < latestAccountStatusSnapshotRevision;
 
     private void UpdateAccountCore(AccountStatus value)
     {
@@ -10811,11 +10860,11 @@ public sealed class AccountPanelViewModel : ObservableObject
         OnPropertyChanged(nameof(SecuritySetupActionUrl));
     }
 
-    public void DismissSecuritySetupNotice()
+    public bool DismissSecuritySetupNotice(bool deferNotifications = false)
     {
         if (!HasSecuritySetupNotice)
         {
-            return;
+            return false;
         }
 
         dismissedSecuritySetupNotice = new AccountSecuritySetupNotice
@@ -10827,6 +10876,16 @@ public sealed class AccountPanelViewModel : ObservableObject
             ActionLabel = securitySetupNotice.ActionLabel,
             ActionUrl = securitySetupNotice.ActionUrl,
         };
+        if (!deferNotifications)
+        {
+            NotifySecuritySetupNoticeDismissed();
+        }
+
+        return true;
+    }
+
+    internal void NotifySecuritySetupNoticeDismissed()
+    {
         OnPropertyChanged(nameof(HasSecuritySetupNotice));
         OnPropertyChanged(nameof(HasSecuritySetupAction));
         OnPropertyChanged(nameof(SecuritySetupActionUrl));
@@ -10984,8 +11043,9 @@ public sealed partial class ChatItemViewModel : ObservableObject
 
     internal void ApplyContentTokenCount(long? value)
     {
-        if (value is >= 0 && SetProperty(ref contentTokenCount, value))
+        if (value is >= 0 && contentTokenCount != value)
         {
+            contentTokenCount = value;
             OnPropertyChanged(nameof(ContentTokenCountText));
             OnPropertyChanged(nameof(HasContentTokenCount));
         }

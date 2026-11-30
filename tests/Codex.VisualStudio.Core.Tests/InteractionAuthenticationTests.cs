@@ -516,6 +516,105 @@ public sealed class InteractionAuthenticationTests
     }
 
     [TestMethod]
+    public async Task McpStartupReauthenticationMessageIncludesRedactedServerError()
+    {
+        const string secret = "reauth-private-token";
+        var redactor = new SecretRedactor();
+        using IDisposable registeredSecret = redactor.RegisterSecret(secret);
+        var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "env-a" });
+        var statuses = new ConcurrentQueue<InteractionAuthStatus>();
+        await using var service = CreateService(redactor: redactor);
+        service.InteractionAuthStatusChanged += (status, _) =>
+        {
+            statuses.Enqueue(status);
+            return Task.CompletedTask;
+        };
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "docs",
+            environmentId = "env-a",
+            status = "failed",
+            failureReason = "reauthenticationRequired",
+            error = $"sign-in failed: {secret}",
+        });
+
+        McpServerAuthStatus server = statuses.Last().McpServers.Single();
+        string expectedServerError = "sign-in failed: [REDACTED]";
+        Assert.AreEqual(InteractionAuthState.ReauthenticationRequired, server.State,
+            "Attaching server detail must preserve the reauthentication-required state and sign-in action.");
+        Assert.AreEqual(
+            $"{LocalizedStrings.Get("Diagnostics.McpStartup.ReauthenticationRequired")}\n{LocalizedStrings.Format("Diagnostics.ServerMessage", expectedServerError)}",
+            server.Message);
+        Assert.IsFalse(server.Message!.Contains(secret, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task McpRuntimeStatusFallsBackToTheLatestMatchingStartupNotification()
+    {
+        var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 11, 30, 0, 0, 0, TimeSpan.Zero));
+        var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "env-a" });
+        await using var service = CreateService(timeProvider: timeProvider);
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "docs", environmentId = "env-a", status = "ready",
+        });
+        McpServerStatusInfo ready = (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
+        Assert.AreEqual(McpRuntimeStatus.Connected, ready.RuntimeStatus,
+            "A matching ready notification must be used when inventory omits runtimeStatus.");
+
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "docs", environmentId = "env-a", status = "failed", failureReason = "reauthenticationRequired",
+        });
+        McpServerStatusInfo reauthenticationRequired = (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
+        Assert.AreEqual(McpRuntimeStatus.AuthenticationRequired, reauthenticationRequired.RuntimeStatus,
+            "The latest matching startup notification must supersede the earlier ready state.");
+
+        timeProvider.Advance(TimeSpan.FromMinutes(3));
+        McpServerStatusInfo expired = (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
+        Assert.AreEqual(McpRuntimeStatus.Unknown, expired.RuntimeStatus,
+            "An expired startup notification must become unknown rather than falsely reporting not started.");
+        McpServerStatusInfo stillUnknown = (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
+        Assert.AreEqual(McpRuntimeStatus.Unknown, stillUnknown.RuntimeStatus,
+            "Later inventory refreshes must not turn an expired startup notification back into a false not-started state.");
+    }
+
+    [TestMethod]
+    public async Task McpRuntimeStatusInventoryValueSupersedesStartupNotification()
+    {
+        string? inventoryRuntimeStatus = null;
+        var connection = EnvironmentIdentityConnection(
+            new { name = "docs", environmentId = "env-a" },
+            runtimeStatusFactory: () => inventoryRuntimeStatus);
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "docs", environmentId = "env-a", status = "ready",
+        });
+        Assert.AreEqual(
+            McpRuntimeStatus.Connected,
+            (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single().RuntimeStatus);
+
+        inventoryRuntimeStatus = "notStarted";
+        Assert.AreEqual(
+            McpRuntimeStatus.NotStarted,
+            (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single().RuntimeStatus,
+            "An explicit inventory status is authoritative over an earlier startup notification.");
+
+        inventoryRuntimeStatus = null;
+        Assert.AreEqual(
+            McpRuntimeStatus.NotStarted,
+            (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single().RuntimeStatus,
+            "Once superseded, the old startup status must not return when a later inventory omits runtimeStatus.");
+    }
+
+    [TestMethod]
     public async Task McpStartupStatusWithoutEnvironmentIdDoesNotResolveToScopedOAuthRegistration()
     {
         var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "env-a" });
@@ -2281,7 +2380,8 @@ public sealed class InteractionAuthenticationTests
         object first,
         object? second = null,
         string version = "0.171.0",
-        Func<string?, string>? oauthLoginIdFactory = null)
+        Func<string?, string>? oauthLoginIdFactory = null,
+        Func<string?>? runtimeStatusFactory = null)
     {
         var connection = new RecordingConnection
         {
@@ -2295,7 +2395,7 @@ public sealed class InteractionAuthenticationTests
                 var servers = registrations.Select(registration =>
                 {
                     JsonElement registrationJson = JsonSerializer.SerializeToElement(registration);
-                    return new Dictionary<string, object?>(StringComparer.Ordinal)
+                    var server = new Dictionary<string, object?>(StringComparer.Ordinal)
                     {
                         ["name"] = registrationJson.GetProperty("name").GetString(),
                         ["environmentId"] = registrationJson.GetProperty("environmentId").ValueKind == JsonValueKind.Null
@@ -2306,6 +2406,12 @@ public sealed class InteractionAuthenticationTests
                         ["resources"] = new[] { new { name = "root", uri = "file:///root" } },
                         ["resourceTemplates"] = Array.Empty<object>(),
                     };
+                    if (runtimeStatusFactory?.Invoke() is { } runtimeStatus)
+                    {
+                        server["runtimeStatus"] = runtimeStatus;
+                    }
+
+                    return server;
                 }).ToArray();
                 return Task.FromResult(JsonSerializer.SerializeToElement(new { data = servers }));
             }
@@ -2813,13 +2919,16 @@ public sealed class InteractionAuthenticationTests
         public void Advance(TimeSpan amount) => currentUtcNow += amount;
     }
 
-    private static CodexSessionService CreateService(Action<Uri>? authorizationUrlOpener = null, ISecretRedactor? redactor = null)
+    private static CodexSessionService CreateService(
+        Action<Uri>? authorizationUrlOpener = null,
+        ISecretRedactor? redactor = null,
+        TimeProvider? timeProvider = null)
         => new(
             new ApprovalPolicyEngine(new PathAccessPolicy()),
             redactor ?? new SecretRedactor(),
             null,
             null,
-            null,
+            timeProvider,
             null,
             authorizationUrlOpener);
 

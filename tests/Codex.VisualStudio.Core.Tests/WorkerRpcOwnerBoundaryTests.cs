@@ -1,5 +1,6 @@
 ﻿using System.Collections.Concurrent;
 using System.IO.Pipelines;
+using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Codex.AppServer.Protocol;
@@ -12,6 +13,30 @@ namespace Codex.VisualStudio.Core.Tests;
 [TestClass]
 public sealed class WorkerRpcOwnerBoundaryTests
 {
+    private static readonly JsonSerializerOptions WebJsonSerializerOptions = new(JsonSerializerDefaults.Web);
+
+    [TestMethod]
+    public void AccountStatusRevisionPolicyAcceptsOnlyCurrentOrNewerSnapshots()
+    {
+        MethodInfo method = typeof(WorkerRpcService).GetMethod("IsAccountStatusRevisionStale", BindingFlags.Static | BindingFlags.NonPublic)
+            ?? throw new AssertFailedException("The account snapshot revision policy was not found.");
+
+        (long Incoming, long Current, bool ExpectedStale)[] cases =
+        [
+            (0, 0, false),
+            (0, 1, true),
+            (1, 2, true),
+            (2, 2, false),
+            (3, 2, false),
+        ];
+        foreach ((long incoming, long current, bool expectedStale) in cases)
+        {
+            bool isStale = (bool)(method.Invoke(null, [incoming, current])
+                ?? throw new AssertFailedException("The account snapshot revision policy returned no result."));
+            Assert.AreEqual(expectedStale, isStale, $"Unexpected revision decision for incoming={incoming}, current={current}.");
+        }
+    }
+
     [TestMethod]
     public async Task SimultaneousWorkerInstancesInOneWorkspaceKeepMutationsAndNotificationsPartitioned()
     {
@@ -403,6 +428,88 @@ public sealed class WorkerRpcOwnerBoundaryTests
     }
 
     [TestMethod]
+    public async Task StartupAccountCommitCannotReplaceANewerSecurityNoticeSnapshot()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"worker-account-snapshot-revision-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        try
+        {
+            var noticeReadGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var connection = new RecordingConnection(workspace)
+            {
+                AccountEmail = "owner@example.test",
+                AccountUserId = "user-1",
+                WorkspaceAccountId = "account-1",
+                AccountSecuritySetupReadResponse = JsonSerializer.SerializeToElement(new
+                {
+                    notice = new
+                    {
+                        accountId = "account-1",
+                        userId = "user-1",
+                        title = "Secure this account",
+                        description = "Review your security settings.",
+                        action = new { label = "Review security", url = "https://security.example.test/setup" },
+                    },
+                }),
+                AccountSecuritySetupReadResponseGate = noticeReadGate,
+            };
+            var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+            await using var worker = new WorkerRpcService(new SecretRedactor(), new SequenceProcessHost(connection), session);
+            var initialStatusReady = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+            session.AccountStatusChanged += (status, _) =>
+            {
+                if (status.State == AccountState.SignedIn && status.SecuritySetupNotice is null)
+                {
+                    initialStatusReady.TrySetResult(status);
+                }
+
+                return Task.CompletedTask;
+            };
+
+            WorkerOptions options = Options(workspace);
+            options.ExperimentalApi = true;
+            WorkerStatus connected = await worker.ConnectAsync(options, CancellationToken.None);
+            AccountStatus initialStatus = await initialStatusReady.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await connection.AccountSecuritySetupReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            noticeReadGate.TrySetResult();
+            await session.WaitForAccountSecuritySetupReadCompletionAsync(CancellationToken.None);
+
+            AccountStatus current = await worker.GetAccountStatusAsync(CancellationToken.None);
+            Assert.IsNotNull(current.SecuritySetupNotice);
+            Assert.IsTrue(current.SnapshotRevision > initialStatus.SnapshotRevision);
+
+            MethodInfo commit = typeof(WorkerRpcService).GetMethod("CommitAccountStatus", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new AssertFailedException("The startup account commit method was not found.");
+            commit.Invoke(worker, [connected.Target!, initialStatus]);
+
+            AccountStatus afterStaleCommit = await worker.GetAccountStatusAsync(CancellationToken.None);
+            Assert.IsNotNull(afterStaleCommit.SecuritySetupNotice,
+                "A notice notification that wins the startup race must not be overwritten by the older initial read commit.");
+            Assert.AreEqual(current.SnapshotRevision, afterStaleCommit.SnapshotRevision);
+            Assert.AreEqual(
+                afterStaleCommit.SnapshotRevision,
+                JsonSerializer.SerializeToElement(afterStaleCommit, WebJsonSerializerOptions)
+                    .GetProperty("snapshotRevision").GetInt64(),
+                "The internal Worker RPC snapshot revision must survive serialization.");
+
+            MethodInfo publish = typeof(WorkerRpcService).GetMethod("PublishAccountStatusAsync", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new AssertFailedException("The account status publication method was not found.");
+            Task publishFallback = (Task)(publish.Invoke(worker, [new AccountStatus { State = AccountState.Unavailable }, CancellationToken.None])
+                ?? throw new AssertFailedException("The account fallback status publication returned no task."));
+            await publishFallback;
+            AccountStatus afterFallback = await worker.GetAccountStatusAsync(CancellationToken.None);
+            Assert.AreEqual(AccountState.Unavailable, afterFallback.State,
+                "An unversioned Worker-generated fallback status must still publish after a versioned account snapshot.");
+            Assert.AreEqual(current.SnapshotRevision, afterFallback.SnapshotRevision,
+                "Worker fallback statuses reuse the current revision watermark without resetting the session revision sequence.");
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task AuthenticatedAccountUpdateDuringLogoutIsNotConfirmedAsSignOut()
     {
         string workspace = Path.Combine(Path.GetTempPath(), $"worker-owner-logout-authenticated-update-{Guid.NewGuid():N}");
@@ -428,6 +535,76 @@ public sealed class WorkerRpcOwnerBoundaryTests
             Assert.IsFalse(session.InvalidatedByOwnerAction);
             connection.Stop();
             await Assert.ThrowsExactlyAsync<JsonRpcConnectionClosedException>(() => logout.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task LoginQueuedBehindAccountReadRejectsAReplacementOwner()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"worker-owner-login-read-race-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        try
+        {
+            var accountReadGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var first = new RecordingConnection(workspace)
+            {
+                AccountEmail = "first@example.test",
+                AccountReadResponseGate = accountReadGate,
+            };
+            var second = new RecordingConnection(workspace) { AccountEmail = "second@example.test" };
+            await using var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+            await session.InitializeAsync(first, Options(workspace), CancellationToken.None);
+
+            Task<AccountStatus> pendingRead = session.GetAccountStatusAsync(CancellationToken.None);
+            await first.AccountReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Task<StartAccountLoginResult> login = session.StartAccountLoginAsync(CancellationToken.None);
+            await session.InitializeAsync(second, Options(workspace), CancellationToken.None);
+            accountReadGate.TrySetResult();
+
+            await Assert.ThrowsExactlyAsync<JsonRpcConnectionClosedException>(() => pendingRead.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsExactlyAsync<JsonRpcConnectionClosedException>(() => login.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.AreEqual(0, first.MethodCount("account/login/start"));
+            Assert.AreEqual(0, second.MethodCount("account/login/start"),
+                "A login queued for the retired owner must not be sent on the replacement owner's connection.");
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task LogoutQueuedBehindAccountReadRejectsAReplacementOwner()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"worker-owner-logout-read-race-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        try
+        {
+            var accountReadGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var first = new RecordingConnection(workspace)
+            {
+                AccountEmail = "first@example.test",
+                AccountReadResponseGate = accountReadGate,
+            };
+            var second = new RecordingConnection(workspace) { AccountEmail = "second@example.test" };
+            await using var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+            await session.InitializeAsync(first, Options(workspace), CancellationToken.None);
+
+            Task<AccountStatus> pendingRead = session.GetAccountStatusAsync(CancellationToken.None);
+            await first.AccountReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Task<AccountStatus> logout = session.LogoutAccountAsync(CancellationToken.None);
+            await session.InitializeAsync(second, Options(workspace), CancellationToken.None);
+            accountReadGate.TrySetResult();
+
+            await Assert.ThrowsExactlyAsync<JsonRpcConnectionClosedException>(() => pendingRead.WaitAsync(TimeSpan.FromSeconds(5)));
+            await Assert.ThrowsExactlyAsync<JsonRpcConnectionClosedException>(() => logout.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.AreEqual(0, first.MethodCount("account/logout"));
+            Assert.AreEqual(0, second.MethodCount("account/logout"),
+                "A logout queued for the retired owner must not be sent on the replacement owner's connection.");
         }
         finally
         {
@@ -885,7 +1062,21 @@ public sealed class WorkerRpcOwnerBoundaryTests
 
         public string? AccountEmail { get; set; }
 
+        public string? AccountUserId { get; set; }
+
+        public string? WorkspaceAccountId { get; set; }
+
+        public JsonElement AccountSecuritySetupReadResponse { get; set; } = JsonSerializer.SerializeToElement(new { });
+
+        public TaskCompletionSource? AccountSecuritySetupReadResponseGate { get; set; }
+
+        public TaskCompletionSource AccountSecuritySetupReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public bool EmitAccountUpdatedDuringRead { get; set; }
+
+        public TaskCompletionSource? AccountReadResponseGate { get; set; }
+
+        public TaskCompletionSource AccountReadStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public bool EmitAccountUpdatedDuringLogout { get; set; }
 
@@ -951,6 +1142,23 @@ public sealed class WorkerRpcOwnerBoundaryTests
             {
                 EmitAccountUpdatedDuringRead = false;
                 await EmitNotificationAsync("account/updated", new { authMode = "chatgpt", planType = "plus" });
+            }
+
+            if (method == "account/read" && AccountReadResponseGate is not null)
+            {
+                AccountReadStarted.TrySetResult();
+                await AccountReadResponseGate.Task.WaitAsync(cancellationToken);
+            }
+
+            if (method == "account/securitySetup/read")
+            {
+                AccountSecuritySetupReadStarted.TrySetResult();
+                if (AccountSecuritySetupReadResponseGate is not null)
+                {
+                    await AccountSecuritySetupReadResponseGate.Task.WaitAsync(cancellationToken);
+                }
+
+                return AccountSecuritySetupReadResponse;
             }
 
             if (method == "account/logout")
@@ -1036,6 +1244,10 @@ public sealed class WorkerRpcOwnerBoundaryTests
                     account = AccountEmail is null
                         ? null
                         : (object)new { type = "chatgpt", email = AccountEmail, planType = "plus" },
+                    userId = AccountUserId,
+                    workspaceRouting = WorkspaceAccountId is null
+                        ? null
+                        : new { chatgptAccountId = WorkspaceAccountId },
                 }),
                 "account/login/start" => JsonSerializer.SerializeToElement(new
                 {

@@ -504,6 +504,10 @@ public sealed class AccountStatus
 {
     public AccountState State { get; set; } = AccountState.Checking;
 
+    // Worker-side snapshot ordering token. This is only used to reject stale account status
+    // commits/notifications at the Worker RPC boundary; it is not an app-server contract field.
+    public long SnapshotRevision { get; set; }
+
     public string? PlanType { get; set; }
 
     public string? Message { get; set; }

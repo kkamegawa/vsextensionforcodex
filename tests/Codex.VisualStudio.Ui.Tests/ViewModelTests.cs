@@ -3090,7 +3090,8 @@ public sealed partial class ViewModelTests
         XElement details = doc
             .Descendants(presentation + "ItemsControl")
             .Single(element => element.Attribute("ItemsSource")?.Value == "{Binding InteractionAuthStatus.McpServers}");
-        Assert.AreEqual("{Binding IsInteractionAuthStatusExpanded, Converter={StaticResource BoolToVis}}", details.Attribute("Visibility")?.Value);
+        XElement detailsScroll = details.Ancestors(presentation + "ScrollViewer").First();
+        Assert.AreEqual("{Binding IsInteractionAuthStatusExpanded, Converter={StaticResource BoolToVis}}", detailsScroll.Attribute("Visibility")?.Value);
 
         XElement detailsToggle = doc
             .Descendants(presentation + "ToggleButton")

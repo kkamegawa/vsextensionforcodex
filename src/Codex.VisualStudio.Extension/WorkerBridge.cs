@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -934,6 +935,7 @@ public sealed partial class WorkerBridge : IWorkerBridge, ICodexWorkerObserver
 
         startInfo.ArgumentList.Add("--pipe");
         startInfo.ArgumentList.Add(pipeName);
+        startInfo.Environment["CODEX_WORKER_UI_CULTURE"] = CultureInfo.CurrentUICulture.Name;
         return startInfo;
     }
 
