@@ -1130,6 +1130,20 @@ Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 
 Validation: Release solution build produced the VSIX with 0 warnings and 0 errors. Core tests passed 777 with 5 filesystem-link skips (782 total); UI tests passed 712 with 1 filesystem-link skip (713 total). `git diff --check` and UTF-8 BOM/CRLF checks passed. Visual Studio operation-by-operation acceptance and Light/Dark screenshots for the previously implemented thread-management UI remain pending; the new history-panel acceptance has its one-theme criterion in the 2026-11-29 entry below.
 
+### 2026-11-28: Phase 4 — model provider switching (#302)
+
+Tracking: Issue #302 under Issue #272. Approved plan: plan/2026-11-15/vs2026-dotnet10-codex-cli-0-169; feature requirements: doc/app-server-0-169-design.md section 4.1.
+
+- [x] Added provider discovery and selection for new conversations while preserving the provider attached to saved conversations.
+- [x] Added version-selected default-provider mutation, provider-scoped model discovery and Gateway OAuth, and explicit UI outcomes for policy/configuration/write failures.
+- [x] Serialized default-provider writes, preserved unknown outcomes without replay, and captured the provider at the start of a new-conversation operation.
+- [x] Displayed unknown provider errors after Worker-side secret and endpoint redaction plus UI SafeMarkdown sanitization; recognized provider errors and Gateway OAuth failures use localized guidance.
+- [x] #302 Release validation: solution build 0 warnings/0 errors; Core 759 passed with 5 filesystem-link skips (764 total); UI 702 passed with 1 filesystem-link skip (703 total). `git diff --check` and UTF-8 BOM/CRLF checks passed.
+- [x] Addressed PR review follow-up: refresh local unscoped Gateway OAuth readiness after a successful default-provider change; keep the old readiness invalidated if that refresh fails or is canceled; gate the default-provider action on the same live worker states as the selector.
+- [x] Review-fix checks: Core focused provider mutation tests passed 3/3; the full Release UI suite passed 703/704 with 1 filesystem-link skip; focused readiness tests passed 4/4; `git diff --check` and UTF-8 BOM/CRLF checks passed. Visual Studio disabled-state screenshots remain pending.
+- [x] CI #439 initially exposed provider UI fixtures that attempted selector/default-provider actions while `FakeWorkerBridge` was Disconnected. The affected fixtures now publish Ready before those interactions, and the full local Release UI rerun passes. GitHub CI rerun after publishing this follow-up remains pending.
+- [ ] Visual Studio 2026 Experimental Instance acceptance on real CLI 0.169.0 remains pending; see the PR checklist.
+
 ### 2026-11-29: Issue #304 conversation history panel and reset
 Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/304) and [PR #340](https://github.com/kkamegawa/vsextensionforcodex/pull/340). Approved plan: [Conversation History Panel and Reset](https://github.com/kkamegawa/vsextensionforcodex/wiki/thread-history-panel) and [Japanese](https://github.com/kkamegawa/vsextensionforcodex/wiki/thread-history-panel_ja).
 
@@ -1192,3 +1206,12 @@ Tracking: Issue #304 and PR #340. Approved plan: Conversation History Panel and 
 - The root focus scope sends focus to the history search on open and back to the history toggle on close, without choosing a focus target on initial view load.
 
 Validation: Repository-selected .NET SDK 10.0.404. Release solution build and VSIX generation passed with 0 warnings and 0 errors. XAML XML parsing and `git diff --check` passed. Claude review found no actionable findings after the focus-return change. The user verified screenshots with one or more history rows visible at the compact heights. CI on the first pushed revision exposed a missing `[DataMember]` on the new Remote UI binding property; the attribute was restored, and `ChatToolWindowXaml_EveryBindingRoot_IsSerializableDataMember` passed locally. CI on the corrected revision passed, including the Release build, Core and UI suites, and latest CLI smoke check. The full test suites were not run locally.
+
+### 2026-11-30: PR #342 Copilot review follow-up
+Tracking: [Issue #302](https://github.com/kkamegawa/vsextensionforcodex/issues/302), under [Issue #272](https://github.com/kkamegawa/vsextensionforcodex/issues/272), and [PR #342](https://github.com/kkamegawa/vsextensionforcodex/pull/342).
+
+- Hardened provider error sanitization for bare hostnames, UNC paths, explicit endpoints, and private IPv4 addresses while preserving source paths, file diagnostics, and explicit four-part version values.
+- Prevented hidden provider selections from being sent when the selector is not visible. A late Gateway OAuth cancellation failure now preserves a newer status from another provider.
+- Added Core and UI regression coverage. The XAML status width remains checked through the parsed `MaxWidth` and `TextWrapping` assertions.
+
+Validation: .NET SDK 10.0.404. Release solution build passed with 0 warnings and 0 errors. Focused Core regressions passed 7/7 and focused UI regressions passed 4/4. Full local Release suites had 0 failed tests: Core 823 passed with 5 filesystem-link skips (828 total); UI 770 passed with 1 filesystem-link skip (771 total). The suite runner reports `blocked` because this machine cannot create the symlinks required by those skipped tests. Final Claude review found no actionable findings. `git diff --check` passed. No APM manifest or lockfile changes were needed.

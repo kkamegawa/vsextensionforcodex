@@ -175,6 +175,327 @@ public sealed class WorkerRpcServiceTests
     }
 
     [TestMethod]
+    public async Task SetDefaultModelProvider_ReportsExplicitRemoteWriteRejectionWithoutRetrying()
+    {
+        const string secret = "secret-provider-response";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => JsonSerializer.SerializeToElement(new
+                {
+                    defaultProviderId = "openai",
+                    canChangeDefault = true,
+                    data = new[]
+                    {
+                        new { id = "openai", name = "OpenAI", settings = new { type = "openai" } },
+                        new { id = "azure", name = "Azure", settings = new { type = "custom" } },
+                    },
+                }),
+                "config/value/write" => throw new JsonRpcRemoteException(-32000, $"Bearer {secret}"),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        using IDisposable registeredSecret = redactor.RegisterSecret(secret);
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.SetDefaultModelProviderAsync(
+                Scoped(worker, new SetDefaultModelProviderRequest { ProviderId = "azure" }),
+                CancellationToken.None));
+
+        Assert.AreEqual(WorkerErrorCodes.UpstreamOperationRejected, exception.ErrorCode);
+        Assert.AreEqual("The app-server rejected the default model provider change.", exception.Message);
+        Assert.IsFalse(exception.Message.Contains(secret, StringComparison.Ordinal));
+        Assert.AreEqual(1, connection.Methods.Count(method => method == "config/value/write"));
+        Assert.AreEqual(1, connection.Methods.Count(method => method == "modelProvider/list"));
+    }
+
+    [TestMethod]
+    public async Task SetDefaultModelProvider_PreflightRejectionDoesNotDispatchMutation()
+    {
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => JsonSerializer.SerializeToElement(new
+                {
+                    defaultProviderId = "openai",
+                    canChangeDefault = false,
+                    data = new[] { new { id = "openai", name = "OpenAI", settings = new { type = "openai" } } },
+                }),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.SetDefaultModelProviderAsync(
+                Scoped(worker, new SetDefaultModelProviderRequest { ProviderId = "openai" }),
+                CancellationToken.None));
+
+        Assert.AreEqual(WorkerErrorCodes.PreDispatchRejected, exception.ErrorCode);
+        Assert.IsFalse(connection.Methods.Contains("config/value/write", StringComparer.Ordinal));
+        Assert.IsFalse(connection.Methods.Contains("modelProvider/default/set", StringComparer.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_ProjectsUnknownRemoteErrorsAsRedactedAndEndpointFree()
+    {
+        const string secret = "secret-provider-catalog-response";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    $"Provider discovery failed: Bearer {secret}\nendpoint_HTTPS://user:credential@example.invalid/v1?api_key={secret}\nwebsocket=wss://user:credential@socket.example.invalid/v2\nunix=unix:///var/run/codex.sock\nrelative=//gateway.example.invalid/v1\nhost=api.example.invalid/v1\nhostOnly=alt.corp.example.com\nterminalDot=alt.corp.example.com.\nupper=API.EXAMPLE.COM\ntwoLabel=example.com\nlocalName=myhost.local:4312\nlocal=localhost:4312\nipv4=203.0.113.7\nipv4Terminal=203.0.113.7.\nipv6=[::1]:4312\nipv6Bare=[2001:db8::1]\nipv6Unbracketed=2001:db8::1",
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        using IDisposable registeredSecret = redactor.RegisterSecret(secret);
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(WorkerErrorCodes.UpstreamOperationFailed, exception.ErrorCode);
+        Assert.AreEqual("Provider discovery failed: Bearer [REDACTED]\nendpoint_[endpoint redacted]\nwebsocket=[endpoint redacted]\nunix=[endpoint redacted]\nrelative=[endpoint redacted]\nhost=[endpoint redacted]\nhostOnly=[endpoint redacted]\nterminalDot=[endpoint redacted].\nupper=[endpoint redacted]\ntwoLabel=[endpoint redacted]\nlocalName=[endpoint redacted]\nlocal=[endpoint redacted]\nipv4=[endpoint redacted]\nipv4Terminal=[endpoint redacted].\nipv6=[endpoint redacted]\nipv6Bare=[endpoint redacted]\nipv6Unbracketed=[endpoint redacted]", exception.Message);
+        Assert.IsFalse(exception.Message.Contains(secret, StringComparison.Ordinal));
+        Assert.IsFalse(exception.Message.Contains("example.invalid", StringComparison.Ordinal));
+        Assert.IsNull(exception.ErrorData);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_PreservesNamespacesAndFileDiagnosticsWhileRedactingBareHost()
+    {
+        const string message = "file=Foo.Bar.Baz.cs:12,Program.cs:12,index.js:10,app.go:42,script.pl:12 array=args[0] [face] request.name,config.info,opts.local,Foo.Internal,Foo.Test,script.pl Version=1.0.0.0 ProductVersion=2.1.0.0 requires version 3.2.1.0 assembly 1.0.0.0 Culture=neutral,PublicKeyToken=abc,Version=4.3.2.1 ASP.NET,VB.Net,System.Net,Foo.Com,x.es,x.co,x.ar,Microsoft.Extensions.AI,Microsoft.Windows.SDK.NET,Foo.Bar.IO endpoint=API.EXAMPLE.COM.";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(
+            "file=Foo.Bar.Baz.cs:12,Program.cs:12,index.js:10,app.go:42,script.pl:12 array=args[0] [face] request.name,config.info,opts.local,Foo.Internal,Foo.Test,script.pl Version=1.0.0.0 ProductVersion=2.1.0.0 requires version 3.2.1.0 assembly 1.0.0.0 Culture=neutral,PublicKeyToken=[REDACTED],Version=4.3.2.1 ASP.NET,VB.Net,System.Net,Foo.Com,x.es,x.co,x.ar,Microsoft.Extensions.AI,Microsoft.Windows.SDK.NET,Foo.Bar.IO endpoint=[endpoint redacted].",
+            exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_PreservesRelativePathsAndFourPartVersions()
+    {
+        const string message = "sourcePath=Codex.VisualStudio.Worker/WorkerRpcService.cs relative=../Foo.Bar/baz.cs program=Program.cs:12 Version=1.0.0.0 ProductVersion=2.1.0.0 requires version 3.2.1.0 assembly 4.3.2.1 typeVersion=Microsoft.Foo 6.7.8.9 literalVersion=version 10.0.0.5 build=build 1.2.3.4 domainPath=example.com/v1 privatePath=api.foo.ai/v1 Culture=neutral,PublicKeyToken=abc,Version=5.6.7.8";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(
+            "sourcePath=Codex.VisualStudio.Worker/WorkerRpcService.cs relative=../Foo.Bar/baz.cs program=Program.cs:12 Version=1.0.0.0 ProductVersion=2.1.0.0 requires version 3.2.1.0 assembly 4.3.2.1 typeVersion=Microsoft.Foo 6.7.8.9 literalVersion=version 10.0.0.5 build=build 1.2.3.4 domainPath=[endpoint redacted] privatePath=[endpoint redacted] Culture=neutral,PublicKeyToken=[REDACTED],Version=5.6.7.8",
+            exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_RedactsBareTwoLabelHostsAndPreservesProperties()
+    {
+        const string message = "bare=contoso.com private=mycorp.io uppercase=API.EXAMPLE.COM namespace=Foo.Com property=request.name local=opts.local file=script.pl";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(
+            "bare=[endpoint redacted] private=[endpoint redacted] uppercase=[endpoint redacted] namespace=Foo.Com property=request.name local=opts.local file=script.pl",
+            exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_RedactsPrivateIpsAfterWeakVersionHints()
+    {
+        const string message = "build 10.0.0.5 System.Net 10.0.0.5 explicit Version=10.0.0.5 build 1.2.3.4";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(
+            "build [endpoint redacted] System.Net [endpoint redacted] explicit Version=10.0.0.5 build 1.2.3.4",
+            exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_RedactsEndpointPathsAndPreservesRelativePathsAndFileLines()
+    {
+        const string message = "ip=10.0.0.5/openapi.json local=localhost:8080/swagger.json domain=example.com/index.php private=api.foo.ai/v1/models.json pl=example.pl:8443 cc=api.example.cc:443 md=host.md:8080 source=script.pl:12 go=app.go:42 js=index.js:10 cs=Program.cs:12 highJs=index.js:1500 highPy=test_x.py:1500 lowPy=foo.bar.py:12 src=src/Codex.VisualStudio.Worker/Services bin=bin/Debug/net8.0/Foo bare=api.mycorp.io corp=db.corp.internal cluster=svc.cluster.local net=api.example.net refused=/10.0.0.5:8080";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(
+            "ip=[endpoint redacted] local=[endpoint redacted] domain=[endpoint redacted] private=[endpoint redacted] pl=[endpoint redacted] cc=[endpoint redacted] md=[endpoint redacted] source=script.pl:12 go=app.go:42 js=index.js:10 cs=Program.cs:12 highJs=index.js:1500 highPy=test_x.py:1500 lowPy=foo.bar.py:12 src=src/Codex.VisualStudio.Worker/Services bin=bin/Debug/net8.0/Foo bare=[endpoint redacted] corp=[endpoint redacted] cluster=[endpoint redacted] net=[endpoint redacted] refused=/[endpoint redacted]",
+            exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_RedactsUncEndpointWithoutTruncation()
+    {
+        const string message = "Provider endpoint unavailable: \\\\server.corp.example.com\\\\share";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(
+                    -32000,
+                    message,
+                    JsonSerializer.SerializeToElement(new { type = "unknownProviderFailure" })),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual("Provider endpoint unavailable: \\\\[endpoint redacted]", exception.Message);
+    }
+
+    [TestMethod]
+    public async Task SetDefaultModelProvider_PreflightRemoteFailureIsGenericAndDoesNotWrite()
+    {
+        const string secret = "secret-preflight-response";
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(-32000, $"Bearer {secret}"),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        using IDisposable registeredSecret = redactor.RegisterSecret(secret);
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.SetDefaultModelProviderAsync(
+                Scoped(worker, new SetDefaultModelProviderRequest { ProviderId = "azure" }),
+                CancellationToken.None));
+
+        Assert.AreEqual(WorkerErrorCodes.PreDispatchRejected, exception.ErrorCode);
+        Assert.AreEqual("The default model provider could not be changed because preflight validation failed.", exception.Message);
+        Assert.IsFalse(exception.Message.Contains(secret, StringComparison.Ordinal));
+        Assert.IsFalse(connection.Methods.Any(method => method is "config/value/write" or "modelProvider/default/set"));
+    }
+
+    [TestMethod]
     public async Task HistoryPagesAreOwnerStampedAndResumeRequiresExplicitConfirmation()
     {
         var connection = new StubConnection
