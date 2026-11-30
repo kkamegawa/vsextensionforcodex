@@ -57,6 +57,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly IWorkspaceFileSearchService workspaceFileSearchService;
     private readonly IProtectedDirectoryPolicy protectedDirectoryPolicy;
     private readonly VisualStudioExtensibility? extensibility;
+    private readonly Func<string, CancellationToken, Task<bool>>? deleteThreadConfirmationPrompt;
     private readonly SlashCommandCatalog slashCommandCatalog = new();
     private readonly SlashCommandParser slashCommandParser;
     private readonly SlashCommandCoordinator slashCommandCoordinator = new();
@@ -221,12 +222,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         IExtensionSettingsStore? settingsStore = null,
         IExternalLinkOpener? externalLinkOpener = null,
         TimeProvider? timeProvider = null,
-        Func<IWorkerBridge>? bridgeFactory = null)
+        Func<IWorkerBridge>? bridgeFactory = null,
+        Func<string, CancellationToken, Task<bool>>? deleteThreadConfirmationPrompt = null)
     {
         this.bridge = bridge;
         this.bridgeFactory = bridgeFactory ?? (() => new WorkerBridge(outputChannel));
         this.outputChannel = outputChannel;
         this.extensibility = extensibility;
+        this.deleteThreadConfirmationPrompt = deleteThreadConfirmationPrompt;
         artifactFileActions = new ArtifactFileActions(extensibility);
         ConversationTextDocuments = new ConversationTextDocuments(extensibility);
         workspaceDirectoryResolver = new WorkspaceDirectoryResolver(extensibility);

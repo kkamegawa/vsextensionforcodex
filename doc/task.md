@@ -1147,3 +1147,13 @@ Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 - Expanded the existing linked-fork regression and added reason-display coverage for incomplete index and non-ready worker states. The test verifies child confirmation, grandchild protection, parent protection until the final child deletion notification, and the confirmed request.
 
 Validation: Release solution build passed with 0 warnings and 0 errors. Focused deletion tests passed 2/2; the full UI suite passed 716 with 1 filesystem-link skip (717 total). The Release VSIX was generated. Manual Visual Studio acceptance of the updated delete behavior remains pending.
+
+### 2026-11-30: PR #340 Delete confirmation prompt
+Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/304) and [PR #340](https://github.com/kkamegawa/vsextensionforcodex/pull/340). Approved plan: [Conversation History Panel and Reset](https://github.com/kkamegawa/vsextensionforcodex/wiki/thread-history-panel) and [Japanese](https://github.com/kkamegawa/vsextensionforcodex/wiki/thread-history-panel_ja).
+
+- Replaced Delete's in-panel confirmation row with Visual Studio's `ShowPromptAsync` modal prompt. Cancel is the default and dismissal result; the message names the conversation, warns that deletion is irreversible, and says local file changes are preserved. Revert remains in-panel.
+- Kept the existing owner, selection, Ready, running-turn, linked-child, approval-policy, and RPC dispatch guards. Each prompt has an identity so Reset, owner/selection changes, or an older response cannot confirm another delete. Prompt errors and stale confirmations produce visible status messages.
+- Added regression coverage for Cancel, missing/throwing prompt services, prompt identity races, Reset and owner invalidation, linked-child races, and selected-conversation changes during deletion.
+- Updated the approved English and Japanese design records and Wiki plan.
+
+Validation: Repository-selected .NET SDK 10.0.404. Full Release solution build passed with 0 warnings and 0 errors. Full tests passed: Core 777 passed / 5 filesystem-link skips / 0 failed (782 total); UI 726 passed / 1 filesystem-link skip / 0 failed (727 total). `git diff --check` passed. Final Claude review found no actionable findings. Release VSIX generated. Manual Visual Studio 2026 Experimental Instance acceptance of the modal prompt remains pending. No APM manifest or lockfile changes are present.

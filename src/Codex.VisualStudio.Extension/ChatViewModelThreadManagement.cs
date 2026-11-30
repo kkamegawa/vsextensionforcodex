@@ -3,6 +3,8 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.Serialization;
 using Codex.VisualStudio.Contracts;
+using Microsoft.VisualStudio.Extensibility;
+using Microsoft.VisualStudio.Extensibility.Shell;
 
 namespace Codex.VisualStudio.Extension;
 
@@ -10,6 +12,12 @@ namespace Codex.VisualStudio.Extension;
 public sealed partial class ChatViewModel
 {
     private const int MaximumThreadMutationMessageLength = 512;
+
+    private enum ThreadDeletePromptChoice
+    {
+        Delete,
+        Cancel,
+    }
 
     internal long ThreadListScopeGeneration => Interlocked.Read(ref threadListScopeGeneration);
 
@@ -22,6 +30,7 @@ public sealed partial class ChatViewModel
     private string? pendingMutationThreadId;
     private string? pendingMutationThreadTitle;
     private string? pendingMutationBeforeTurnId;
+    private Guid? pendingDeletePromptId;
     private string? activeThreadSearchRequestId;
     private HashSet<string>? activeSearchEligibleThreads;
     private long activeHistorySearchScopeGeneration = -1;
@@ -118,7 +127,7 @@ public sealed partial class ChatViewModel
     }
 
     [DataMember]
-    public bool IsThreadMutationConfirmationOpen => pendingThreadMutation is not null;
+    public bool IsThreadMutationConfirmationOpen => pendingThreadMutation == "revert";
 
     [DataMember]
     public string ThreadMutationConfirmationText => pendingThreadMutation switch
@@ -289,9 +298,9 @@ public sealed partial class ChatViewModel
     [DataMember] public AsyncCommand SearchHistoryCommand => searchHistoryCommand ??= new AsyncCommand(SearchHistoryAsync, () => !string.IsNullOrWhiteSpace(HistorySearchText));
     [DataMember] public AsyncCommand ResetHistoryViewCommand => resetHistoryViewCommand ??= new AsyncCommand(ResetHistoryViewAsync);
     [DataMember] public AsyncCommand ArchiveThreadCommand => archiveThreadCommand ??= new AsyncCommand(ArchiveSelectedThreadAsync, () => SelectedThread is { } t && !IsThreadRunning(t.Id) && Status.State == WorkerConnectionState.Ready);
-    [DataMember] public AsyncCommand DeleteThreadCommand => deleteThreadCommand ??= new AsyncCommand(RequestDeleteSelectedThreadAsync, () => CanDeleteSelectedThread);
-    [DataMember] public AsyncCommand RevertThreadCommand => revertThreadCommand ??= new AsyncCommand(RequestRevertSelectedThreadAsync, () => CanRevertSelectedThread);
-    [DataMember] public AsyncCommand ConfirmThreadMutationCommand => confirmThreadMutationCommand ??= new AsyncCommand(ConfirmThreadMutationAsync, () => IsThreadMutationConfirmationOpen);
+    [DataMember] public AsyncCommand DeleteThreadCommand => deleteThreadCommand ??= new AsyncCommand(RequestDeleteSelectedThreadAsync, () => CanDeleteSelectedThread && pendingThreadMutation is null);
+    [DataMember] public AsyncCommand RevertThreadCommand => revertThreadCommand ??= new AsyncCommand(RequestRevertSelectedThreadAsync, () => CanRevertSelectedThread && pendingThreadMutation is null);
+    [DataMember] public AsyncCommand ConfirmThreadMutationCommand => confirmThreadMutationCommand ??= new AsyncCommand(() => ConfirmThreadMutationAsync(), () => IsThreadMutationConfirmationOpen);
     [DataMember] public AsyncCommand CancelThreadMutationCommand => cancelThreadMutationCommand ??= new AsyncCommand(CancelThreadMutationAsync, () => IsThreadMutationConfirmationOpen);
 
     private bool IsJapaneseUi => isJapaneseUi;
@@ -1328,21 +1337,89 @@ public sealed partial class ChatViewModel
             : value;
     }
 
-    private Task RequestDeleteSelectedThreadAsync()
+    private async Task RequestDeleteSelectedThreadAsync()
     {
         if (!CanDeleteSelectedThread || SelectedThread is not { } thread)
         {
-            return Task.CompletedTask;
+            return;
         }
 
         pendingThreadMutation = "delete";
         pendingMutationOwner = CaptureOwnerSnapshot();
         pendingMutationThreadId = thread.Id;
-        pendingMutationThreadTitle = SafeThreadTitle(thread.Id, thread.Preview);
+        string threadTitle = SafeThreadTitle(thread.Id, thread.Preview);
+        pendingMutationThreadTitle = threadTitle;
         pendingMutationBeforeTurnId = null;
-        IsHistoryDetailsExpanded = false;
+        Guid promptId = Guid.NewGuid();
+        pendingDeletePromptId = promptId;
         NotifyThreadMutationConfirmationChanged();
-        return Task.CompletedTask;
+
+        string message = IsJapaneseUi
+            ? $"「{threadTitle}」を完全に削除します。この操作は取り消せません。ローカルファイルの変更は保持されます。"
+            : $"Permanently delete “{threadTitle}”? This cannot be undone. Local file changes are preserved.";
+        bool confirmed;
+        try
+        {
+            confirmed = await ConfirmDeleteWithVisualStudioPromptAsync(message).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            await ClearDeletePromptIfCurrentAsync(promptId).ConfigureAwait(false);
+            return;
+        }
+        catch (Exception)
+        {
+            if (await ClearDeletePromptIfCurrentAsync(promptId).ConfigureAwait(false))
+            {
+                await OnUiAsync(() =>
+                {
+                    historyManagementStatusText = IsJapaneseUi
+                        ? "削除確認ダイアログを表示できませんでした。もう一度お試しください。"
+                        : "The delete confirmation prompt could not be displayed. Try again.";
+                    OnPropertyChanged(nameof(ThreadManagementStatusText));
+                    OnPropertyChanged(nameof(HasThreadManagementStatus));
+                }).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        if (!confirmed)
+        {
+            await ClearDeletePromptIfCurrentAsync(promptId).ConfigureAwait(false);
+            return;
+        }
+
+        await ConfirmThreadMutationAsync(promptId).ConfigureAwait(false);
+    }
+
+    private async Task<bool> ConfirmDeleteWithVisualStudioPromptAsync(string message)
+    {
+        if (deleteThreadConfirmationPrompt is not null)
+        {
+            return await deleteThreadConfirmationPrompt(message, lifetime.Token).ConfigureAwait(false);
+        }
+
+        if (extensibility is null)
+        {
+            throw new InvalidOperationException("The Visual Studio prompt service is unavailable.");
+        }
+
+        ThreadDeletePromptChoice choice = await extensibility.Shell().ShowPromptAsync(
+            message,
+            new PromptOptions<ThreadDeletePromptChoice>
+            {
+                Choices =
+                {
+                    { IsJapaneseUi ? "完全に削除" : "Delete permanently", ThreadDeletePromptChoice.Delete },
+                    { IsJapaneseUi ? "キャンセル" : "Cancel", ThreadDeletePromptChoice.Cancel },
+                },
+                DefaultChoiceIndex = 1,
+                DismissedReturns = ThreadDeletePromptChoice.Cancel,
+                Title = IsJapaneseUi ? "会話の削除を確認" : "Confirm conversation deletion",
+            },
+            lifetime.Token).ConfigureAwait(false);
+        return choice == ThreadDeletePromptChoice.Delete;
     }
 
     private Task RequestRevertSelectedThreadAsync()
@@ -1368,6 +1445,20 @@ public sealed partial class ChatViewModel
         return Task.CompletedTask;
     }
 
+    private async Task<bool> ClearDeletePromptIfCurrentAsync(Guid promptId)
+    {
+        bool cleared = false;
+        await OnUiAsync(() =>
+        {
+            if (pendingThreadMutation == "delete" && pendingDeletePromptId == promptId)
+            {
+                ClearPendingThreadMutation();
+                cleared = true;
+            }
+        }).ConfigureAwait(false);
+        return cleared;
+    }
+
     private void ClearPendingThreadMutation()
     {
         pendingThreadMutation = null;
@@ -1375,11 +1466,25 @@ public sealed partial class ChatViewModel
         pendingMutationThreadId = null;
         pendingMutationThreadTitle = null;
         pendingMutationBeforeTurnId = null;
+        pendingDeletePromptId = null;
         NotifyThreadMutationConfirmationChanged();
     }
 
-    private async Task ConfirmThreadMutationAsync()
+    private async Task ConfirmThreadMutationAsync(Guid? expectedDeletePromptId = null)
     {
+        if (expectedDeletePromptId is Guid expectedPromptId && pendingDeletePromptId != expectedPromptId)
+        {
+            await OnUiAsync(() =>
+            {
+                historyManagementStatusText = IsJapaneseUi
+                    ? "確認中に会話の状態が変わったため削除しませんでした。会話は削除されていません。"
+                    : "The conversation changed while the confirmation was open. Nothing was deleted.";
+                OnPropertyChanged(nameof(ThreadManagementStatusText));
+                OnPropertyChanged(nameof(HasThreadManagementStatus));
+            }).ConfigureAwait(false);
+            return;
+        }
+
         string? mutation = pendingThreadMutation;
         string? threadId = pendingMutationThreadId;
         string? beforeTurnId = pendingMutationBeforeTurnId;
@@ -1392,7 +1497,15 @@ public sealed partial class ChatViewModel
             || (mutation == "delete" && !CanDeleteSelectedThread)
             || (mutation == "revert" && (!CanRevertSelectedThread || beforeTurnId != SelectedRevertTurnId)))
         {
-            await CancelThreadMutationAsync().ConfigureAwait(false);
+            if (expectedDeletePromptId is Guid expectedId)
+            {
+                await ClearDeletePromptIfCurrentAsync(expectedId).ConfigureAwait(false);
+            }
+            else
+            {
+                await CancelThreadMutationAsync().ConfigureAwait(false);
+            }
+
             return;
         }
 
@@ -1409,7 +1522,15 @@ public sealed partial class ChatViewModel
             await OnUiAsync(() => selectionStillMatches = SelectedThread?.Id == threadId).ConfigureAwait(false);
             if (!IsCurrentOwner(owner) || !selectionStillMatches)
             {
-                await CancelThreadMutationAsync().ConfigureAwait(false);
+                if (expectedDeletePromptId is Guid expectedId)
+                {
+                    await ClearDeletePromptIfCurrentAsync(expectedId).ConfigureAwait(false);
+                }
+                else
+                {
+                    await CancelThreadMutationAsync().ConfigureAwait(false);
+                }
+
                 return;
             }
 
@@ -1440,12 +1561,31 @@ public sealed partial class ChatViewModel
                     OnPropertyChanged(nameof(ThreadManagementStatusText));
                     OnPropertyChanged(nameof(HasThreadManagementStatus));
                 }).ConfigureAwait(false);
-                await CancelThreadMutationAsync().ConfigureAwait(false);
+                if (expectedDeletePromptId is Guid expectedId)
+                {
+                    await ClearDeletePromptIfCurrentAsync(expectedId).ConfigureAwait(false);
+                }
+                else
+                {
+                    await CancelThreadMutationAsync().ConfigureAwait(false);
+                }
+
                 return;
             }
         }
 
-        await CancelThreadMutationAsync().ConfigureAwait(false);
+        if (expectedDeletePromptId is Guid confirmedPromptId)
+        {
+            if (!await ClearDeletePromptIfCurrentAsync(confirmedPromptId).ConfigureAwait(false))
+            {
+                return;
+            }
+        }
+        else
+        {
+            await CancelThreadMutationAsync().ConfigureAwait(false);
+        }
+
         var request = StampOwner(new ThreadMutationRequest
         {
             ThreadId = threadId,
@@ -1594,6 +1734,8 @@ public sealed partial class ChatViewModel
         OnPropertyChanged(nameof(ThreadMutationConfirmAutomationName));
         ConfirmThreadMutationCommand.RaiseCanExecuteChanged();
         CancelThreadMutationCommand.RaiseCanExecuteChanged();
+        DeleteThreadCommand.RaiseCanExecuteChanged();
+        RevertThreadCommand.RaiseCanExecuteChanged();
     }
 
     private void NotifyThreadManagementCanExecuteChanged()
@@ -1642,6 +1784,7 @@ public sealed partial class ChatViewModel
         pendingMutationThreadId = null;
         pendingMutationThreadTitle = null;
         pendingMutationBeforeTurnId = null;
+        pendingDeletePromptId = null;
         NotifyThreadMutationConfirmationChanged();
         NotifyThreadManagementCanExecuteChanged();
     }

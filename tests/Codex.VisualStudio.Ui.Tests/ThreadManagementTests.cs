@@ -12,6 +12,17 @@ public sealed partial class ViewModelTests
     private static readonly string[] SearchPageRowsWithPartial = ["first-page-final", "second-page-partial"];
     private static readonly string[] SearchPageRowsAfterFinal = ["first-page-final", "second-page-final"];
     private static readonly string[] SearchPageRowsAfterSecondPageFailure = ["first-page-final"];
+    private static readonly Func<string, CancellationToken, Task<bool>> ConfirmDeletePromptForTests = static (_, _) => Task.FromResult(true);
+
+    private static ChatViewModel CreateChatViewModelForDeleteTests(
+        FakeWorkerBridge bridge,
+        Func<string, CancellationToken, Task<bool>>? deleteConfirmationPrompt = null,
+        ExtensionSettings? extensionSettings = null)
+        => new(
+            bridge,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(extensionSettings ?? new ExtensionSettings()),
+            deleteThreadConfirmationPrompt: deleteConfirmationPrompt ?? ConfirmDeletePromptForTests);
 
     [TestMethod]
     public async Task HistoryArchiveView_ArchivesAndUnarchivesTheSelectedConversation()
@@ -315,18 +326,88 @@ public sealed partial class ViewModelTests
                 DeleteThreadHandler = (_, _) => Task.FromException<ThreadMutationResult>(
                     new StreamJsonRpc.RemoteInvocationException("Remote mutation error.", errorCode, errorData: null)),
             };
-            using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+            using var vm = CreateChatViewModelForDeleteTests(bridge);
             await bridge.PublishStateAsync(OwnerStatus($"history-delete-error-{errorCode}", 1, 1));
             vm.SelectedThread = new ThreadSummary { Id = "thread-delete-error", Preview = "Delete error" };
             await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
 
             await RunCommandAsync(vm.DeleteThreadCommand);
-            await RunCommandAsync(vm.ConfirmThreadMutationCommand);
 
             bool reportedUnknown = vm.ThreadManagementStatusText.Contains("outcome is unknown", StringComparison.Ordinal)
                 || vm.ThreadManagementStatusText.Contains("結果を確認できません", StringComparison.Ordinal);
             Assert.AreEqual(expectedUnknown, reportedUnknown, $"Unexpected classification for Worker error code {errorCode}.");
         }
+    }
+
+    [TestMethod]
+    public async Task DeleteConfirmationUsesModalPromptAndCancelSendsNoMutation()
+    {
+        var bridge = new FakeWorkerBridge();
+        int promptCount = 0;
+        string? promptMessage = null;
+        using var vm = CreateChatViewModelForDeleteTests(
+            bridge,
+            (message, _) =>
+            {
+                promptCount++;
+                promptMessage = message;
+                return Task.FromResult(false);
+            });
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-prompt-cancel", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-delete-prompt", Preview = "Prompt target" };
+        vm.IsHistoryDetailsExpanded = true;
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+
+        await RunCommandAsync(vm.DeleteThreadCommand);
+
+        Assert.AreEqual(1, promptCount);
+        StringAssert.Contains(promptMessage!, "Prompt target");
+        Assert.IsTrue(promptMessage!.Contains("cannot be undone", StringComparison.Ordinal)
+            || promptMessage.Contains("取り消せません", StringComparison.Ordinal));
+        Assert.IsTrue(promptMessage.Contains("Local file changes are preserved", StringComparison.Ordinal)
+            || promptMessage.Contains("ローカルファイルの変更は保持されます", StringComparison.Ordinal));
+        Assert.IsFalse(vm.IsThreadMutationConfirmationOpen,
+            "Delete confirmation is owned by the Visual Studio modal prompt, not the in-panel confirmation row.");
+        Assert.IsTrue(vm.IsHistoryDetailsExpanded,
+            "Canceling the modal prompt must leave the history details in their previous state.");
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount, "Cancel must not dispatch a delete request.");
+    }
+
+    [TestMethod]
+    public async Task DeletePromptFailureClearsConfirmationStateAndLeavesDeleteRetryable()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = CreateChatViewModelForDeleteTests(
+            bridge,
+            (_, _) => Task.FromException<bool>(new InvalidOperationException("Prompt service failed.")));
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-prompt-failure", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-delete-prompt-failure", Preview = "Prompt failure" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+
+        await RunCommandAsync(vm.DeleteThreadCommand);
+
+        Assert.IsFalse(vm.IsThreadMutationConfirmationOpen);
+        Assert.IsTrue(vm.DeleteThreadCommand.CanExecute,
+            "A failed prompt must not leave destructive commands disabled.");
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount);
+        Assert.IsTrue(vm.ThreadManagementStatusText.Contains("could not be displayed", StringComparison.Ordinal)
+            || vm.ThreadManagementStatusText.Contains("表示できませんでした", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task DeleteWithoutVisualStudioPromptServiceReportsThatConfirmationIsUnavailable()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-prompt-unavailable", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-delete-prompt-unavailable", Preview = "No prompt service" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+
+        await RunCommandAsync(vm.DeleteThreadCommand);
+
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount);
+        Assert.IsTrue(vm.ThreadManagementStatusText.Contains("could not be displayed", StringComparison.Ordinal)
+            || vm.ThreadManagementStatusText.Contains("表示できませんでした", StringComparison.Ordinal));
     }
 
     [TestMethod]
@@ -365,7 +446,7 @@ public sealed partial class ViewModelTests
             return new ThreadMutationResult { Succeeded = true };
         };
 
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = CreateChatViewModelForDeleteTests(bridge);
         await bridge.PublishStateAsync(OwnerStatus("history-delete", 1, 1));
         vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
         await WaitUntilAsync(() => HasLinkedChildDeleteBlocker(vm.ThreadManagementDeleteUnavailableText));
@@ -398,9 +479,8 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(vm.CanDeleteSelectedThread, "A linked child with no linked children of its own can be deleted.");
         Assert.AreEqual("Child conversation", vm.SelectedThread?.Preview, "The selected child's preview must remain available for its named confirmation.");
         await RunCommandAsync(vm.DeleteThreadCommand);
-        Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
-        StringAssert.Contains(vm.ThreadMutationConfirmationText, "Child conversation");
-        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
+        Assert.IsFalse(vm.IsThreadMutationConfirmationOpen,
+            "Delete uses the Visual Studio modal prompt rather than the in-panel confirmation row.");
         Assert.AreEqual(1, bridge.DeleteThreadCallCount);
         Assert.AreEqual("thread-child", bridge.LastThreadMutationRequest?.ThreadId);
         Assert.IsTrue(bridge.LastThreadMutationRequest?.UserConfirmed ?? false);
@@ -409,13 +489,7 @@ public sealed partial class ViewModelTests
         await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
         Assert.IsTrue(vm.CanDeleteSelectedThread, "A thread/deleted notification must remove the child's parent constraint.");
         await RunCommandAsync(vm.DeleteThreadCommand);
-        Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
-        Assert.IsFalse(string.IsNullOrWhiteSpace(vm.ThreadMutationConfirmationText));
-        StringAssert.Contains(vm.ThreadMutationConfirmationText, "Parent conversation");
-        Assert.AreEqual(1, bridge.DeleteThreadCallCount, "Opening the parent confirmation must not dispatch another destructive request.");
-
-        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
-
+        Assert.IsFalse(vm.IsThreadMutationConfirmationOpen);
         Assert.AreEqual(2, bridge.DeleteThreadCallCount);
         Assert.AreEqual("thread-parent", bridge.LastThreadMutationRequest?.ThreadId);
         Assert.IsTrue(bridge.LastThreadMutationRequest?.UserConfirmed ?? false);
@@ -449,7 +523,7 @@ public sealed partial class ViewModelTests
         {
             ForkThreadHandler = (_, _) => Task.FromException<ForkThreadResult>(new InvalidOperationException("test selected fork check failure")),
         };
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = CreateChatViewModelForDeleteTests(bridge);
         await bridge.PublishStateAsync(OwnerStatus("history-delete-reasons", 1, 1));
         vm.SelectedThread = new ThreadSummary { Id = "thread-delete-reason" };
         await WaitUntilAsync(() => HasForkCheckFailureBlocker(vm.ThreadManagementDeleteUnavailableText));
@@ -461,8 +535,6 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(HasForkCheckFailureBlocker(vm.ThreadManagementDeleteUnavailableText),
             $"A failed selected-thread fork check must explain how to retry. Worker state: {vm.Status.State}; reason: {vm.ThreadManagementDeleteUnavailableText}");
         await RunCommandAsync(vm.DeleteThreadCommand);
-        Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
-        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
         Assert.AreEqual(0, bridge.DeleteThreadCallCount,
             "A retry that still cannot verify linked conversations must not dispatch deletion.");
         Assert.IsFalse(vm.IsThreadMutationConfirmationOpen);
@@ -495,14 +567,13 @@ public sealed partial class ViewModelTests
                 ? Task.FromException<ForkThreadResult>(new InvalidOperationException("test selected fork check failure"))
                 : Task.FromResult(new ForkThreadResult()),
         };
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = CreateChatViewModelForDeleteTests(bridge);
         await bridge.PublishStateAsync(OwnerStatus("history-delete-isolated-check", 1, 1));
 
         vm.SelectedThread = new ThreadSummary { Id = "thread-unverifiable", Preview = "Unverifiable conversation" };
         await WaitUntilAsync(() => HasForkCheckFailureBlocker(vm.ThreadManagementDeleteUnavailableText));
         Assert.IsTrue(vm.CanDeleteSelectedThread);
         await RunCommandAsync(vm.DeleteThreadCommand);
-        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
         Assert.AreEqual(0, bridge.DeleteThreadCallCount,
             "The confirmation-time retry must still fail closed when the selected conversation cannot be checked.");
 
@@ -532,17 +603,20 @@ public sealed partial class ViewModelTests
                     : Array.Empty<ThreadSummary>(),
             }),
         };
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = CreateChatViewModelForDeleteTests(
+            bridge,
+            (_, _) =>
+            {
+                Volatile.Write(ref childPresent, 1);
+                return Task.FromResult(true);
+            });
         await bridge.PublishStateAsync(OwnerStatus("history-delete-confirmation-check", 1, 1));
         vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
         await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
 
         await RunCommandAsync(vm.DeleteThreadCommand);
-        Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
-        Volatile.Write(ref childPresent, 1);
-        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
 
-        Assert.AreEqual(0, bridge.DeleteThreadCallCount, "The confirmation-time check must prevent deletion after a child appears.");
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount, "The post-prompt check must prevent deletion after a child appears.");
         Assert.IsFalse(vm.IsThreadMutationConfirmationOpen);
         Assert.IsFalse(vm.CanDeleteSelectedThread);
         Assert.IsTrue(HasLinkedChildDeleteBlocker(vm.ThreadManagementStatusText));
@@ -622,13 +696,11 @@ public sealed partial class ViewModelTests
                 ? Task.FromResult(new ForkThreadResult())
                 : WaitForConfirmationCheckAsync(),
         };
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = CreateChatViewModelForDeleteTests(bridge);
         await bridge.PublishStateAsync(OwnerStatus("history-delete-confirmation-child-race", 1, 1));
         vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
         await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
-        await RunCommandAsync(vm.DeleteThreadCommand);
-
-        Task confirmation = RunCommandAsync(vm.ConfirmThreadMutationCommand);
+        Task confirmation = RunCommandAsync(vm.DeleteThreadCommand);
         await confirmationCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         vm.TrackLinkedForkRelationship(new ThreadSummary
         {
@@ -656,13 +728,19 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task AChildDiscoveredAfterConfirmationCheckCannotRaceTheDeleteDispatch()
     {
+        bool injectChildDuringFinalCheckNotification = false;
         var bridge = new FakeWorkerBridge();
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = CreateChatViewModelForDeleteTests(
+            bridge,
+            (_, _) =>
+            {
+                injectChildDuringFinalCheckNotification = true;
+                return Task.FromResult(true);
+            });
         await bridge.PublishStateAsync(OwnerStatus("history-delete-dispatch-race", 1, 1));
         vm.SelectedThread = new ThreadSummary { Id = "thread-parent", Preview = "Parent conversation" };
         await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
 
-        bool injectChildDuringFinalCheckNotification = false;
         bool childInjected = false;
         vm.PropertyChanged += (_, args) =>
         {
@@ -681,8 +759,6 @@ public sealed partial class ViewModelTests
         };
 
         await RunCommandAsync(vm.DeleteThreadCommand);
-        injectChildDuringFinalCheckNotification = true;
-        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
 
         Assert.IsTrue(childInjected);
         Assert.AreEqual(0, bridge.DeleteThreadCallCount,
@@ -786,20 +862,92 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task PendingThreadMutationConfirmationIsCanceledWhenOwnerChanges()
     {
+        var promptStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePrompt = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var bridge = new FakeWorkerBridge();
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = CreateChatViewModelForDeleteTests(
+            bridge,
+            async (_, _) =>
+            {
+                promptStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+                return await releasePrompt.Task;
+#pragma warning restore VSTHRD003
+            });
         await bridge.PublishStateAsync(OwnerStatus("history-owner-change", 1, 1));
         vm.HistorySearchText = "history";
         await RunCommandAsync(vm.SearchHistoryCommand);
         vm.SelectedThread = new ThreadSummary { Id = "owner-change-target", Preview = "Owner change target" };
         await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
 
-        await RunCommandAsync(vm.DeleteThreadCommand);
-        Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
+        Task delete = RunCommandAsync(vm.DeleteThreadCommand);
+        await promptStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await bridge.PublishStateAsync(OwnerStatus("history-owner-change-next", 2, 2));
+        releasePrompt.TrySetResult(true);
+#pragma warning disable VSTHRD003
+        await delete;
+#pragma warning restore VSTHRD003
 
         Assert.IsFalse(vm.IsThreadMutationConfirmationOpen);
-        await RunCommandAsync(vm.ConfirmThreadMutationCommand);
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount);
+    }
+
+    [TestMethod]
+    public async Task OldDeletePromptResultCannotConfirmANewerDeletePrompt()
+    {
+        var firstPromptStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondPromptStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstPrompt = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondPrompt = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int promptCount = 0;
+        var bridge = new FakeWorkerBridge();
+        using var vm = CreateChatViewModelForDeleteTests(
+            bridge,
+            async (_, _) =>
+            {
+                if (Interlocked.Increment(ref promptCount) == 1)
+                {
+                    firstPromptStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+                    return await releaseFirstPrompt.Task;
+#pragma warning restore VSTHRD003
+                }
+
+                secondPromptStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+                return await releaseSecondPrompt.Task;
+#pragma warning restore VSTHRD003
+            });
+        await bridge.PublishStateAsync(OwnerStatus("history-delete-old-prompt", 1, 1));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-delete-old-prompt", Preview = "Prompt race target" };
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+
+        Task firstDelete = RunCommandAsync(vm.DeleteThreadCommand);
+        await firstPromptStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await RunCommandAsync(vm.ResetHistoryViewCommand);
+        await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
+
+        Task secondDelete = (Task)typeof(ChatViewModel)
+            .GetMethod("RequestDeleteSelectedThreadAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(vm, null)!;
+        await secondPromptStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        releaseFirstPrompt.TrySetResult(true);
+#pragma warning disable VSTHRD003
+        await firstDelete.WaitAsync(TimeSpan.FromSeconds(10));
+#pragma warning restore VSTHRD003
+
+        Assert.AreEqual(0, bridge.DeleteThreadCallCount,
+            "An older prompt result must not dispatch or confirm the newer pending delete.");
+        Assert.IsTrue(vm.ThreadManagementStatusText.Contains("Nothing was deleted", StringComparison.Ordinal)
+            || vm.ThreadManagementStatusText.Contains("削除されていません", StringComparison.Ordinal),
+            "An affirmative response from an invalidated prompt must explain that no conversation was deleted.");
+        Assert.IsFalse(vm.DeleteThreadCommand.CanExecute,
+            "The newer prompt must remain pending after the older prompt returns.");
+
+        releaseSecondPrompt.TrySetResult(false);
+#pragma warning disable VSTHRD003
+        await secondDelete.WaitAsync(TimeSpan.FromSeconds(10));
+#pragma warning restore VSTHRD003
         Assert.AreEqual(0, bridge.DeleteThreadCallCount);
     }
 
@@ -1672,6 +1820,8 @@ public sealed partial class ViewModelTests
         var searchStarted = new TaskCompletionSource<ThreadSearchRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
         var searchCanceled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseSearch = new TaskCompletionSource<ThreadSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deletePromptStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseDeletePrompt = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var bridge = new FakeWorkerBridge
         {
             ThreadListScopesResult = new ThreadListScopesResult { CurrentFolder = @"C:\repo" },
@@ -1695,7 +1845,14 @@ public sealed partial class ViewModelTests
         using var vm = new ChatViewModel(
             bridge,
             autoConnect: false,
-            settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }));
+            settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }),
+            deleteThreadConfirmationPrompt: async (_, _) =>
+            {
+                deletePromptStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+                return await releaseDeletePrompt.Task;
+#pragma warning restore VSTHRD003
+            });
         await bridge.PublishStateAsync(OwnerStatus("history-reset", 1, 1));
         await RunCommandAsync(vm.ToggleHistoryCommand);
         await WaitUntilAsync(() => vm.ThreadListScopes.Any(scope => scope.Id == ChatViewModel.CurrentFolderScopeId));
@@ -1721,9 +1878,12 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(vm.IsHistoryDetailsExpanded);
         Assert.AreEqual(1, vm.RelatedConversations.Count);
         await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
-        await RunCommandAsync(vm.DeleteThreadCommand);
-        Assert.IsTrue(vm.IsThreadMutationConfirmationOpen);
-        Assert.IsFalse(vm.IsHistoryDetailsExpanded, "Opening a destructive confirmation must keep the details controls out of its way.");
+        Task delete = RunCommandAsync(vm.DeleteThreadCommand);
+        await deletePromptStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.IsFalse(vm.IsThreadMutationConfirmationOpen,
+            "Delete confirmation is shown in the Visual Studio modal prompt, not in the panel.");
+        Assert.IsTrue(vm.IsHistoryDetailsExpanded,
+            "Opening a modal prompt must not collapse the history details behind it.");
 
         Task search = vm.SearchHistoryAsync();
         ThreadSearchRequest activeRequest = await searchStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -1740,6 +1900,10 @@ public sealed partial class ViewModelTests
                 SearchTerm: null,
                 WorkingDirectories: null,
             });
+        releaseDeletePrompt.TrySetResult(true);
+#pragma warning disable VSTHRD003
+        await delete.WaitAsync(TimeSpan.FromSeconds(10));
+#pragma warning restore VSTHRD003
         releaseSearch.TrySetResult(new ThreadSearchResult
         {
             Results = [new ThreadSearchHit
@@ -1763,10 +1927,14 @@ public sealed partial class ViewModelTests
         Assert.IsNull(vm.SelectedRevertTurnId);
         Assert.IsFalse(vm.IsThreadMutationConfirmationOpen);
         Assert.AreEqual(0, bridge.DeleteThreadCallCount,
-            "Reset dismisses the destructive confirmation without dispatching a mutation.");
+            "Reset invalidates an outstanding delete prompt before it can dispatch a mutation.");
+        Assert.AreEqual(0, bridge.RevertThreadCallCount,
+            "Reset does not dispatch a revert mutation.");
         Assert.AreEqual(0, vm.RelatedConversations.Count);
         Assert.AreEqual(string.Empty, vm.LinkedForkStatusText);
-        Assert.AreEqual(string.Empty, vm.ThreadManagementStatusText);
+        Assert.IsTrue(vm.ThreadManagementStatusText.Contains("Nothing was deleted", StringComparison.Ordinal)
+            || vm.ThreadManagementStatusText.Contains("削除されていません", StringComparison.Ordinal),
+            "Reset invalidates the older modal result and explains that the conversation remains.");
         Assert.IsFalse(bridge.LastListThreadsRequest?.Archived ?? true);
         Assert.IsNull(bridge.LastListThreadsRequest?.SectionId);
         Assert.IsNull(bridge.LastListThreadsRequest?.SearchTerm);
@@ -2032,12 +2200,11 @@ public sealed partial class ViewModelTests
 #pragma warning restore VSTHRD003
             },
         };
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = CreateChatViewModelForDeleteTests(bridge);
         await bridge.PublishStateAsync(OwnerStatus("history-selection-race", 1, 1));
         vm.SelectedThread = new ThreadSummary { Id = "thread-delete-target", Preview = "Delete target" };
         await WaitUntilAsync(() => vm.CanDeleteSelectedThread);
-        await RunCommandAsync(vm.DeleteThreadCommand);
-        Task delete = RunCommandAsync(vm.ConfirmThreadMutationCommand);
+        Task delete = RunCommandAsync(vm.DeleteThreadCommand);
         await deleteStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
         vm.SelectedThread = new ThreadSummary { Id = "thread-other", Preview = "Other conversation" };
         releaseDelete.TrySetResult(new ThreadMutationResult { Succeeded = true });
