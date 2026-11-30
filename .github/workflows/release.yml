@@ -6,11 +6,15 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  validate:
     runs-on: windows-latest
+    outputs:
+      validated_sha: ${{ steps.verify_tag.outputs.validated_sha }}
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout
@@ -19,6 +23,7 @@ jobs:
           fetch-depth: 0
 
       - name: Verify tag is on main branch
+        id: verify_tag
         shell: pwsh
         run: |
           # Ensure the tagged commit is reachable from origin/main so that releases are only
@@ -31,14 +36,17 @@ jobs:
             Write-Error "Tagged commit $tagSha is not on the main branch. Release aborted."
             exit 1
           }
+          "validated_sha=$tagSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Resolve VSIX version from tag
         id: version
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           # vX.Y.Z   -> X.Y.Z.0  (three-part tags get a zero revision digit)
           # vX.Y.Z.W -> X.Y.Z.W  (four-part tags are used as-is for hotfix re-publishes)
-          $rawTag = "${{ github.ref_name }}"
+          $rawTag = $env:RELEASE_TAG
           $semver = $rawTag.TrimStart('v')
           if ($semver -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
             throw "Tag '$rawTag' does not match the required version format. Expected vX.Y.Z or vX.Y.Z.W (numeric parts only)."
@@ -90,9 +98,10 @@ jobs:
       - name: Build solution
         env:
           CODEX_PATH: ${{ steps.install_schema_codex.outputs.codex_path }}
+          VSIX_VERSION: ${{ steps.version.outputs.vsix_version }}
         run: >-
           dotnet build CodexForVisualStudio.slnx -c Release --no-restore -v minimal
-          -p:Version=${{ steps.version.outputs.vsix_version }}
+          -p:Version=$env:VSIX_VERSION
 
       - name: Verify test evidence and retry policy
         shell: pwsh
@@ -113,6 +122,8 @@ jobs:
       - name: Find VSIX
         id: find_vsix
         shell: pwsh
+        env:
+          VSIX_VERSION: ${{ steps.version.outputs.vsix_version }}
         run: |
           # Search recursively so the step is not sensitive to the framework sub-folder name.
           $vsix = Get-ChildItem -Path .\src\Codex.VisualStudio.Extension\bin\Release -Filter *.vsix -Recurse |
@@ -122,7 +133,7 @@ jobs:
           }
 
           pwsh -NoProfile -File scripts/Test-VsixContents.ps1 -Configuration Release `
-            -ExpectedVersion "${{ steps.version.outputs.vsix_version }}" `
+            -ExpectedVersion $env:VSIX_VERSION `
             -OutputPath (Join-Path $env:RUNNER_TEMP 'release-validation/vsix-inspection.json')
 
           # Fail fast when the packaged manifest does not carry the tag version.
@@ -141,7 +152,7 @@ jobs:
             $archive.Dispose()
           }
 
-          $expected = "${{ steps.version.outputs.vsix_version }}"
+          $expected = $env:VSIX_VERSION
           $manifest = [xml]$manifestText
           $namespaces = New-Object System.Xml.XmlNamespaceManager($manifest.NameTable)
           $namespaces.AddNamespace('v', 'http://schemas.microsoft.com/developer/vsx-schema/2011')
@@ -170,6 +181,33 @@ jobs:
             schemas/
           if-no-files-found: warn
           retention-days: 30
+  publish:
+    needs: validate
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      VALIDATED_SHA: ${{ needs.validate.outputs.validated_sha }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Verify release tag still targets validated commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tagRef = [Uri]::EscapeDataString("refs/tags/$env:RELEASE_TAG")
+          $tagCommit = gh api "repos/$env:GH_REPO/commits/$tagRef" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $tagCommit.Trim() -ne $env:VALIDATED_SHA) {
+            throw "Release tag does not point to the commit validated by the preceding job."
+          }
+
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: CodexForVisualStudio-vsix
+          path: release-artifact
 
       - name: Create GitHub release (draft)
         shell: pwsh
@@ -178,8 +216,10 @@ jobs:
         run: |
           # Created as a draft: publishing (making it the latest release) is a deliberate manual
           # step, not an automatic side effect of pushing a tag.
-          gh release create "${{ github.ref_name }}" `
-            --title "Codex for Visual Studio ${{ github.ref_name }}" `
+          $vsix = Get-ChildItem -LiteralPath 'release-artifact' -Filter '*.vsix' -Recurse | Select-Object -First 1
+          if (-not $vsix) { throw 'Downloaded VSIX artifact was not found.' }
+          gh release create "$env:RELEASE_TAG" --repo "$env:GH_REPO" --verify-tag `
+            --title "Codex for Visual Studio $env:RELEASE_TAG" `
             --generate-notes `
             --draft `
-            "${{ steps.find_vsix.outputs.vsix_path }}#${{ steps.find_vsix.outputs.vsix_name }}"
+            "$($vsix.FullName)#$($vsix.Name)"
