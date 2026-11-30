@@ -1281,6 +1281,7 @@ Tracking: Issue #281 under Issue #269. Approved platform plan: `plan/2026-11-15/
 - [x] Added a .NET 10 probe using the packaged contract and RPC assemblies without new NuGet references. It requires a typed `worker/status` response with the matching Worker contract version, so a pipe accepting a connection alone is not startup evidence. The verifier drains output, bounds execution, clears credential and runtime override variables, and cleans up only its own processes.
 - [x] Local harness verification on Visual Studio 18.13.12412.241 returned contract version 30 and Disconnected using its bundled .NET 10 runtime. The probe built with zero warnings/errors. Wrong-version, empty-payload, archive-escape, and no-server timeout checks passed. Source formatting is UTF-8 BOM and CRLF.
 - [ ] The local 18.13 run does not satisfy the required 18.12 acceptance. The following stacked change executes this verifier on the Windows hosted image that contains Visual Studio 18.12 and records the actual discovered version. This does not claim IDE tool-window or turn acceptance for the parent issue.
+
 ### 2026-12-01: Visual Studio 18.12 Worker acceptance, stack step 2
 
 Tracking: Issue #281 under Issue #269; stacked on PR #348. Approved platform plan: `plan/2026-11-15/vs2026-dotnet10-codex-cli-0-169`.
