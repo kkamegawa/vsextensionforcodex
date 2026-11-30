@@ -1183,3 +1183,12 @@ Tracking: Issue #304 and PR #340. Approved plan: Conversation History Panel and 
 - Kept the 360-pixel minimum for normal chat use, and set it to zero only while the history panel is open so the in-tree history surface can fit the actual tool-window viewport.
 
 Validation: Repository-selected .NET SDK 10.0.404. Release solution build and VSIX generation passed with 0 warnings and 0 errors. XAML XML parsing and `git diff --check` passed. Claude review found no actionable findings. Compact-height screenshot verification in the Visual Studio Experimental Instance remains pending. No tests were run for this follow-up.
+
+### 2026-11-30: PR #340 prioritize history in short viewports
+Tracking: Issue #304 and PR #340. Approved plan: Conversation History Panel and Reset.
+
+- The latest short-height screenshots showed that the root status/account header still consumed enough vertical space to leave no visible conversation rows, even after the root minimum height was disabled for history.
+- Collapse that header while history is open. The history panel keeps its own Reset and Close controls; closing it restores the status/account header.
+- The root focus scope sends focus to the history search on open and back to the history toggle on close, without choosing a focus target on initial view load.
+
+Validation: Repository-selected .NET SDK 10.0.404. Release solution build and VSIX generation passed with 0 warnings and 0 errors. XAML XML parsing and `git diff --check` passed. Claude review found no actionable findings after the focus-return change. CI and another compact-height screenshot in the Visual Studio Experimental Instance remain pending. No tests were run for this follow-up.

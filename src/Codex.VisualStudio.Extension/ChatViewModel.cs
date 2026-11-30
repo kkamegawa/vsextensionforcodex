@@ -119,6 +119,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private string? nextCursor;
     private bool initialized;
     private bool isHistoryOpen;
+    private bool shouldFocusHistoryOpenButton;
+    private int historyFocusGeneration;
     private bool isUsageOpen;
     private bool isConnectionTargetOpen;
     // Profile name the current or last connection attempt used; null means local stdio.
@@ -289,21 +291,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         InterruptCommand = new AsyncCommand(InterruptAsync, CanInterruptSelectedThread);
         AccountCommand = new AsyncCommand(ExecuteAccountActionAsync, CanExecuteAccountAction);
         InitializeWorkspaceCommands();
-        ToggleHistoryCommand = new AsyncCommand(() =>
-        {
-            IsHistoryOpen = !IsHistoryOpen;
-            if (IsHistoryOpen)
-            {
-                OnThreadManagementHistoryOpened();
-            }
-
-            return IsHistoryOpen ? RefreshThreadListScopesAsync() : Task.CompletedTask;
-        });
-        CloseHistoryCommand = new AsyncCommand(() =>
-        {
-            IsHistoryOpen = false;
-            return Task.CompletedTask;
-        });
+        ToggleHistoryCommand = new AsyncCommand(() => SetHistoryOpenAsync(!IsHistoryOpen));
+        CloseHistoryCommand = new AsyncCommand(() => SetHistoryOpenAsync(false));
         ToggleUsageCommand = new AsyncCommand(ToggleUsageAsync, () => IsUsageAvailable);
         CloseUsageCommand = new AsyncCommand(() =>
         {
@@ -2233,11 +2222,67 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         get => isHistoryOpen;
         set
         {
-            if (SetProperty(ref isHistoryOpen, value) && value)
+            if (SetProperty(ref isHistoryOpen, value))
             {
-                CloseOtherFlyouts(nameof(IsHistoryOpen));
+                Interlocked.Increment(ref historyFocusGeneration);
+                ShouldFocusHistoryOpenButton = false;
+                if (value)
+                {
+                    CloseOtherFlyouts(nameof(IsHistoryOpen));
+                }
             }
         }
+    }
+
+    public bool ShouldFocusHistoryOpenButton
+    {
+        get => shouldFocusHistoryOpenButton;
+        private set => SetProperty(ref shouldFocusHistoryOpenButton, value);
+    }
+
+    private async Task SetHistoryOpenAsync(bool isOpen)
+    {
+        if (IsHistoryOpen == isOpen)
+        {
+            return;
+        }
+
+        IsHistoryOpen = isOpen;
+        if (isOpen)
+        {
+            OnThreadManagementHistoryOpened();
+            await RefreshThreadListScopesAsync().ConfigureAwait(false);
+            return;
+        }
+
+        int focusGeneration = Volatile.Read(ref historyFocusGeneration);
+        _ = RestoreHistoryToggleFocusAsync(focusGeneration);
+    }
+
+    private async Task RestoreHistoryToggleFocusAsync(int focusGeneration)
+    {
+        // Let the collapsed header become visible before asking its button to take focus.
+        await Task.Delay(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false);
+        await OnUiAsync(() =>
+        {
+            if (Volatile.Read(ref disposed) == 0
+                && Volatile.Read(ref historyFocusGeneration) == focusGeneration
+                && !IsHistoryOpen)
+            {
+                ShouldFocusHistoryOpenButton = true;
+            }
+        }).ConfigureAwait(false);
+
+        await Task.Delay(TimeSpan.FromMilliseconds(250)).ConfigureAwait(false);
+        await OnUiAsync(() =>
+        {
+            if (Volatile.Read(ref disposed) == 0
+                && Volatile.Read(ref historyFocusGeneration) == focusGeneration
+                && !IsHistoryOpen)
+            {
+                ShouldFocusHistoryOpenButton = false;
+            }
+        }).ConfigureAwait(false);
     }
 
     [DataMember]
@@ -2306,6 +2351,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (keep != nameof(IsHistoryOpen) && isHistoryOpen)
         {
             isHistoryOpen = false;
+            Interlocked.Increment(ref historyFocusGeneration);
+            ShouldFocusHistoryOpenButton = false;
             OnPropertyChanged(nameof(IsHistoryOpen));
         }
 
