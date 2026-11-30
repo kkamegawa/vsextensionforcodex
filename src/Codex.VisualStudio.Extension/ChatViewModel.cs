@@ -2234,6 +2234,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
     }
 
+    [DataMember]
     public bool ShouldFocusHistoryOpenButton
     {
         get => shouldFocusHistoryOpenButton;
