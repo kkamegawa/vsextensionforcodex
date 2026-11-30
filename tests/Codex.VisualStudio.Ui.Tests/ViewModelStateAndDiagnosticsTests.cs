@@ -80,6 +80,7 @@ public sealed partial class ViewModelTests
 
     [TestMethod]
     [DataRow(McpRuntimeStatus.Connected, "oAuth", 0, null, "authentication oAuth; runtime connected; 0 tools")]
+    [DataRow(McpRuntimeStatus.NotStarted, "oAuth", 0, null, "authentication oAuth; runtime not started; 0 tools")]
     [DataRow(McpRuntimeStatus.AuthenticationRequired, "oAuth", 3, null, "authentication sign-in required; runtime authentication required; 3 tools")]
     [DataRow(McpRuntimeStatus.Unknown, "", 1, null, "authentication unknown; runtime unknown; 1 tool")]
     [DataRow(McpRuntimeStatus.Failed, "notLoggedIn", 0, "listing failed", "runtime failed; tool discovery failed: listing failed")]
@@ -104,6 +105,378 @@ public sealed partial class ViewModelTests
         string text = ChatViewModel.FormatMcpServerStatus(new McpServerStatusInfo { Name = "docs", AuthStatus = "oAuth", ToolNames = ["a", "b"] });
 
         Assert.AreEqual("- docs: oAuth; 2 tools, 0 resources, 0 templates", text);
+    }
+
+    [TestMethod]
+    public void AccountPanel_HidesSecurityNoticeWithoutTitleOrDescription()
+    {
+        var account = new AccountPanelViewModel();
+        account.Update(new AccountStatus
+        {
+            State = AccountState.SignedIn,
+            SecuritySetupNotice = new AccountSecuritySetupNotice
+            {
+                AccountId = "account-1",
+                UserId = "user-1",
+                Title = " ",
+                Description = string.Empty,
+                ActionLabel = string.Empty,
+                ActionUrl = "https://security.example.test/setup",
+            },
+        });
+
+        Assert.IsFalse(account.HasSecuritySetupNotice);
+        Assert.IsFalse(account.HasSecuritySetupAction);
+    }
+
+    [TestMethod]
+    public void ChatItem_ContentTokenCountShowsZeroAndHidesMissingOrNegativeValues()
+    {
+        var item = new ChatItemViewModel("Codex", "answer", ConversationEventKind.ItemCompleted);
+        var changedProperties = new List<string?>();
+        item.PropertyChanged += (_, args) => changedProperties.Add(args.PropertyName);
+
+        Assert.IsFalse(item.HasContentTokenCount);
+        Assert.AreEqual(string.Empty, item.ContentTokenCountText);
+
+        item.ApplyContentTokenCount(null);
+        item.ApplyContentTokenCount(-1);
+        Assert.IsFalse(item.HasContentTokenCount, "Missing and negative counts must stay hidden when no valid count has been received.");
+
+        item.ApplyContentTokenCount(0);
+
+        Assert.IsTrue(item.HasContentTokenCount);
+        Assert.IsFalse(string.IsNullOrWhiteSpace(item.ContentTokenCountText));
+        CollectionAssert.Contains(changedProperties, nameof(ChatItemViewModel.ContentTokenCountText));
+        CollectionAssert.Contains(changedProperties, nameof(ChatItemViewModel.HasContentTokenCount));
+        CollectionAssert.DoesNotContain(changedProperties, nameof(ChatItemViewModel.ApplyContentTokenCount),
+            "Remote UI must not receive a PropertyChanged name that is not a public bindable property.");
+
+        item.ApplyContentTokenCount(null);
+        item.ApplyContentTokenCount(-1);
+
+        Assert.IsTrue(item.HasContentTokenCount, "An incomplete or invalid later event must not erase a valid count.");
+        Assert.IsFalse(string.IsNullOrWhiteSpace(item.ContentTokenCountText));
+    }
+
+    [TestMethod]
+    public async Task CompletedAssistantItem_UpdatesContentTokenCountOnTheLegacyDailyUsePath()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Baseline,
+        });
+        var thread = new ThreadSummary { Id = "thread-token-count-legacy" };
+        vm.Threads.Add(thread);
+        vm.SelectedThread = thread;
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ThreadId = "thread-token-count-legacy",
+            TurnId = "turn-token-count-legacy",
+            ItemId = "assistant-token-count-legacy",
+            IsAgentMessage = true,
+            ContentTokenCount = 23,
+            Parts = [new ArtifactPart { Kind = ArtifactPartKind.Text, Text = "legacy answer" }],
+        });
+
+        ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "assistant-token-count-legacy");
+        Assert.IsTrue(item.HasContentTokenCount);
+        Assert.AreEqual(LocalizedStrings.Format("Diagnostics.ContentTokenCount", 23), item.ContentTokenCountText);
+    }
+
+    [TestMethod]
+    public async Task CompletedAssistantItem_UpdatesContentTokenCountOnTheBufferedDisplayPath()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Tier170,
+        });
+        var thread = new ThreadSummary { Id = "thread-token-count-buffered" };
+        vm.Threads.Add(thread);
+        vm.SelectedThread = thread;
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ThreadId = "thread-token-count-buffered",
+            TurnId = "turn-token-count-buffered",
+            ItemId = "assistant-token-count-buffered",
+            IsAgentMessage = true,
+            ContentTokenCount = 37,
+            Text = "buffered answer",
+        });
+
+        ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "assistant-token-count-buffered");
+        Assert.IsTrue(item.HasContentTokenCount);
+        Assert.AreEqual(LocalizedStrings.Format("Diagnostics.ContentTokenCount", 37), item.ContentTokenCountText);
+    }
+
+    [TestMethod]
+    public async Task ReadyCatalogRefreshDoesNotOverwriteANewerAccountNotification()
+    {
+        int modelCalls = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, WorkspaceName = "Older workspace" },
+        };
+        var modelRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var modelResponse = new TaskCompletionSource<ListModelsResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.ListModelsHandler = async (_, cancellationToken) =>
+        {
+            Interlocked.Increment(ref modelCalls);
+            modelRequestStarted.TrySetResult();
+            return await modelResponse.Task.WaitAsync(cancellationToken);
+        };
+
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Baseline,
+        });
+        Assert.AreEqual(0, modelCalls, "Publishing Ready does not start an additional catalog refresh in this fixture.");
+        Task refreshTask = vm.RefreshReadyStateAsync(reloadThreads: false);
+        await modelRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await bridge.PublishAccountAsync(new AccountStatus
+        {
+            State = AccountState.Unavailable,
+            Message = "The current account status could not be read.",
+        });
+        Assert.AreEqual(AccountState.Unavailable, vm.Account.State,
+            "The newer account notification must be applied before the delayed catalog response is released.");
+        modelResponse.SetResult(new ListModelsResult());
+        await refreshTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual(1, modelCalls, "The Ready-state synchronization performs one catalog refresh.");
+        Assert.AreEqual(AccountState.Unavailable, vm.Account.State,
+            "A catalog response must not restore account status captured before a newer account notification.");
+    }
+
+    [TestMethod]
+    public async Task ReadyCatalogRefreshDoesNotOverwriteIndependentCheckingDuringModelDiscovery()
+    {
+        var modelRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var modelResponse = new TaskCompletionSource<ListModelsResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+            AccountStatusResult = new AccountStatus
+            {
+                State = AccountState.SignedIn,
+                WorkspaceName = "Older workspace",
+                SecuritySetupNotice = new AccountSecuritySetupNotice
+                {
+                    AccountId = "account-1",
+                    UserId = "user-1",
+                    Title = "Security notice",
+                    Description = "Review the account settings.",
+                },
+            },
+        };
+        bridge.ListModelsHandler = async (_, cancellationToken) =>
+        {
+            modelRequestStarted.TrySetResult();
+            return await modelResponse.Task.WaitAsync(cancellationToken);
+        };
+
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Baseline,
+        });
+        Task refreshTask = vm.RefreshReadyStateAsync(reloadThreads: false);
+        await modelRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.Checking });
+        modelResponse.SetResult(new ListModelsResult());
+        await refreshTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual(AccountState.Checking, vm.Account.State,
+            "A Checking notification from an independent account update must invalidate the older catalog snapshot.");
+        Assert.IsFalse(vm.HasAccountSecuritySetupNotice,
+            "The older signed-in snapshot must not restore its security action while the identity reread is pending.");
+    }
+
+    [TestMethod]
+    public async Task ReadyCatalogRefreshAllowsCheckingNotificationBeforeSignedInAccountResult()
+    {
+        int accountReads = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, WorkspaceName = "Current workspace", SnapshotRevision = 2 },
+        };
+        bridge.GetAccountStatusHandler = async cancellationToken =>
+        {
+            Interlocked.Increment(ref accountReads);
+            await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.Checking, SnapshotRevision = 1 });
+            cancellationToken.ThrowIfCancellationRequested();
+            return bridge.AccountStatusResult;
+        };
+
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Baseline,
+        });
+        Assert.AreEqual(0, accountReads, "Publishing Ready updates the connection status but does not start a second account refresh in this fixture.");
+
+        await vm.RefreshReadyStateAsync(reloadThreads: false).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(1, accountReads, "The normal Ready-state synchronization performs exactly one account refresh.");
+        Assert.AreEqual(AccountState.SignedIn, vm.Account.State);
+        Assert.AreEqual("Current workspace", vm.Account.WorkspaceName);
+        Assert.AreEqual(1, bridge.RateLimitCallCount, "The signed-in catalog result must still refresh usage after the transient Checking notification.");
+    }
+
+    [TestMethod]
+    public async Task ReadyCatalogRefreshRejectsCheckingNotificationNewerThanItsAccountSnapshot()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            AccountStatusResult = new AccountStatus
+            {
+                State = AccountState.SignedIn,
+                SnapshotRevision = 1,
+                SecuritySetupNotice = new AccountSecuritySetupNotice
+                {
+                    AccountId = "account-1",
+                    UserId = "user-1",
+                    Title = "Security notice",
+                    Description = "Review the account settings.",
+                },
+            },
+        };
+        bridge.GetAccountStatusHandler = async cancellationToken =>
+        {
+            await bridge.PublishAccountAsync(new AccountStatus
+            {
+                State = AccountState.Checking,
+                SnapshotRevision = 2,
+            });
+            cancellationToken.ThrowIfCancellationRequested();
+            return bridge.AccountStatusResult;
+        };
+
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Baseline,
+        });
+
+        await vm.RefreshReadyStateAsync(reloadThreads: false).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual(AccountState.Checking, vm.Account.State,
+            "A Checking notification newer than the returned catalog snapshot must not be overwritten by that older snapshot.");
+        Assert.IsFalse(vm.HasAccountSecuritySetupNotice,
+            "The stale signed-in snapshot must not restore its security action.");
+    }
+
+    [TestMethod]
+    public async Task AccountSnapshotRevisionResetsWhenWorkerOwnerChanges()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+
+        await bridge.PublishStateAsync(ReadyOwnerStatus(100, "partition-before-worker-restart"));
+        await bridge.PublishAccountAsync(new AccountStatus
+        {
+            State = AccountState.SignedIn,
+            SnapshotRevision = 100,
+        });
+        Assert.AreEqual(AccountState.SignedIn, vm.Account.State);
+
+        await bridge.PublishStateAsync(ReadyOwnerStatus(101, "partition-after-worker-restart"));
+        await bridge.PublishAccountAsync(new AccountStatus
+        {
+            State = AccountState.SignedOut,
+            SnapshotRevision = 1,
+        });
+
+        Assert.AreEqual(AccountState.SignedOut, vm.Account.State,
+            "A new Worker owner starts a new snapshot sequence and its low revision must not be rejected as stale.");
+    }
+
+    [TestMethod]
+    public void ChatToolWindowXaml_ContentTokenCountIsBoundAndHiddenWhenMissing()
+    {
+        using Stream stream = typeof(ChatViewModel).Assembly.GetManifestResourceStream("Codex.VisualStudio.Extension.ToolWindows.ChatToolWindowContent.xaml")!;
+        System.Xml.Linq.XDocument doc = System.Xml.Linq.XDocument.Load(stream);
+        System.Xml.Linq.XNamespace presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+
+        System.Xml.Linq.XElement tokenCount = doc.Descendants(presentation + "TextBlock")
+            .Single(element => element.Attribute("Text")?.Value == "{Binding ContentTokenCountText}");
+
+        Assert.AreEqual("{Binding HasContentTokenCount, Converter={StaticResource BoolToVis}}", tokenCount.Attribute("Visibility")?.Value);
+    }
+
+    [TestMethod]
+    public void ChatToolWindowXaml_BoundsSecurityAndMcpDetailsContent()
+    {
+        using Stream stream = typeof(ChatViewModel).Assembly.GetManifestResourceStream("Codex.VisualStudio.Extension.ToolWindows.ChatToolWindowContent.xaml")!;
+        System.Xml.Linq.XDocument doc = System.Xml.Linq.XDocument.Load(stream);
+        System.Xml.Linq.XNamespace presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+
+        System.Xml.Linq.XElement noticeDescription = doc.Descendants(presentation + "TextBlock")
+            .Single(element => element.Attribute("Text")?.Value == "{Binding AccountSecuritySetupDescription}");
+        System.Xml.Linq.XElement noticeScrollViewer = noticeDescription.Ancestors(presentation + "ScrollViewer").First();
+        Assert.AreEqual("96", noticeScrollViewer.Attribute("MaxHeight")?.Value);
+        Assert.AreEqual("Auto", noticeScrollViewer.Attribute("VerticalScrollBarVisibility")?.Value);
+
+        System.Xml.Linq.XElement mcpServers = doc.Descendants(presentation + "ItemsControl")
+            .Single(element => element.Attribute("ItemsSource")?.Value == "{Binding InteractionAuthStatus.McpServers}");
+        System.Xml.Linq.XElement mcpScrollViewer = (System.Xml.Linq.XElement)mcpServers.Parent!;
+        Assert.AreEqual(presentation + "ScrollViewer", mcpScrollViewer.Name);
+        Assert.AreEqual("220", mcpScrollViewer.Attribute("MaxHeight")?.Value);
+        Assert.AreEqual("Auto", mcpScrollViewer.Attribute("VerticalScrollBarVisibility")?.Value);
+    }
+
+    [TestMethod]
+    public async Task NotStartedMcpStatusDoesNotPreventComposerSend()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ListMcpServersHandler = (_, _) => Task.FromResult(new McpServerListResult
+            {
+                Servers = [new McpServerStatusInfo
+                {
+                    Name = "docs",
+                    AuthStatus = "oAuth",
+                    HasRuntimeDetails = true,
+                    RuntimeStatus = McpRuntimeStatus.NotStarted,
+                }],
+            }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Baseline,
+        });
+        await bridge.PublishInteractionAuthStatusAsync(new InteractionAuthStatus());
+
+        vm.ComposerText = "/mcp";
+        await RunCommandAsync(vm.SendCommand);
+
+        Assert.AreEqual(1, bridge.ListMcpServersCallCount);
+        StringAssert.Contains(vm.Items.Last().Text, "runtime not started");
+
+        vm.ComposerText = "send while the server has not reported a startup status";
+        Assert.IsTrue(vm.SendCommand.CanExecute, "The composer remains available after reporting the deferred server state.");
+        await RunCommandAsync(vm.SendCommand);
+
+        Assert.AreEqual(1, bridge.StartTurnCallCount);
+        Assert.AreEqual("send while the server has not reported a startup status", bridge.LastStartTurnRequest?.Text);
     }
 
     [TestMethod]

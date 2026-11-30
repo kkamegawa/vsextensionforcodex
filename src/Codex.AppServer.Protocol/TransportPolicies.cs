@@ -95,6 +95,7 @@ public static class ReadOnlyRequestAllowlist
     {
         "account/rateLimits/read",
         "account/usage/read",
+        "account/securitySetup/read",
         "thread/list",
         "thread/goal/get",
         "model/list",

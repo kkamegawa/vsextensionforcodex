@@ -680,6 +680,7 @@
         <Grid.RowDefinitions>
           <RowDefinition Height="Auto" />
           <RowDefinition Height="Auto" />
+          <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
         <WrapPanel Grid.Row="1" Margin="0,4,0,0" HorizontalAlignment="Right" VerticalAlignment="Center">
           <Button Content="{Binding AccountActionText}" Command="{Binding AccountCommand}"
@@ -1001,6 +1002,44 @@
                   Style="{StaticResource IconButtonStyle}" />
         </WrapPanel>
 
+        <Border Grid.Row="2" Margin="0,6,0,0" Padding="8,6"
+                BorderThickness="1"
+                BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
+                Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
+                Visibility="{Binding HasAccountSecuritySetupNotice, Converter={StaticResource BoolToVis}}">
+          <GroupBox AutomationProperties.Name="{Binding AccountSecuritySetupAutomationName}"
+                    AutomationProperties.HelpText="{Binding AccountSecuritySetupDescription}">
+            <GroupBox.Template>
+              <ControlTemplate TargetType="{x:Type GroupBox}">
+                <ContentPresenter ContentSource="Content" />
+              </ControlTemplate>
+            </GroupBox.Template>
+            <StackPanel>
+              <ScrollViewer MaxHeight="96"
+                            VerticalScrollBarVisibility="Auto"
+                            HorizontalScrollBarVisibility="Disabled">
+                <StackPanel>
+                  <TextBlock FontWeight="SemiBold"
+                             Text="{Binding AccountSecuritySetupTitle}"
+                             TextWrapping="Wrap"
+                             AutomationProperties.LiveSetting="Polite" />
+                  <TextBlock Margin="0,3,0,0" Text="{Binding AccountSecuritySetupDescription}" TextWrapping="Wrap" />
+                </StackPanel>
+              </ScrollViewer>
+              <WrapPanel Margin="0,6,0,0" HorizontalAlignment="Right">
+                <Button Command="{Binding OpenAccountSecuritySetupCommand}"
+                        Visibility="{Binding HasAccountSecuritySetupAction, Converter={StaticResource BoolToVis}}"
+                        Style="{StaticResource SmallRoundButtonStyle}" Margin="0,0,6,0">
+                  <TextBlock Text="{Binding AccountSecuritySetupActionLabel}" TextWrapping="Wrap" MaxWidth="240" />
+                </Button>
+                <Button Content="{Binding DismissAccountSecuritySetupText}"
+                        Command="{Binding DismissAccountSecuritySetupCommand}"
+                        Style="{StaticResource SmallRoundButtonStyle}" />
+              </WrapPanel>
+            </StackPanel>
+          </GroupBox>
+        </Border>
+
         <StackPanel Grid.Row="0" VerticalAlignment="Center">
           <!-- Keep the state in the non-trimming column and constrain only the version. The
                state TextBlock owns the combined accessible name and live-region notification;
@@ -1146,6 +1185,10 @@
                              Foreground="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowTextBrushKey}}"
                              Text="{Binding TimingText}"
                              Visibility="{Binding HasTiming, Converter={StaticResource BoolToVis}}" />
+                  <TextBlock FontSize="10" TextWrapping="Wrap"
+                             Foreground="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowTextBrushKey}}"
+                             Text="{Binding ContentTokenCountText}"
+                             Visibility="{Binding HasContentTokenCount, Converter={StaticResource BoolToVis}}" />
 
                   <Border Margin="0,6,0,0"
                           Padding="6,4"
@@ -2359,30 +2402,34 @@
             </Style>
           </TextBlock.Style>
         </TextBlock>
-        <ItemsControl Margin="0,5,0,0" ItemsSource="{Binding InteractionAuthStatus.McpServers}"
+        <ScrollViewer Margin="0,5,0,0" MaxHeight="220"
+                      VerticalScrollBarVisibility="Auto"
+                      HorizontalScrollBarVisibility="Disabled"
                       Visibility="{Binding IsInteractionAuthStatusExpanded, Converter={StaticResource BoolToVis}}">
-          <ItemsControl.ItemTemplate>
-            <DataTemplate>
-              <StackPanel Margin="0,4,0,0">
-                <TextBlock FontWeight="SemiBold" Text="{Binding ServerName}" />
-                <TextBlock Text="{Binding StatusText}" TextWrapping="Wrap" />
-                <TextBlock Text="{Binding OriginDisplay}" FontSize="11" Opacity="0.75"
-                           Visibility="{Binding CanOpenAuthorization, Converter={StaticResource BoolToVis}}" />
-                <WrapPanel Margin="0,3,0,0">
-                  <Button Margin="0,0,6,0" Content="Sign in to MCP server" Command="{Binding LoginCommand}"
-                          Style="{StaticResource RoundButtonStyle}"
-                          Visibility="{Binding CanStartLogin, Converter={StaticResource BoolToVis}}" />
-                  <Button Margin="0,0,6,0" Content="Open authorization page" Command="{Binding OpenAuthorizationCommand}"
-                          Style="{StaticResource RoundButtonStyle}"
-                          Visibility="{Binding CanOpenAuthorization, Converter={StaticResource BoolToVis}}" />
-                  <Button Content="Dismiss prompt" Command="{Binding DismissCommand}"
-                          Style="{StaticResource RoundButtonStyle}"
-                          Visibility="{Binding CanDismiss, Converter={StaticResource BoolToVis}}" />
-                </WrapPanel>
-              </StackPanel>
-            </DataTemplate>
-          </ItemsControl.ItemTemplate>
-        </ItemsControl>
+          <ItemsControl ItemsSource="{Binding InteractionAuthStatus.McpServers}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate>
+                <StackPanel Margin="0,4,0,0">
+                  <TextBlock FontWeight="SemiBold" Text="{Binding ServerName}" />
+                  <TextBlock Text="{Binding StatusText}" TextWrapping="Wrap" />
+                  <TextBlock Text="{Binding OriginDisplay}" FontSize="11" Opacity="0.75"
+                             Visibility="{Binding CanOpenAuthorization, Converter={StaticResource BoolToVis}}" />
+                  <WrapPanel Margin="0,3,0,0">
+                    <Button Margin="0,0,6,0" Content="Sign in to MCP server" Command="{Binding LoginCommand}"
+                            Style="{StaticResource RoundButtonStyle}"
+                            Visibility="{Binding CanStartLogin, Converter={StaticResource BoolToVis}}" />
+                    <Button Margin="0,0,6,0" Content="Open authorization page" Command="{Binding OpenAuthorizationCommand}"
+                            Style="{StaticResource RoundButtonStyle}"
+                            Visibility="{Binding CanOpenAuthorization, Converter={StaticResource BoolToVis}}" />
+                    <Button Content="Dismiss prompt" Command="{Binding DismissCommand}"
+                            Style="{StaticResource RoundButtonStyle}"
+                            Visibility="{Binding CanDismiss, Converter={StaticResource BoolToVis}}" />
+                  </WrapPanel>
+                </StackPanel>
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </ScrollViewer>
         <WrapPanel Margin="0,5,0,0">
           <Button Margin="0,0,6,0" Content="Check status" Command="{Binding ReadGatewayOAuthCommand}"
                   Style="{StaticResource RoundButtonStyle}" />
@@ -3149,7 +3196,8 @@
                         ToolTipService.ShowOnDisabled="True"
                         AutomationProperties.Name="Plan mode"
                         AutomationProperties.HelpText="{Binding PlanModeHelpText}" />
-            </WrapPanel>
+              </WrapPanel>
+
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
               <Button Margin="0,0,6,0" Content="&#xE71A;" ToolTip="Interrupt"

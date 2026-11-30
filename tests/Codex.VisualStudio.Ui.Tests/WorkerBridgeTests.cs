@@ -1,4 +1,5 @@
-﻿using System.IO;
+﻿using System.Globalization;
+using System.IO;
 using Codex.VisualStudio.Contracts;
 using Codex.VisualStudio.Extension;
 
@@ -17,6 +18,7 @@ public sealed class WorkerBridgeTests
         string workerDirectory = Path.Combine(assemblyDirectory, "Worker");
         string dotnetHost = Path.Combine(runtimeRoot, "dotnet.exe");
         string workerDll = Path.Combine(workerDirectory, "Codex.VisualStudio.Worker.dll");
+        CultureInfo originalUiCulture = CultureInfo.CurrentUICulture;
         Directory.CreateDirectory(runtimeDirectory);
         Directory.CreateDirectory(workerDirectory);
         try
@@ -24,15 +26,18 @@ public sealed class WorkerBridgeTests
             File.WriteAllBytes(dotnetHost, []);
             File.WriteAllBytes(workerDll, []);
 
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("ja-JP");
             var startInfo = WorkerBridge.CreateWorkerStartInfo(assemblyDirectory, "test-pipe", runtimeDirectory);
 
             Assert.AreEqual(dotnetHost, startInfo.FileName);
+            Assert.AreEqual("ja-JP", startInfo.Environment["CODEX_WORKER_UI_CULTURE"]);
             CollectionAssert.AreEqual(new[] { workerDll, "--pipe", "test-pipe" }, startInfo.ArgumentList.ToArray());
             Assert.IsFalse(startInfo.UseShellExecute);
             Assert.IsTrue(startInfo.CreateNoWindow);
         }
         finally
         {
+            CultureInfo.CurrentUICulture = originalUiCulture;
             Directory.Delete(root, recursive: true);
         }
     }

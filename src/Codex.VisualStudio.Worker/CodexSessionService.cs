@@ -377,6 +377,21 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private const int MaxPermissionProfilePages = 10;
     private const int MaxPermissionProfiles = 500;
     private const int MaxPermissionProfileIdLength = 256;
+    private const int MaxSecuritySetupReadAttemptsPerIdentity = 2;
+
+    private sealed record SecuritySetupReadRequest(
+        ConnectionContext Context,
+        string AccountId,
+        string UserId,
+        long Generation);
+
+    private sealed class AccountStatusObserverInvocation
+    {
+        public volatile bool IsSynchronousInvocationActive = true;
+    }
+
+    private readonly record struct AccountStatusReadLease(ConnectionContext? Context, long Generation);
+    private readonly record struct McpStartupRuntimeStatusSnapshot(McpRuntimeStatus Status, DateTimeOffset UpdatedAt);
 
     // skills/list has no pagination cursor (unlike model/list and permissionProfile/list), so the
     // array is server-supplied and unbounded. Cap it instead of trusting the server to be small.
@@ -420,6 +435,11 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     // Stop requests keyed by turn, used only to log how long a turn took to end after the request.
     private readonly Dictionary<TurnKey, long> interruptRequestedAt = new();
     private long connectionGeneration;
+    private readonly SemaphoreSlim accountStatusReadGate = new(1, 1);
+    private readonly SemaphoreSlim accountStatusPublicationGate = new(1, 1);
+    private readonly AsyncLocal<AccountStatusObserverInvocation?> accountStatusObserverInvocation = new();
+    private long accountStatusReadGeneration;
+    private long accountStatusSnapshotRevision;
     private readonly SemaphoreSlim skillsCacheGate = new(1, 1);
     private readonly TimeProvider timeProvider;
     private readonly ISkillCatalogStore skillCatalogStore;
@@ -1317,6 +1337,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             }
 
             context.McpAuthStatuses.TryRemove(candidate, out _);
+            context.McpStartupRuntimeStatuses.TryRemove(candidate, out _);
             context.McpAuthStatusLru.Remove(candidate);
             context.McpAuthStatusOverflow = true;
             return true;
@@ -1947,11 +1968,93 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
     public async Task<AccountStatus> GetAccountStatusAsync(CancellationToken cancellationToken)
     {
-        var checking = new AccountStatus { State = AccountState.Checking };
-        await EmitAccountStatusAsync(checking, cancellationToken).ConfigureAwait(false);
+        AccountStatusReadLease readLease = BeginAccountStatusRead();
+        try
+        {
+            var checking = new AccountStatus { State = AccountState.Checking };
+            await EmitAccountStatusAsync(
+                checking,
+                cancellationToken,
+                () => IsLatestAccountStatusRead(readLease)).ConfigureAwait(false);
+
+            await accountStatusReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            (AccountStatus Status, SecuritySetupReadRequest? PendingRead, bool IsCurrentResult, bool AllowRetiredContext) result;
+            bool shouldPublish;
+            try
+            {
+                result = await GetAccountStatusCoreAsync(readLease.Generation, cancellationToken).ConfigureAwait(false);
+
+                if (result.PendingRead is { } pendingRead)
+                {
+                    Task completion = CompleteAccountSecuritySetupNoticeReadAsync(
+                        pendingRead.Context,
+                        pendingRead.AccountId,
+                        pendingRead.UserId,
+                        pendingRead.Generation);
+                    lock (pendingRead.Context.SecuritySetupGate)
+                    {
+                        pendingRead.Context.SecuritySetupReadTask = completion;
+                    }
+                }
+
+                shouldPublish = result.IsCurrentResult
+                    && IsAccountStatusPublicationCurrent(readLease, result.AllowRetiredContext);
+
+                result.Status = GetLatestAccountStatusSnapshot(readLease, result.Status);
+            }
+            finally
+            {
+                accountStatusReadGate.Release();
+            }
+
+            if (shouldPublish)
+            {
+                await EmitAccountStatusAsync(
+                    result.Status,
+                    cancellationToken,
+                    () => IsAccountStatusPublicationCurrent(
+                        readLease,
+                        result.AllowRetiredContext,
+                        result.Status.SnapshotRevision)).ConfigureAwait(false);
+            }
+
+            result.Status = GetLatestAccountStatusSnapshot(readLease, result.Status);
+            return result.Status;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            MarkAccountStatusRestorePending(readLease);
+            if (ExecutionContext.IsFlowSuppressed())
+            {
+                _ = Task.Run(
+                    () => RestoreAccountStatusAfterCanceledReadSafelyAsync(readLease),
+                    CancellationToken.None);
+            }
+            else
+            {
+                using (ExecutionContext.SuppressFlow())
+                {
+                    _ = Task.Run(
+                        () => RestoreAccountStatusAfterCanceledReadSafelyAsync(readLease),
+                        CancellationToken.None);
+                }
+            }
+
+            throw;
+        }
+        finally
+        {
+            EndAccountStatusRead(readLease);
+        }
+    }
+
+    private async Task<(AccountStatus Status, SecuritySetupReadRequest? PendingRead, bool IsCurrentResult, bool AllowRetiredContext)> GetAccountStatusCoreAsync(long readGeneration, CancellationToken cancellationToken)
+    {
+        ConnectionContext? observedContext = null;
         try
         {
             ConnectionContext context = RequireContext();
+            observedContext = context;
             JsonElement result = await context.Connection.SendReadOnlyRequestAsync(
                 "account/read",
                 new { refreshToken = false },
@@ -1962,6 +2065,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             if (context.ExperimentalApi)
             {
                 status = await PopulateWorkspaceNameAsync(context, status, cancellationToken).ConfigureAwait(false);
+                EnsureCurrent(context);
             }
             WorkerDiagnostics.Write($"account status read completed state={status.State} plan={status.PlanType ?? "none"}");
 
@@ -1991,12 +2095,70 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     State = AccountState.Unavailable,
                     Message = "The account changed. Reconnect to confirm the active account.",
                 };
-                await EmitAccountStatusAsync(changed, CancellationToken.None).ConfigureAwait(false);
-                return changed;
+                bool changedStatusAccepted = TryUpdateLatestAccountStatus(context, changed, readGeneration, out AccountStatus currentStatus);
+                return (currentStatus, null, changedStatusAccepted, true);
             }
 
-            await EmitAccountStatusAsync(status, cancellationToken).ConfigureAwait(false);
-            return status;
+            string? currentAccountId = ReadWorkspaceAccountId(result);
+            if (string.IsNullOrWhiteSpace(currentAccountId))
+            {
+                currentAccountId = null;
+            }
+
+            string? currentUserId = GetString(result, "userId");
+            if (string.IsNullOrWhiteSpace(currentUserId))
+            {
+                currentUserId = null;
+            }
+            bool startSecuritySetupRead;
+            long securitySetupReadGeneration = 0;
+            lock (context.SecuritySetupGate)
+            {
+                bool securityIdentityChanged = !string.Equals(context.SecuritySetupAccountId, currentAccountId, StringComparison.Ordinal)
+                    || !string.Equals(context.SecuritySetupUserId, currentUserId, StringComparison.Ordinal);
+                if (securityIdentityChanged)
+                {
+                    Interlocked.Increment(ref context.SecuritySetupReadGeneration);
+                    context.SecuritySetupAccountId = currentAccountId;
+                    context.SecuritySetupUserId = currentUserId;
+                    context.SecuritySetupNotice = null;
+                    context.PendingSecuritySetupNotice = null;
+                    context.SecuritySetupReadAttempted = false;
+                    context.SecuritySetupReadAttemptCount = 0;
+                    context.SecuritySetupReadInProgress = false;
+                }
+
+                startSecuritySetupRead = status.State == AccountState.SignedIn
+                    && context.FeatureTier >= CodexFeatureTier.Baseline
+                    && currentAccountId is not null
+                    && currentUserId is not null
+                    && !context.SecuritySetupReadAttempted
+                    && context.SecuritySetupReadAttemptCount < MaxSecuritySetupReadAttemptsPerIdentity;
+                if (startSecuritySetupRead)
+                {
+                    context.SecuritySetupReadAttempted = true;
+                    context.SecuritySetupReadAttemptCount++;
+                    context.SecuritySetupReadInProgress = true;
+                    securitySetupReadGeneration = Interlocked.Increment(ref context.SecuritySetupReadGeneration);
+                }
+
+                status.SecuritySetupNotice = status.State == AccountState.SignedIn
+                    ? context.SecuritySetupNotice
+                    : null;
+            }
+
+            SecuritySetupReadRequest? pendingRead = startSecuritySetupRead
+                && currentAccountId is { } expectedAccountId
+                && currentUserId is { } expectedUserId
+                    ? new SecuritySetupReadRequest(
+                        context,
+                        expectedAccountId,
+                        expectedUserId,
+                        securitySetupReadGeneration)
+                    : null;
+
+            bool accepted = TryUpdateLatestAccountStatus(context, status, readGeneration, out AccountStatus updatedStatus);
+            return (updatedStatus, pendingRead, accepted, false);
         }
         catch (JsonRpcConnectionClosedException)
         {
@@ -2011,25 +2173,50 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 State = AccountState.Unavailable,
                 Message = "Codex could not read the account status.",
             };
-            await EmitAccountStatusAsync(status, CancellationToken.None).ConfigureAwait(false);
-            return status;
+            bool accepted;
+            if (observedContext is not null && IsCurrent(observedContext))
+            {
+                accepted = TryUpdateLatestAccountStatus(observedContext, status, readGeneration, out AccountStatus currentStatus);
+                status = currentStatus;
+            }
+            else
+            {
+                accepted = readGeneration == Interlocked.Read(ref accountStatusReadGeneration);
+            }
+
+            return (status, null, accepted, false);
         }
     }
 
     public async Task<StartAccountLoginResult> StartAccountLoginAsync(CancellationToken cancellationToken)
     {
         WorkerDiagnostics.Write("app-server login request starting");
+        ConnectionContext? context = null;
         var signingIn = new AccountStatus { State = AccountState.SigningIn };
-        await EmitAccountStatusAsync(signingIn, cancellationToken).ConfigureAwait(false);
         try
         {
-            ConnectionContext context = RequireContext();
-            JsonElement result = await context.Connection.SendRequestAsync(
+            ConnectionContext activeContext = RequireContext();
+            context = activeContext;
+            await accountStatusReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                EnsureCurrent(activeContext);
+                InvalidatePendingSecuritySetupRead(activeContext);
+            }
+            finally
+            {
+                accountStatusReadGate.Release();
+            }
+
+            await EmitAccountStatusAsync(signingIn, cancellationToken, () => IsCurrent(activeContext)).ConfigureAwait(false);
+            EnsureCurrent(activeContext);
+
+            JsonElement result = await activeContext.Connection.SendRequestAsync(
                 "account/login/start",
                 new { type = "chatgpt" },
                 TimeSpan.FromSeconds(15),
                 cancellationToken).ConfigureAwait(false);
-            EnsureCurrent(context);
+            EnsureCurrent(activeContext);
             string? loginId = GetString(result, "loginId");
             string? authUrl = GetString(result, "authUrl");
             if (!string.Equals(GetString(result, "type"), "chatgpt", StringComparison.Ordinal)
@@ -2041,12 +2228,12 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     State = AccountState.Unavailable,
                     Message = "Codex returned an invalid ChatGPT sign-in response.",
                 };
-                await EmitAccountStatusAsync(unavailable, CancellationToken.None).ConfigureAwait(false);
+                await EmitAccountStatusAsync(unavailable, CancellationToken.None, () => IsCurrent(activeContext)).ConfigureAwait(false);
                 WorkerDiagnostics.Write("app-server login response rejected");
                 return new StartAccountLoginResult { Status = unavailable };
             }
 
-            context.PendingLoginId = loginId;
+            activeContext.PendingLoginId = loginId;
             WorkerDiagnostics.Write("app-server login response accepted");
             return new StartAccountLoginResult
             {
@@ -2061,13 +2248,21 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            if (context is not null && !IsCurrent(context))
+            {
+                throw;
+            }
+
             WorkerDiagnostics.Write("app-server login request failed", ex);
             var unavailable = new AccountStatus
             {
                 State = AccountState.Unavailable,
                 Message = "Codex could not start ChatGPT sign-in.",
             };
-            await EmitAccountStatusAsync(unavailable, CancellationToken.None).ConfigureAwait(false);
+            Func<bool>? shouldPublish = context is { } currentContext
+                ? () => IsCurrent(currentContext)
+                : null;
+            await EmitAccountStatusAsync(unavailable, CancellationToken.None, shouldPublish).ConfigureAwait(false);
             return new StartAccountLoginResult { Status = unavailable };
         }
     }
@@ -2084,8 +2279,19 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
             // An account notification for this logout can be processed before the response. Marking
             // the request first lets that path retire the owner as the owner's own logout.
-            context.BeginLogoutRequest();
+            await accountStatusReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                EnsureCurrent(context);
+                InvalidatePendingSecuritySetupRead(context);
+                context.BeginLogoutRequest();
+            }
+            finally
+            {
+                accountStatusReadGate.Release();
+            }
             logoutRequestStarted = true;
+            EnsureCurrent(context);
             await context.Connection.SendRequestAsync(
                 "account/logout",
                 new { },
@@ -2126,13 +2332,21 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 return new AccountStatus { State = AccountState.SignedOut };
             }
 
+            if (logoutContext is not null && !IsCurrent(logoutContext))
+            {
+                throw;
+            }
+
             WorkerDiagnostics.Write("app-server logout request failed", ex);
             var unavailable = new AccountStatus
             {
                 State = AccountState.Unavailable,
                 Message = "Codex could not sign out.",
             };
-            await EmitAccountStatusAsync(unavailable, CancellationToken.None).ConfigureAwait(false);
+            await EmitAccountStatusAsync(
+                unavailable,
+                CancellationToken.None,
+                () => logoutContext is { } currentLogoutContext && IsCurrent(currentLogoutContext)).ConfigureAwait(false);
             return unavailable;
         }
         finally
@@ -2431,7 +2645,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 continue;
             }
 
-            string? errorReason = ReadTurnErrorReason(turn);
+            string? errorReason = ReadTurnErrorReason(turn, FeatureTier);
             turns.Add(new ThreadTurnSummary
             {
                 Id = id,
@@ -2439,7 +2653,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 StartedAt = GetInt64(turn, "startedAt"),
                 CompletedAt = GetInt64(turn, "completedAt"),
                 ErrorReason = errorReason,
-                ErrorText = DescribeTurnErrorReason(errorReason),
+                ErrorText = BuildTurnErrorText(turn, errorReason),
             });
             if (turns.Count == boundedLimit)
             {
@@ -3351,7 +3565,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 StageLegacyMcpServerNames(data, stagedLegacyNames);
             }
 
-            servers.AddRange(ReadMcpServers(page, environmentIdentityEnabled));
+            servers.AddRange(ReadMcpServers(page, environmentIdentityEnabled, context, threadId));
             if (servers.Count > maximumServers)
             {
                 WorkerDiagnostics.Write("MCP server status inventory exceeded the supported item limit");
@@ -5134,6 +5348,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         if (method is "account/login/completed" or "account/updated")
         {
+            InvalidatePendingSecuritySetupRead(context);
+
             // The pinned notification carries only auth mode and plan, so it cannot prove that
             // the authenticated owner is unchanged. Retire the old generation before accepting
             // any later account-scoped result, even when email and plan appear unchanged.
@@ -5153,6 +5369,21 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 invalidatedAccountState = AccountState.SignedOut;
                 invalidatedByOwnerAction = true;
                 await InvalidateOwnerPartitionAsync(context, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+
+            if (method == "account/updated"
+                && context.FeatureTier >= CodexFeatureTier.Tier171
+                && string.Equals(GetString(parameters, "reason"), "workspaceRoutingReady", StringComparison.Ordinal))
+            {
+                EnsureCurrent(context);
+                if (context.AccountFingerprint is not null)
+                {
+                    // This 0.171 signal is only a refresh hint. The account is reread and this
+                    // owner is retired if the server now reports another one.
+                    await GetAccountStatusAsync(cancellationToken).ConfigureAwait(false);
+                }
+
                 return;
             }
 
@@ -5326,11 +5557,18 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 : redactor.Redact(parameters.GetRawText()),
             StartedAtMs = ReadItemTimestamp(parameters, "startedAtMs"),
             CompletedAtMs = ReadItemTimestamp(parameters, "completedAtMs"),
+            ContentTokenCount = method == "item/completed"
+                && parameters.TryGetProperty("item", out JsonElement completedTokenItem)
+                && string.Equals(GetString(completedTokenItem, "type"), "agentMessage", StringComparison.Ordinal)
+                && GetInt64(parameters, "contentTokenCount") is long tokenCount
+                && tokenCount >= 0
+                    ? tokenCount
+                    : null,
         };
         if (method == "error")
         {
-            output.ErrorReason = ReadTurnErrorReason(parameters);
-            output.Text = DescribeTurnErrorReason(output.ErrorReason);
+            output.ErrorReason = ReadTurnErrorReason(parameters, context.FeatureTier);
+            output.Text = BuildTurnErrorText(parameters, output.ErrorReason);
             output.PayloadJson = null;
         }
         else if (method == "thread/closed")
@@ -5338,10 +5576,11 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             output.Kind = ConversationEventKind.ThreadClosed;
             output.Text = "The conversation was closed by the app-server and can be joined again.";
         }
-        else if (method == "turn/completed" && ReadTurnErrorReason(parameters) is { } turnErrorReason)
+        else if (method == "turn/completed"
+            && ReadTurnErrorReason(parameters, context.FeatureTier) is { } turnErrorReason)
         {
             output.ErrorReason = turnErrorReason;
-            output.Text = DescribeTurnErrorReason(turnErrorReason);
+            output.Text = BuildTurnErrorText(parameters, turnErrorReason);
         }
         string? delta = GetString(parameters, "delta") ?? GetString(parameters, "text");
         if (delta is not null && streamingBuffer is not null)
@@ -5754,6 +5993,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         string? failureReason = GetString(parameters, "failureReason");
         bool needsReauthentication = string.Equals(failureReason, "reauthenticationRequired", StringComparison.Ordinal);
+        string? serverError = wireStatus == "failed"
+            ? RedactAndBoundDisplayText(redactor, GetString(parameters, "error"))
+            : null;
         InteractionAuthState state = needsReauthentication
             ? InteractionAuthState.ReauthenticationRequired
             : wireStatus switch
@@ -5763,16 +6005,36 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 _ => InteractionAuthState.Failed,
             };
         string? message = needsReauthentication
-            ? "MCP server authorization expired. Sign in again to continue."
+            ? serverError is null
+                ? LocalizedStrings.Get("Diagnostics.McpStartup.ReauthenticationRequired")
+                : $"{LocalizedStrings.Get("Diagnostics.McpStartup.ReauthenticationRequired")}\n{LocalizedStrings.Format("Diagnostics.ServerMessage", serverError)}"
             : wireStatus switch
             {
                 "ready" => null,
-                "starting" => "MCP server is starting.",
-                "cancelled" => "MCP server startup was canceled.",
-                _ => "MCP server is unavailable. Check its status before retrying.",
+                "starting" => LocalizedStrings.Get("Diagnostics.McpStartup.Starting"),
+                "cancelled" => LocalizedStrings.Get("Diagnostics.McpStartup.Cancelled"),
+                _ => serverError is null
+                    ? LocalizedStrings.Get("Diagnostics.McpStartup.Failed")
+                    : $"{LocalizedStrings.Get("Diagnostics.McpStartup.Failed")}\n{LocalizedStrings.Format("Diagnostics.ServerMessage", serverError)}",
             };
         lock (context.McpOAuthCompletionLock)
         {
+            McpRuntimeStatus runtimeStatus = (needsReauthentication, wireStatus) switch
+            {
+                (true, _) => McpRuntimeStatus.AuthenticationRequired,
+                (_, "ready") => McpRuntimeStatus.Connected,
+                (_, "starting") => McpRuntimeStatus.Starting,
+                (_, "cancelled") => McpRuntimeStatus.Cancelled,
+                _ => McpRuntimeStatus.Failed,
+            };
+            if (context.McpStartupRuntimeStatuses.ContainsKey(registrationKey)
+                || context.McpStartupRuntimeStatuses.Count < MaximumMcpAuthStatuses)
+            {
+                context.McpStartupRuntimeStatuses[registrationKey] = new McpStartupRuntimeStatusSnapshot(
+                    runtimeStatus,
+                    timeProvider.GetUtcNow());
+            }
+
             TryStoreMcpAuthStatus(context, registrationKey, new McpServerAuthStatus
             {
                 ServerName = rawName,
@@ -6731,20 +6993,78 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private Task EmitRateLimitsChangedAsync(RateLimitsResult value, CancellationToken cancellationToken)
         => RateLimitsChanged?.Invoke(value, cancellationToken) ?? Task.CompletedTask;
 
-    private async Task EmitAccountStatusAsync(AccountStatus status, CancellationToken cancellationToken)
+    private async Task EmitAccountStatusAsync(
+        AccountStatus status,
+        CancellationToken cancellationToken,
+        Func<bool>? shouldPublish = null)
     {
-        if (AccountStatusChanged is null)
+        if (status.SnapshotRevision == 0)
         {
-            return;
+            status.SnapshotRevision = NextAccountStatusSnapshotRevision();
         }
 
+        bool ownsPublicationGate = accountStatusObserverInvocation.Value?.IsSynchronousInvocationActive != true;
+        if (ownsPublicationGate)
+        {
+            await accountStatusPublicationGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+
+        AccountStatusObserverInvocation? previousInvocation = accountStatusObserverInvocation.Value;
+        var observerInvocation = new AccountStatusObserverInvocation();
+        accountStatusObserverInvocation.Value = observerInvocation;
+        Task[] observerTasks = Array.Empty<Task>();
         try
         {
-            await AccountStatusChanged(status, cancellationToken).ConfigureAwait(false);
+            if (shouldPublish is not null && !shouldPublish())
+            {
+                return;
+            }
+
+            Func<AccountStatus, CancellationToken, Task>? observers = AccountStatusChanged;
+            if (observers is null)
+            {
+                return;
+            }
+
+            var pending = new List<Task>();
+            foreach (Delegate observer in observers.GetInvocationList())
+            {
+                try
+                {
+                    Task? task = ((Func<AccountStatus, CancellationToken, Task>)observer)(status, cancellationToken);
+                    if (task is not null)
+                    {
+                        pending.Add(task);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WorkerDiagnostics.Write("account status observer failed", ex);
+                }
+            }
+
+            observerTasks = pending.ToArray();
         }
-        catch (Exception ex)
+        finally
         {
-            WorkerDiagnostics.Write("account status observer failed", ex);
+            observerInvocation.IsSynchronousInvocationActive = false;
+            accountStatusObserverInvocation.Value = previousInvocation;
+            if (ownsPublicationGate)
+            {
+                accountStatusPublicationGate.Release();
+            }
+        }
+
+        if (observerTasks.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(observerTasks).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                WorkerDiagnostics.Write("account status observer failed", ex);
+            }
         }
     }
 
@@ -6863,6 +7183,627 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             WorkspaceName = GetString(account, "workspaceName"),
         };
     }
+
+    private static AccountStatus CopyAccountStatusSnapshot(AccountStatus status)
+        => new()
+        {
+            State = status.State,
+            SnapshotRevision = status.SnapshotRevision,
+            PlanType = status.PlanType,
+            Message = status.Message,
+            WorkspaceId = status.WorkspaceId,
+            WorkspaceName = status.WorkspaceName,
+            SecuritySetupNotice = status.SecuritySetupNotice,
+        };
+
+    private bool TryUpdateLatestAccountStatus(
+        ConnectionContext context,
+        AccountStatus status,
+        long readGeneration,
+        out AccountStatus updatedStatus)
+    {
+        lock (context.SecuritySetupGate)
+        {
+            if (readGeneration != Interlocked.Read(ref accountStatusReadGeneration)
+                || readGeneration != context.LatestAccountStatusReadGeneration)
+            {
+                if (readGeneration < context.LatestAccountStatusReadGeneration
+                    && readGeneration >= context.LatestAccountStatusSnapshotGeneration
+                    && readGeneration > context.SupersededAccountStatusGeneration
+                    && IsCurrent(context))
+                {
+                    AccountStatus candidate = CopyAccountStatusSnapshot(status);
+                    if (candidate.State == AccountState.SignedIn
+                        && context.PendingSecuritySetupNotice is { } pendingNotice
+                        && string.Equals(context.SecuritySetupAccountId, pendingNotice.AccountId, StringComparison.Ordinal)
+                        && string.Equals(context.SecuritySetupUserId, pendingNotice.UserId, StringComparison.Ordinal)
+                        && candidate.SecuritySetupNotice is null)
+                    {
+                        candidate.SecuritySetupNotice = pendingNotice;
+                    }
+
+                    context.SupersededAccountStatus = candidate;
+                    context.SupersededAccountStatusGeneration = readGeneration;
+                }
+
+                updatedStatus = context.LatestAccountStatus is { } latestStatus
+                    ? CopyAccountStatusSnapshot(latestStatus)
+                    : new AccountStatus { State = AccountState.Checking };
+                return false;
+            }
+
+            AccountStatus snapshot = CopyAccountStatusSnapshot(status);
+            snapshot.SnapshotRevision = NextAccountStatusSnapshotRevision();
+            if (snapshot.State != AccountState.SignedIn)
+            {
+                context.PendingSecuritySetupNotice = null;
+                context.SecuritySetupReadAttempted = false;
+            }
+            else if (context.PendingSecuritySetupNotice is { } pendingNotice)
+            {
+                if (string.Equals(context.SecuritySetupAccountId, pendingNotice.AccountId, StringComparison.Ordinal)
+                    && string.Equals(context.SecuritySetupUserId, pendingNotice.UserId, StringComparison.Ordinal)
+                    && snapshot.SecuritySetupNotice is null)
+                {
+                    snapshot.SecuritySetupNotice = pendingNotice;
+                    context.SecuritySetupNotice = pendingNotice;
+                }
+
+                context.PendingSecuritySetupNotice = null;
+            }
+
+            context.LatestAccountStatus = snapshot;
+            context.LatestAccountStatusSnapshotGeneration = readGeneration;
+            if (context.SupersededAccountStatusGeneration <= readGeneration)
+            {
+                context.SupersededAccountStatus = null;
+                context.SupersededAccountStatusGeneration = 0;
+            }
+
+            updatedStatus = snapshot;
+            return true;
+        }
+    }
+
+    private long NextAccountStatusSnapshotRevision()
+        => Interlocked.Increment(ref accountStatusSnapshotRevision);
+
+    private AccountStatusReadLease BeginAccountStatusRead()
+    {
+        while (true)
+        {
+            ConnectionContext? context = Volatile.Read(ref connectionContext);
+            if (context is null)
+            {
+                return new AccountStatusReadLease(null, Interlocked.Increment(ref accountStatusReadGeneration));
+            }
+
+            lock (context.SecuritySetupGate)
+            {
+                if (!ReferenceEquals(context, Volatile.Read(ref connectionContext)))
+                {
+                    continue;
+                }
+
+                long generation = Interlocked.Increment(ref accountStatusReadGeneration);
+                context.LatestAccountStatusReadGeneration = generation;
+                context.LatestAccountStatusReadInProgress = true;
+                context.AccountStatusRestorePendingGeneration = 0;
+                return new AccountStatusReadLease(context, generation);
+            }
+        }
+    }
+
+    private static void EndAccountStatusRead(AccountStatusReadLease readLease)
+    {
+        if (readLease.Context is not { } context)
+        {
+            return;
+        }
+
+        lock (context.SecuritySetupGate)
+        {
+            if (context.LatestAccountStatusReadGeneration != readLease.Generation)
+            {
+                return;
+            }
+
+            if (context.AccountStatusRestorePendingGeneration == readLease.Generation)
+            {
+                return;
+            }
+
+            context.LatestAccountStatusReadInProgress = false;
+            if (context.LatestAccountStatusSnapshotGeneration != readLease.Generation)
+            {
+                if (context.SupersededAccountStatus is null)
+                {
+                    context.PendingSecuritySetupNotice = null;
+                    context.SecuritySetupReadAttempted = false;
+                }
+            }
+        }
+    }
+
+    private void MarkAccountStatusRestorePending(AccountStatusReadLease readLease)
+    {
+        if (readLease.Context is not { } context)
+        {
+            return;
+        }
+
+        lock (context.SecuritySetupGate)
+        {
+            if (context.LatestAccountStatusReadGeneration == readLease.Generation
+                && readLease.Generation == Interlocked.Read(ref accountStatusReadGeneration)
+                && IsCurrent(context))
+            {
+                context.AccountStatusRestorePendingGeneration = readLease.Generation;
+            }
+        }
+    }
+
+    private bool IsAccountStatusPublicationCurrent(
+        AccountStatusReadLease readLease,
+        bool allowRetiredContext,
+        long? expectedSnapshotRevision = null)
+    {
+        if (readLease.Context is not { } context)
+        {
+            return readLease.Generation == Interlocked.Read(ref accountStatusReadGeneration);
+        }
+
+        lock (context.SecuritySetupGate)
+        {
+            if (readLease.Generation != Interlocked.Read(ref accountStatusReadGeneration)
+                || readLease.Generation != context.LatestAccountStatusReadGeneration
+                || readLease.Generation != context.LatestAccountStatusSnapshotGeneration
+                || (expectedSnapshotRevision is { } revision
+                    && context.LatestAccountStatus?.SnapshotRevision != revision)
+                || (!allowRetiredContext && !IsCurrent(context))
+                || (allowRetiredContext && Volatile.Read(ref connectionContext) is not null))
+            {
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    private bool IsLatestAccountStatusRead(AccountStatusReadLease readLease)
+    {
+        if (readLease.Context is not { } context)
+        {
+            return readLease.Generation == Interlocked.Read(ref accountStatusReadGeneration);
+        }
+
+        lock (context.SecuritySetupGate)
+        {
+            return readLease.Generation == Interlocked.Read(ref accountStatusReadGeneration)
+                && readLease.Generation == context.LatestAccountStatusReadGeneration
+                && IsCurrent(context);
+        }
+    }
+
+    private AccountStatus GetLatestAccountStatusSnapshot(AccountStatusReadLease readLease, AccountStatus fallback)
+    {
+        if (readLease.Context is not { } context)
+        {
+            return readLease.Generation == Interlocked.Read(ref accountStatusReadGeneration)
+                ? fallback
+                : new AccountStatus { State = AccountState.Checking };
+        }
+
+        if (!IsCurrent(context))
+        {
+            return fallback;
+        }
+
+        lock (context.SecuritySetupGate)
+        {
+            if (!IsCurrent(context))
+            {
+                return fallback;
+            }
+
+            if (context.LatestAccountStatus is { } latestStatus)
+            {
+                return CopyAccountStatusSnapshot(latestStatus);
+            }
+
+            return readLease.Generation == context.LatestAccountStatusReadGeneration
+                && readLease.Generation == Interlocked.Read(ref accountStatusReadGeneration)
+                    ? fallback
+                    : new AccountStatus { State = AccountState.Checking };
+        }
+    }
+
+    private async Task RestoreAccountStatusAfterCanceledReadAsync(AccountStatusReadLease readLease)
+    {
+        if (readLease.Generation != Interlocked.Read(ref accountStatusReadGeneration))
+        {
+            return;
+        }
+
+        await accountStatusReadGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        AccountStatus status;
+        AccountStatusReadLease publicationLease;
+        bool allowRetiredContext = false;
+        try
+        {
+            if (readLease.Generation != Interlocked.Read(ref accountStatusReadGeneration))
+            {
+                return;
+            }
+
+            ConnectionContext? currentContext = Volatile.Read(ref connectionContext);
+            if (readLease.Context is { } context && ReferenceEquals(currentContext, context))
+            {
+                lock (context.SecuritySetupGate)
+                {
+                    if (context.LatestAccountStatusReadGeneration != readLease.Generation
+                        || context.AccountStatusRestorePendingGeneration != readLease.Generation
+                        || readLease.Generation != Interlocked.Read(ref accountStatusReadGeneration))
+                    {
+                        return;
+                    }
+
+                    if (context.LatestAccountStatusSnapshotGeneration != readLease.Generation)
+                    {
+                        if (context.SupersededAccountStatus is null)
+                        {
+                            context.PendingSecuritySetupNotice = null;
+                            context.SecuritySetupReadAttempted = false;
+                        }
+                    }
+
+                    status = context.SupersededAccountStatus is { } supersededStatus
+                        && context.SupersededAccountStatusGeneration > context.LatestAccountStatusSnapshotGeneration
+                            ? CopyAccountStatusSnapshot(supersededStatus)
+                            : context.LatestAccountStatus is { } latestStatus
+                                ? CopyAccountStatusSnapshot(latestStatus)
+                                : new AccountStatus
+                                {
+                                    State = AccountState.Unavailable,
+                                    Message = "Codex could not read the account status.",
+                                };
+                    if (status.State == AccountState.SignedIn
+                        && context.PendingSecuritySetupNotice is { } pendingNotice
+                        && string.Equals(context.SecuritySetupAccountId, pendingNotice.AccountId, StringComparison.Ordinal)
+                        && string.Equals(context.SecuritySetupUserId, pendingNotice.UserId, StringComparison.Ordinal)
+                        && status.SecuritySetupNotice is null)
+                    {
+                        status.SecuritySetupNotice = pendingNotice;
+                        context.SecuritySetupNotice = pendingNotice;
+                    }
+
+                    context.SupersededAccountStatus = null;
+                    context.SupersededAccountStatusGeneration = 0;
+                    context.PendingSecuritySetupNotice = null;
+                    if (status.State != AccountState.SignedIn)
+                    {
+                        context.SecuritySetupReadAttempted = false;
+                    }
+
+                    context.LatestAccountStatus = CopyAccountStatusSnapshot(status);
+                    context.LatestAccountStatus.SnapshotRevision = NextAccountStatusSnapshotRevision();
+                    status.SnapshotRevision = context.LatestAccountStatus.SnapshotRevision;
+                    context.LatestAccountStatusSnapshotGeneration = readLease.Generation;
+                    context.LatestAccountStatusReadInProgress = false;
+                    context.AccountStatusRestorePendingGeneration = 0;
+                }
+
+                publicationLease = readLease;
+            }
+            else if (currentContext is null)
+            {
+                status = new AccountStatus
+                {
+                    State = AccountState.Unavailable,
+                    Message = "Codex could not read the account status.",
+                };
+                publicationLease = new AccountStatusReadLease(null, readLease.Generation);
+                allowRetiredContext = readLease.Context is not null;
+            }
+            else
+            {
+                return;
+            }
+        }
+        finally
+        {
+            accountStatusReadGate.Release();
+        }
+
+        await EmitAccountStatusAsync(
+            status,
+            CancellationToken.None,
+            () => IsAccountStatusPublicationCurrent(
+                publicationLease,
+                allowRetiredContext,
+                status.SnapshotRevision)).ConfigureAwait(false);
+    }
+
+    private async Task RestoreAccountStatusAfterCanceledReadSafelyAsync(AccountStatusReadLease readLease)
+    {
+        try
+        {
+            await RestoreAccountStatusAfterCanceledReadAsync(readLease).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            WorkerDiagnostics.Write("account status restore after canceled read failed", ex);
+        }
+    }
+
+    private bool IsCurrentSignedInAccountStatusSnapshot(
+        ConnectionContext context,
+        long readGeneration,
+        long expectedSnapshotRevision,
+        string expectedAccountId,
+        string expectedUserId,
+        AccountSecuritySetupNotice? expectedNotice)
+    {
+        if (!IsCurrent(context))
+        {
+            return false;
+        }
+
+        lock (context.SecuritySetupGate)
+        {
+            return IsCurrent(context)
+                && context.LatestAccountStatusReadGeneration == readGeneration
+                && context.LatestAccountStatusSnapshotGeneration == readGeneration
+                && context.LatestAccountStatus is { State: AccountState.SignedIn } latestStatus
+                && latestStatus.SnapshotRevision == expectedSnapshotRevision
+                && Equals(latestStatus.SecuritySetupNotice, expectedNotice)
+                && string.Equals(context.SecuritySetupAccountId, expectedAccountId, StringComparison.Ordinal)
+                && string.Equals(context.SecuritySetupUserId, expectedUserId, StringComparison.Ordinal);
+        }
+    }
+
+    internal async Task WaitForAccountSecuritySetupReadCompletionAsync(CancellationToken cancellationToken)
+    {
+        ConnectionContext? context = Volatile.Read(ref connectionContext);
+        if (context is null)
+        {
+            return;
+        }
+
+        Task? completion;
+        lock (context.SecuritySetupGate)
+        {
+            completion = context.SecuritySetupReadTask;
+        }
+
+        if (completion is not null)
+        {
+            await completion.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task CompleteAccountSecuritySetupNoticeReadAsync(
+        ConnectionContext context,
+        string expectedAccountId,
+        string expectedUserId,
+        long requestGeneration)
+    {
+        await Task.Yield();
+        try
+        {
+            lock (context.SecuritySetupGate)
+            {
+                if (!IsCurrentSecuritySetupRead(context, requestGeneration)
+                    || !string.Equals(context.SecuritySetupAccountId, expectedAccountId, StringComparison.Ordinal)
+                    || !string.Equals(context.SecuritySetupUserId, expectedUserId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+
+            AccountSecuritySetupNotice? notice = await ReadAccountSecuritySetupNoticeAsync(
+                context,
+                expectedAccountId,
+                expectedUserId,
+                requestGeneration,
+                context.Lifetime.Token).ConfigureAwait(false);
+            await accountStatusReadGate.WaitAsync(context.Lifetime.Token).ConfigureAwait(false);
+            AccountStatus? statusToPublish = null;
+            long statusReadGeneration = 0;
+            bool shouldPublishStatus = false;
+            try
+            {
+                lock (context.SecuritySetupGate)
+                {
+                    if (!IsCurrentSecuritySetupRead(context, requestGeneration)
+                        || !string.Equals(context.SecuritySetupAccountId, expectedAccountId, StringComparison.Ordinal)
+                        || !string.Equals(context.SecuritySetupUserId, expectedUserId, StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    if (context.LatestAccountStatus is { } latestStatus
+                        && context.LatestAccountStatusSnapshotGeneration == context.LatestAccountStatusReadGeneration
+                        && latestStatus.State == AccountState.SignedIn)
+                    {
+                        AccountStatus updatedStatus = CopyAccountStatusSnapshot(latestStatus);
+                        updatedStatus.SecuritySetupNotice = notice;
+                        if (TryUpdateLatestAccountStatus(
+                            context,
+                            updatedStatus,
+                            context.LatestAccountStatusReadGeneration,
+                            out AccountStatus mergedStatus))
+                        {
+                            context.SecuritySetupNotice = notice;
+                            if (notice is not null || latestStatus.SecuritySetupNotice is not null)
+                            {
+                                statusToPublish = mergedStatus;
+                                statusReadGeneration = context.LatestAccountStatusReadGeneration;
+                                shouldPublishStatus = true;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        bool newerStatusReadInProgress = (context.LatestAccountStatusReadInProgress
+                                || context.AccountStatusRestorePendingGeneration == context.LatestAccountStatusReadGeneration)
+                            && context.LatestAccountStatusSnapshotGeneration != context.LatestAccountStatusReadGeneration;
+                        if (newerStatusReadInProgress && notice is not null)
+                        {
+                            context.PendingSecuritySetupNotice = notice;
+                        }
+                        else
+                        {
+                            context.PendingSecuritySetupNotice = null;
+                            context.SecuritySetupReadAttempted = false;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                accountStatusReadGate.Release();
+            }
+
+            if (shouldPublishStatus && statusToPublish is not null)
+            {
+                await EmitAccountStatusAsync(
+                    statusToPublish,
+                    context.Lifetime.Token,
+                    () => IsCurrentSignedInAccountStatusSnapshot(
+                        context,
+                        statusReadGeneration,
+                        statusToPublish.SnapshotRevision,
+                        expectedAccountId,
+                        expectedUserId,
+                        statusToPublish.SecuritySetupNotice)).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (context.Lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            WorkerDiagnostics.Write($"account security reminder refresh failed error={ex.GetType().Name}");
+        }
+        finally
+        {
+            lock (context.SecuritySetupGate)
+            {
+                if (Interlocked.Read(ref context.SecuritySetupReadGeneration) == requestGeneration)
+                {
+                    context.SecuritySetupReadInProgress = false;
+                }
+            }
+        }
+    }
+
+    private bool IsCurrentSecuritySetupRead(ConnectionContext context, long requestGeneration)
+        => IsCurrent(context)
+            && Interlocked.Read(ref context.SecuritySetupReadGeneration) == requestGeneration;
+
+    private static void InvalidatePendingSecuritySetupRead(ConnectionContext context)
+    {
+        lock (context.SecuritySetupGate)
+        {
+            if (!context.SecuritySetupReadInProgress)
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref context.SecuritySetupReadGeneration);
+            context.SecuritySetupReadInProgress = false;
+            context.SecuritySetupReadAttemptCount = Math.Max(0, context.SecuritySetupReadAttemptCount - 1);
+            context.SecuritySetupReadAttempted = false;
+        }
+    }
+
+    private async Task<AccountSecuritySetupNotice?> ReadAccountSecuritySetupNoticeAsync(
+        ConnectionContext context,
+        string expectedAccountId,
+        string expectedUserId,
+        long requestGeneration,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            JsonElement response = await context.Connection.SendReadOnlyRequestAsync(
+                "account/securitySetup/read",
+                new { },
+                TimeSpan.FromSeconds(15),
+                cancellationToken).ConfigureAwait(false);
+            EnsureCurrent(context);
+            lock (context.SecuritySetupGate)
+            {
+                if (!IsCurrentSecuritySetupRead(context, requestGeneration))
+                {
+                    return null;
+                }
+            }
+
+            if (!response.TryGetProperty("notice", out JsonElement notice)
+                || notice.ValueKind != JsonValueKind.Object
+                || !string.Equals(GetString(notice, "accountId"), expectedAccountId, StringComparison.Ordinal)
+                || !string.Equals(GetString(notice, "userId"), expectedUserId, StringComparison.Ordinal)
+                || !notice.TryGetProperty("action", out JsonElement action)
+                || action.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            string? title = ReadSafeNoticeText(notice, "title", 256);
+            string? description = ReadSafeNoticeText(notice, "description", 2_048);
+            string? actionLabel = ReadSafeNoticeText(action, "label", 128);
+            string? actionUrl = GetBoundedString(action, "url", 2_048);
+            if (title is null || description is null || actionLabel is null || !IsSecureAbsoluteUrl(actionUrl))
+            {
+                return null;
+            }
+
+            return new AccountSecuritySetupNotice
+            {
+                AccountId = expectedAccountId,
+                UserId = expectedUserId,
+                Title = title,
+                Description = description,
+                ActionLabel = actionLabel,
+                ActionUrl = actionUrl!,
+            };
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (JsonRpcConnectionClosedException) when (!IsCurrent(context))
+        {
+            throw;
+        }
+        catch (JsonRpcRemoteException ex)
+        {
+            WorkerDiagnostics.Write($"account security reminder rejected error={ex.GetType().Name}");
+            return null;
+        }
+        catch (Exception ex)
+        {
+            lock (context.SecuritySetupGate)
+            {
+                if (IsCurrentSecuritySetupRead(context, requestGeneration))
+                {
+                    context.SecuritySetupReadAttempted = context.SecuritySetupReadAttemptCount >= MaxSecuritySetupReadAttemptsPerIdentity;
+                }
+            }
+
+            WorkerDiagnostics.Write($"account security reminder unavailable error={ex.GetType().Name}");
+            return null;
+        }
+    }
+
+    private string? ReadSafeNoticeText(JsonElement value, string property, int maximumLength)
+    {
+        string? text = GetBoundedString(value, property, maximumLength);
+        return RedactAndBoundDisplayText(redactor, text, maximumLength);
+    }
+
     private static string? ReadWorkspaceAccountId(JsonElement account)
     {
         return account.TryGetProperty("workspaceRouting", out JsonElement workspaceRouting)
@@ -7518,9 +8459,17 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
     private const int MaxMcpToolsErrorLength = 512;
     private const int MaximumMcpAuthStatuses = 1024;
+    private static readonly TimeSpan McpStartupRuntimeStatusLifetime = TimeSpan.FromMinutes(2);
 
     // toolListMeta is opaque server metadata and is deliberately never read.
     internal IReadOnlyList<McpServerStatusInfo> ReadMcpServers(JsonElement result, bool environmentIdentityEnabled = false)
+        => ReadMcpServers(result, environmentIdentityEnabled, null, null);
+
+    private IReadOnlyList<McpServerStatusInfo> ReadMcpServers(
+        JsonElement result,
+        bool environmentIdentityEnabled,
+        ConnectionContext? context,
+        string? threadId)
     {
         if (!result.TryGetProperty("data", out JsonElement data) || data.ValueKind != JsonValueKind.Array)
         {
@@ -7564,6 +8513,31 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 continue;
             }
 
+            bool hasRuntimeStatus = server.TryGetProperty("runtimeStatus", out _);
+            McpRuntimeStatus runtimeStatus = ReadMcpRuntimeStatus(server);
+            if (context is not null
+                && TryResolveMcpRegistrationKey(
+                    context,
+                    rawName,
+                    threadId,
+                    hasRegistrationIdentity,
+                    hasRegistrationIdentity ? environmentId : null,
+                    out McpRegistrationKey registrationKey))
+            {
+                lock (context.McpOAuthCompletionLock)
+                {
+                    if (hasRuntimeStatus)
+                    {
+                        // The authoritative inventory has superseded the startup notification.
+                        context.McpStartupRuntimeStatuses.TryRemove(registrationKey, out _);
+                    }
+                    else if (TryGetMcpStartupRuntimeStatus(context, registrationKey, out McpRuntimeStatus startupStatus))
+                    {
+                        runtimeStatus = startupStatus;
+                    }
+                }
+            }
+
             servers.Add(new McpServerStatusInfo
             {
                 Name = environmentIdentityEnabled ? rawName : redactor.Redact(rawName),
@@ -7578,7 +8552,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 HttpOrigin = ReadHttpOrigin(server),
                 ServerCapabilities = ReadMcpServerCapabilities(server),
                 HasRuntimeDetails = true,
-                RuntimeStatus = ReadMcpRuntimeStatus(server),
+                RuntimeStatus = runtimeStatus,
                 ToolCount = tools.Count,
                 ToolsError = ReadMcpToolsError(server),
             });
@@ -7644,7 +8618,13 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         => context.FeatureTier >= CodexFeatureTier.Tier171 && context.ExperimentalApi;
 
     private static McpRuntimeStatus ReadMcpRuntimeStatus(JsonElement server)
-        => GetString(server, "runtimeStatus") switch
+    {
+        if (!server.TryGetProperty("runtimeStatus", out _))
+        {
+            return McpRuntimeStatus.NotStarted;
+        }
+
+        return GetString(server, "runtimeStatus") switch
         {
             "notStarted" => McpRuntimeStatus.NotStarted,
             "starting" => McpRuntimeStatus.Starting,
@@ -7655,6 +8635,31 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             "disabled" => McpRuntimeStatus.Disabled,
             _ => McpRuntimeStatus.Unknown,
         };
+    }
+
+    private bool TryGetMcpStartupRuntimeStatus(
+        ConnectionContext context,
+        McpRegistrationKey registrationKey,
+        out McpRuntimeStatus runtimeStatus)
+    {
+        runtimeStatus = McpRuntimeStatus.NotStarted;
+        if (!context.McpStartupRuntimeStatuses.TryGetValue(registrationKey, out McpStartupRuntimeStatusSnapshot snapshot))
+        {
+            return false;
+        }
+
+        if (timeProvider.GetUtcNow() - snapshot.UpdatedAt > McpStartupRuntimeStatusLifetime)
+        {
+            context.McpStartupRuntimeStatuses[registrationKey] = new McpStartupRuntimeStatusSnapshot(
+                McpRuntimeStatus.Unknown,
+                timeProvider.GetUtcNow());
+            runtimeStatus = McpRuntimeStatus.Unknown;
+            return true;
+        }
+
+        runtimeStatus = snapshot.Status;
+        return true;
+    }
 
     private string? ReadMcpToolsError(JsonElement server)
     {
@@ -8604,6 +9609,23 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             => Volatile.Write(ref workspaceOperationInProgress, 0);
 
         public string? AccountFingerprint { get; set; }
+        public bool SecuritySetupReadAttempted { get; set; }
+        public int SecuritySetupReadAttemptCount { get; set; }
+        public bool SecuritySetupReadInProgress { get; set; }
+        public long SecuritySetupReadGeneration;
+        public object SecuritySetupGate { get; } = new();
+        public string? SecuritySetupAccountId { get; set; }
+        public string? SecuritySetupUserId { get; set; }
+        public AccountSecuritySetupNotice? SecuritySetupNotice { get; set; }
+        public AccountSecuritySetupNotice? PendingSecuritySetupNotice { get; set; }
+        public AccountStatus? LatestAccountStatus { get; set; }
+        public long LatestAccountStatusReadGeneration { get; set; }
+        public long LatestAccountStatusSnapshotGeneration { get; set; }
+        public bool LatestAccountStatusReadInProgress { get; set; }
+        public long AccountStatusRestorePendingGeneration { get; set; }
+        public AccountStatus? SupersededAccountStatus { get; set; }
+        public long SupersededAccountStatusGeneration { get; set; }
+        public Task? SecuritySetupReadTask { get; set; }
         private int pendingLogoutRequests;
         private int logoutConfirmed;
 
@@ -8636,6 +9658,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public Lock InteractionAuthLock { get; } = new();
         public Lock McpOAuthCompletionLock { get; } = new();
         public ConcurrentDictionary<McpRegistrationKey, McpServerAuthStatus> McpAuthStatuses { get; } = new();
+        public ConcurrentDictionary<McpRegistrationKey, McpStartupRuntimeStatusSnapshot> McpStartupRuntimeStatuses { get; } = new();
         public LinkedList<McpRegistrationKey> McpAuthStatusLru { get; } = new();
         public bool McpAuthStatusOverflow { get; set; }
         public ConcurrentDictionary<McpLegacyDisplayNameKey, ConcurrentDictionary<string, DateTimeOffset>> McpLegacyDisplayNames { get; } = new();
@@ -8664,6 +9687,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 McpOAuthOperations.Clear();
                 McpOAuthOperationsByServer.Clear();
                 McpAuthStatuses.Clear();
+                McpStartupRuntimeStatuses.Clear();
                 McpAuthStatusLru.Clear();
                 McpAuthStatusOverflow = false;
                 McpLegacyDisplayNames.Clear();

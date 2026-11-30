@@ -1094,7 +1094,9 @@ public sealed partial class CodexSessionServiceTests
         ThreadTurnsPage page = await service.ListThreadTurnsAsync("thread-1", null, 10, CancellationToken.None);
 
         Assert.AreEqual("policyCapacityUnavailable", page.Turns.Single().ErrorReason);
-        StringAssert.Contains(page.Turns.Single().ErrorText, "capacity");
+        Assert.AreEqual(
+            $"{LocalizedStrings.Get("Diagnostics.TurnError.PolicyCapacityUnavailable")}\n{LocalizedStrings.Format("Diagnostics.ServerMessage", "raw")}",
+            page.Turns.Single().ErrorText);
     }
 
     [TestMethod]
@@ -4036,6 +4038,18 @@ public sealed partial class CodexSessionServiceTests
         CollectionAssert.AreEqual(new[] { "gpt-6.1-sol", "gpt-6-astra" }, result.Models.Select(model => model.Id).ToArray());
         Assert.AreEqual("gpt-6.1-sol", result.DefaultModel);
         Assert.AreEqual("medium", result.Models[0].DefaultReasoningEffort);
+    }
+
+    [TestMethod]
+    public async Task LoginStartWithoutConnectionReturnsUnavailableStatus()
+    {
+        await using var service = CreateService();
+
+        StartAccountLoginResult result = await service.StartAccountLoginAsync(CancellationToken.None);
+
+        Assert.AreEqual(AccountState.Unavailable, result.Status.State);
+        Assert.AreEqual("Codex could not start ChatGPT sign-in.", result.Status.Message);
+        Assert.IsNull(result.AuthUrl);
     }
 
     [TestMethod]

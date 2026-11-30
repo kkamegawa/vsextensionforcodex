@@ -1215,3 +1215,30 @@ Tracking: [Issue #302](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 - Added Core and UI regression coverage. The XAML status width remains checked through the parsed `MaxWidth` and `TextWrapping` assertions.
 
 Validation: .NET SDK 10.0.404. Release solution build passed with 0 warnings and 0 errors. Focused Core regressions passed 7/7 and focused UI regressions passed 4/4. Full local Release suites had 0 failed tests: Core 823 passed with 5 filesystem-link skips (828 total); UI 770 passed with 1 filesystem-link skip (771 total). The suite runner reports `blocked` because this machine cannot create the symlinks required by those skipped tests. Final Claude review found no actionable findings. `git diff --check` passed. No APM manifest or lockfile changes were needed.
+
+### 2026-11-28: Phase 4 — diagnostics and status display (#305)
+
+Tracking: Issue #305 under Issue #272. Approved plan: `plan/2026-11-15/vs2026-dotnet10-codex-cli-0-169`; feature requirements: `doc/app-server-0-169-design.md` section 4.4. Later 0.171 behavior follows the accepted version-specific addenda in #326–#331.
+
+- [x] Confirmed deferred MCP servers show Not started, startup failures remain redacted, reauthentication remains available, and the composer stays usable.
+- [x] Added assistant `contentTokenCount` to completed assistant message details only when a nonnegative value is present; omitted and null values remain absent.
+- [x] Added account security reminders with account-plus-user identity matching, stale-response rejection, session dismissal, safe text, and HTTPS-only actions.
+- [x] Added known terminal-error guidance with bounded secret-redacted server messages; unknown error details remain hidden, and terminal errors never trigger a retry. Fake/Core coverage includes `tooManyDenials`, token counts, security notices, 0.171 owner refresh, and `bioPolicy`.
+- [x] Regression coverage: FakeDiagnosticsScenarioCoversAccountNoticeTokenCountOwnerRefreshAndBioPolicy verifies terminal error events are emitted once and do not start a retry; AccountNotificationInvalidatesPendingNoticeBeforeRoutingRefresh discards stale account notices; `McpRuntimeDetailsAreReadOnlyForSupportedVersions`, `McpStartupFailureIncludesRedactedBoundedServerError`, `McpStartupReauthenticationObservedBeforeLoginResponseSurvivesEarlySuccessCompletion`, `PendingMcpStartupDoesNotBlockComposerSend`, `ChatItem_ContentTokenCountShowsZeroAndHidesMissingOrNegativeValues`, and `AccountSecuritySetupReadDoesNotBlockRefreshAndDiscardsStaleIdentityResponse`.
+- [x] Release solution validation with .NET SDK 10.0.404 completed with 0 warnings and 0 errors. Core: 777 passed / 5 filesystem-link skips (782 total). UI: 723 passed / 1 filesystem-link skip (724 total).
+- [x] PR #343 Copilot follow-up: merge delayed security notices into the latest account snapshot and suppress them after a later non-signed-in read; preserve notices in Worker RPC snapshots; apply token counts in both 0.169 and 0.170+ transcript completion paths; reject catalog account snapshots superseded by a newer notification. Focused regressions passed: Core 3/3, UI 3/3; the targeted Debug builds completed with 0 warnings and 0 errors.
+- [x] Claude follow-up: account reads use synchronized generations plus an explicit in-flight lifecycle so stale snapshots are rejected, stale events/returns are fenced, and failed/canceled reads cannot strand pending notices; pending notices merge only into the current signed-in snapshot and are cleared by a committed non-signed-in result; ready-catalog refresh ignores transient `Checking` notifications when guarding its result and reads account state on the UI dispatcher. Full Release suites passed with .NET SDK 10.0.404: Core 786 passed / 5 filesystem-link skips (791 total), UI 727 passed / 1 filesystem-link skip (728 total), with 0 warnings and 0 errors. Regression coverage includes reverse read scheduling, serialized status publication including a TCS-controlled delayed-notice observer, delayed notice completion during a newer read, failed-read cleanup and retry, Worker RPC completion synchronization, `Checking` followed by `SignedIn`, and notification supersession during catalog discovery. The `Issue305Diagnostics` Fake app-server integration already verifies `tooManyDenials` mapping, redaction, replay, and no retry.
+- The user-provided Visual Studio Experimental screenshot shows `Ready · Codex 0.169.0`, confirming the minimum CLI connection. It does not cover the #305 diagnostic operations or Light/Dark screenshots.
+- [ ] Visual Studio 2026 Experimental Instance acceptance on real CLI 0.169.0, including Light and Dark screenshots, remains pending.
+
+### 2026-11-30: PR #343 Copilot review follow-up
+
+Tracking: Issue #305 under Issue #272; PR #343. Approved plan: `plan/2026-11-15/vs2026-dotnet10-codex-cli-0-169`; feature requirements: `doc/app-server-0-169-design.md` section 4.4.
+
+- [x] Resolved 13 Copilot review threads covering token counts, account ownership and stale reads, security notices, bounded diagnostic details, MCP startup status, and worker UI culture.
+- [x] Made Worker account snapshot revision handling consistent, preserved unversioned fallback statuses, and reset revision watermarks at target transitions. The UI rejects older account snapshots and resets its watermark on owner or connection changes.
+- [x] Bounded MCP startup status fallbacks to two minutes, preserved expired results as Unknown, and let explicit inventory runtimeStatus supersede cached startup values.
+- [x] Moved security notice property and command notifications outside the account update lock; restored Unavailable results when login is requested without a connection.
+- [x] Final Release solution build passed with .NET SDK 10.0.404, 0 warnings, and 0 errors. Core: 803 passed / 5 filesystem-link skips (808 total). UI: 732 passed / 1 filesystem-link skip (733 total). `git diff --check` passed.
+- [x] Final Claude review found no practical blocker. No APM manifest or lockfile changes were required.
+- [ ] Visual Studio 2026 Experimental Instance acceptance screenshots for the diagnostics and status UI remain pending.
