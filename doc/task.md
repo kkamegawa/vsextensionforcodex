@@ -1089,6 +1089,46 @@ Tracking: [Issue #300](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 - [x] Add a local WebSocket peer test that accepts the handshake, observes a PING, withholds PONG, and verifies connection closure. Update the English and Japanese remote-connection design records.
 
 Validation: Release solution build passed with 0 warnings and 0 errors. `WebSocketJsonRpcConnectionTests` passed 14/14, including the missing-PONG timeout case. `git diff --check` passed.
+### 2026-11-26: Issue #304 thread management gap fixes
+
+- Tracked linked-fork relationships from an unfiltered complete `thread/list` scan before hiding child rows. The UI regression reads a real linked-child page through `FakeWorkerBridge.ListThreadsAsync`, verifies that the child remains hidden, and confirms parent deletion is blocked. The delete guard also blocks children with a linked parent; incomplete or stale scans leave deletion disabled. Owner changes invalidate pending confirmations and fork-index state.
+- Restricted correlated requests to `thread/search/stream`, bounded search terms, required nonempty GUID request IDs, and ensured pending entries are removed even when timeout-token setup fails. Search terms containing only whitespace are rejected. Added bounded `threadSection/list` retry validation and default worker-interface implementations for older workers.
+- `ThreadMutationRequest` and `ThreadSearchRequest` are WorkerBridge call arguments and are not part of the Remote UI `ChatViewModel` data-context graph. The production bridge uses StreamJsonRpc's default Newtonsoft `JsonMessageFormatter`; a real formatter roundtrip test verifies request payloads and inherited owner-scope fields. `OwnerScopedRequest` opts into normal property serialization, while list-section RPCs use the concrete `GetThreadListScopesRequest` type so Newtonsoft can instantiate requests.
+- Timeout tests verify cancel dispatch, late-partial handler removal, and correlated pending cleanup. Archive/unarchive rejections remain visible without changing selection/archive mode. The legacy contract-version test asserts that the previous version is rejected before local or remote process start.
+- Kept the history-search cancellation source alive until its owning search finishes, and moved linked-fork indexing inside the cancellation handler. A regression test cancels search during a blocked fork-index read, refreshes the archived view, then verifies the replacement search completes.
+- Claude review follow-up: fork summaries with missing parent IDs no longer erase known links; deletion notifications overlay in-flight index rebuilds; canceled/stale rebuilds clear their own overlay; mutation responses retired with their connection become outcome-unknown; stream timeouts send best-effort cancel; history notification subscribers fail independently. Archive/unarchive no longer require the delete/revert confirmation flag. Search title confirmation uses a stable, sanitized name.
+- Final Release solution build passed with 0 warnings and 0 errors. Core full suite: 758 passed / 7 filesystem-link skips / 0 failed (765 total). UI full suite: 683 passed / 3 filesystem-link skips / 0 failed (686 total). `git diff --check` passed. VSIX content inspection passed for Worker contract v30 (SHA-256 `54b1a6877369d80e484608dee21216e5272aa9348bb78563d31e8de0746444d7`).
+- Codex CLI 0.169.0 app-server initialize and thread lifecycle smoke (start, inject, unsubscribe, idle unload, resume, delete) passed with an isolated `CODEX_HOME`. Operation-by-operation acceptance and Visual Studio Light/Dark screenshots remain pending.
+
+
+### 2026-11-27: Issue #304 concurrency review follow-up
+
+- Fixed the thread-list Busy retry race where a request from a retired owner could lose its pending refresh while a live request for the replacement owner was active. The pending drain re-reads the current owner, and retired-owner results remain fenced from the current list.
+- Added a deterministic UI regression covering generations 1 through 3, Busy observation, queueing behind the latest owner's active request, pending-drain completion, and rejection of the delayed generation-2 result. All waits have bounded timeouts.
+- Focused Claude review found no actionable defects in the final Busy handling and test. The earlier Failed-status concern was not applicable because the refresh method sets an owner-scoped failure status before returning Failed.
+- Release solution build passed with 0 warnings and 0 errors. UI suite: 692 passed / 3 filesystem-link skips / 0 failed (695 total). Core suite: 769 passed / 7 filesystem-link skips / 0 failed (776 total). The focused Busy-owner regression passed 1/1. `git diff --check` passed before this task-log entry was appended.
+- The user reported reinstalling Visual Studio Insiders 0.172. The last desktop check still showed the Windows lock screen, so operation-by-operation Visual Studio acceptance remains pending. APM manifests were checked; no uncommitted APM changes were present in this worktree.
+
+### 2026-11-27: Issue #304 review follow-up
+
+Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/304) and [PR #340](https://github.com/kkamegawa/vsextensionforcodex/pull/340).
+
+- Restricted linked-parent metadata to `attachedToThreadId`; `forkedFromId` no longer blocks independent threads from deletion. Added Core coverage for both list and search responses.
+- Classified only `PreDispatchRejected` as a definite remote mutation failure. Other `RemoteInvocationException` codes report an unknown outcome. Added archive, delete, and revert coverage for pre-dispatch, upstream, and unrecognized codes.
+- Reverted-history notifications now reload the selected transcript while the history list is closed. Successful reverts and notifications invalidate older selected-history reads before replacement. Added deterministic tests for both paths.
+- Claude reviewed the follow-up twice. The first review's three test-coverage findings were addressed; the second review found no actionable defects.
+
+Validation: Release build passed with 0 warnings and 0 errors. Core tests passed 771/771 with 5 filesystem-link skips (776 total). UI tests passed 699/699 with 1 filesystem-link skip (700 total). All changed-path focused tests passed (Core 1/1, UI 6/6). One full-solution test run had a single timing-sensitive worker-start timeout failure; the test passed in isolation (1/1), and the complete UI suite passed on rerun. `git diff --check` passed. APM manifests match `HEAD` and have no changes for this commit. Visual Studio operation-by-operation acceptance remains pending.
+
+### 2026-11-28: Issue #304 Remote UI scope accessibility follow-up
+Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/304) and [PR #340](https://github.com/kkamegawa/vsextensionforcodex/pull/340).
+
+- Localized the history scope names, tooltip, and screen-reader name/help text in English and Japanese. Bound the label text through Remote UI data members and added presentation-contract coverage for keyboard cancel targeting.
+- Claude first identified an inconsistent initial-culture check. The initial scope is now initialized with the same `IsJapaneseUi` value used by all other labels. Language is captured at view-model construction, consistent with existing localized presentation properties. Final Claude review found no actionable findings.
+
+- Follow-up fixes scope changes that race with an active history search: the old request is retired atomically with the scope generation update, stale pages and results are discarded, and a public-selector UI test verifies that search restarts for the new scope.
+
+Validation: Release solution build produced the VSIX with 0 warnings and 0 errors. Core tests passed 777 with 5 filesystem-link skips (782 total); UI tests passed 712 with 1 filesystem-link skip (713 total). `git diff --check` and UTF-8 BOM/CRLF checks passed. Visual Studio operation-by-operation acceptance and Light/Dark screenshots for the previously implemented thread-management UI remain pending; the new history-panel acceptance has its one-theme criterion in the 2026-11-29 entry below.
 
 ### 2026-11-28: Phase 4 — model provider switching (#302)
 
@@ -1103,6 +1143,78 @@ Tracking: Issue #302 under Issue #272. Approved plan: plan/2026-11-15/vs2026-dot
 - [x] Review-fix checks: Core focused provider mutation tests passed 3/3; the full Release UI suite passed 703/704 with 1 filesystem-link skip; focused readiness tests passed 4/4; `git diff --check` and UTF-8 BOM/CRLF checks passed. Visual Studio disabled-state screenshots remain pending.
 - [x] CI #439 initially exposed provider UI fixtures that attempted selector/default-provider actions while `FakeWorkerBridge` was Disconnected. The affected fixtures now publish Ready before those interactions, and the full local Release UI rerun passes. GitHub CI rerun after publishing this follow-up remains pending.
 - [ ] Visual Studio 2026 Experimental Instance acceptance on real CLI 0.169.0 remains pending; see the PR checklist.
+
+### 2026-11-29: Issue #304 conversation history panel and reset
+Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/304) and [PR #340](https://github.com/kkamegawa/vsextensionforcodex/pull/340). Approved plan: [Conversation History Panel and Reset](https://github.com/kkamegawa/vsextensionforcodex/wiki/thread-history-panel) and [Japanese](https://github.com/kkamegawa/vsextensionforcodex/wiki/thread-history-panel_ja).
+
+- Kept conversation history inside the Visual Studio tool-window tree, layered over its flexible transcript viewport. Header and details use bounded scrolling, the virtualized list owns the flexible area, and list pagination stays directly below it outside the collapsed details expander. The pending delete/revert confirmation uses a separate row above the list with fixed Confirm/Cancel controls; opening it collapses the details controls.
+- Added Reset to restore All conversations, unarchived, all sections, and no search. It cancels active search, discards late results, clears row selection, related conversations, revert-turn selection, detail expansion, and delete/revert confirmation, then reloads the list without changing the active conversation or sending a server mutation.
+- Scoped null row-selection suppression to collection rebuilds, fenced pending scope selections across Reset, and kept related-conversation/attachment items reachable through the bounded details scroll region. Updated the English/Japanese design record and GitHub Wiki plan; added reset-state, selection, pagination, and in-tree layout regression coverage; replaced the prior Popup-specific UI contract test.
+
+Validation: .NET SDK 10.0.404. Release solution build passed with 0 warnings and 0 errors. Core tests passed 777 with 5 filesystem-link skips (782 total); the full UI suite passed with 715 passed and 1 filesystem-link skip (716 total). Focused Reset, selection-rebuild, and XAML layout tests passed 4/4. XAML XML parsing, UTF-8 BOM/CRLF checks, and `git diff --check` passed. Visual Studio Insiders 18.13.12412.241 was identified with `vswhere -prerelease`, and the Release VSIX was generated. Manual acceptance remains pending in the Visual Studio 2026 Experimental Instance with CLI 0.169.0: verify tool-window containment and useful list height; try the compact-height layout and list pagination; open delete/revert confirmation and check its buttons remain visible; run Reset from filtered, archived, searched, and selected states; confirm the active conversation stays open and no mutation is sent; capture one screenshot in the accepted theme. No APM manifest or lockfile changes are present. Claude final review found no actionable findings.
+
+### 2026-11-29: PR #340 linked-child deletion behavior
+Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/304) and [PR #340](https://github.com/kkamegawa/vsextensionforcodex/pull/340).
+
+- Aligned history deletion with the approved design: a linked child can be deleted when it has no linked children of its own; a parent remains protected while any child remains. The complete fork-index and running-thread safeguards remain in place.
+- Replaced the generic unavailable-action text with the specific connection, running-turn, unverified-index, or remaining-child reason. Kept the selected conversation preview when `thread/read` omits it so the named delete confirmation remains useful.
+- Expanded the existing linked-fork regression and added reason-display coverage for incomplete index and non-ready worker states. The test verifies child confirmation, grandchild protection, parent protection until the final child deletion notification, and the confirmed request.
+
+Validation: Release solution build passed with 0 warnings and 0 errors. Focused deletion tests passed 2/2; the full UI suite passed 716 with 1 filesystem-link skip (717 total). The Release VSIX was generated. Manual Visual Studio acceptance of the updated delete behavior remains pending.
+
+### 2026-11-30: PR #340 Delete confirmation prompt
+Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/304) and [PR #340](https://github.com/kkamegawa/vsextensionforcodex/pull/340). Approved plan: [Conversation History Panel and Reset](https://github.com/kkamegawa/vsextensionforcodex/wiki/thread-history-panel) and [Japanese](https://github.com/kkamegawa/vsextensionforcodex/wiki/thread-history-panel_ja).
+
+- Replaced Delete's in-panel confirmation row with Visual Studio's `ShowPromptAsync` modal prompt. Cancel is the default and dismissal result; the message names the conversation, warns that deletion is irreversible, and says local file changes are preserved. Revert remains in-panel.
+- Kept the existing owner, selection, Ready, running-turn, linked-child, approval-policy, and RPC dispatch guards. Each prompt has an identity so Reset, owner/selection changes, or an older response cannot confirm another delete. Prompt errors and stale confirmations produce visible status messages.
+- Added regression coverage for Cancel, missing/throwing prompt services, prompt identity races, Reset and owner invalidation, linked-child races, and selected-conversation changes during deletion.
+- Updated the approved English and Japanese design records and Wiki plan.
+
+Validation: Repository-selected .NET SDK 10.0.404. Full Release solution build passed with 0 warnings and 0 errors. Full tests passed: Core 777 passed / 5 filesystem-link skips / 0 failed (782 total); UI 726 passed / 1 filesystem-link skip / 0 failed (727 total). `git diff --check` passed. Final Claude review found no actionable findings. Release VSIX generated. Manual Visual Studio 2026 Experimental Instance acceptance of the modal prompt remains pending. No APM manifest or lockfile changes are present.
+
+### 2026-11-30: PR #340 Copilot review follow-up
+Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/304) and [PR #340](https://github.com/kkamegawa/vsextensionforcodex/pull/340). Approved plan: [Conversation History Panel and Reset](https://github.com/kkamegawa/vsextensionforcodex/wiki/thread-history-panel) and [Japanese](https://github.com/kkamegawa/vsextensionforcodex/wiki/thread-history-panel_ja).
+
+- Inline `review/start` reserves its conversation against delete and other conversation mutations, and refuses to replace the service's single pending turn-start presentation. Per-connection, per-thread turn identities keep overlapping turns busy until their own completion. Completions without turn identity clear the thread's legacy busy state; root-only completions retire work for that root. Caller cancellation propagates directly, while a request that may have been dispatched remains guarded until completion.
+- History selection survives delayed null writeback while its row is still loaded; users clear that selection with Reset, which also preserves the open conversation. Refreshes update archive state on the same selected conversation; queued refresh replays the active experimental search; retiring an already-disposed search source no longer interrupts Reset or scope changes.
+- The history list and expanded details share available height proportionally, while collapsed details use only their header and pagination keeps its compact row. Added Worker and UI regression coverage.
+- Visual Studio acceptance of Delete's standard modal prompt: the prompt appeared in the Experimental Instance and Cancel left the conversation intact. The user accepted this behavior on 2026-11-30.
+
+Validation: Final Release solution build and VSIX generation passed with 0 warnings and 0 errors. Full Core suite passed 785 with 5 filesystem-link skips (790 total). Full UI suite passed 729 with 1 filesystem-link skip (730 total); focused Core review and busy-state regressions passed 9/9 and focused UI tests passed 5/5. One preceding full Core run had a timing-sensitive plan-delta failure, which passed in isolation and on two subsequent full runs. Final Claude review found no actionable defects. Its only remaining note is to verify the expanded/collapsed RowDefinition.DataTrigger in the Visual Studio Experimental Instance because XML contract tests cannot prove actual rendering. `git diff --check` passed. APM manifests and lockfiles are unchanged. The newly adjusted compact-height history proportions still need a screenshot check in Visual Studio Experimental Instance; the accepted screenshot covers the Delete modal prompt.
+
+### 2026-11-30: PR #340 compact history height follow-up
+Tracking: Issue #304 and PR #340. Approved plan: Conversation History Panel and Reset.
+
+- User-provided short-window screenshots showed that the history header and filters remained visible while the conversation list and pagination were clipped. The top-level Authentication panel and Composer were still taking Auto-row height while the read-only history view was open.
+- The Authentication panel now retains its existing `HasInteractionAuthStatus` visibility when history is closed, and collapses only while history is open. The Composer similarly collapses for the history view and returns when it closes. No conversation or server state changes.
+
+Validation: Repository-selected .NET SDK 10.0.404. Release solution build and VSIX generation passed with 0 warnings and 0 errors. `git diff --check` passed. Claude review found no actionable findings; it confirmed the Composer has no local `Visibility` value overriding the trigger. The compact-window screenshots still need user re-verification in the Visual Studio Experimental Instance. No tests were run for this follow-up.
+
+### 2026-11-30: PR #340 minimum-height correction for history
+Tracking: Issue #304 and PR #340. Approved plan: Conversation History Panel and Reset.
+
+- Follow-up screenshots showed the shortest Experimental Instance viewport still clipped the history list and pagination. The root chat view's 360-pixel minimum height forced content below that viewport even after the Authentication panel and Composer were collapsed.
+- Kept the 360-pixel minimum for normal chat use, and set it to zero only while the history panel is open so the in-tree history surface can fit the actual tool-window viewport.
+
+Validation: Repository-selected .NET SDK 10.0.404. Release solution build and VSIX generation passed with 0 warnings and 0 errors. XAML XML parsing and `git diff --check` passed. Claude review found no actionable findings. Compact-height screenshot verification in the Visual Studio Experimental Instance remains pending. No tests were run for this follow-up.
+
+### 2026-11-30: PR #340 prioritize history in short viewports
+Tracking: Issue #304 and PR #340. Approved plan: Conversation History Panel and Reset.
+
+- The latest short-height screenshots showed that the root status/account header still consumed enough vertical space to leave no visible conversation rows, even after the root minimum height was disabled for history.
+- Collapse that header while history is open. The history panel keeps its own Reset and Close controls; closing it restores the status/account header.
+- The root focus scope sends focus to the history search on open and back to the history toggle on close, without choosing a focus target on initial view load.
+
+Validation: Repository-selected .NET SDK 10.0.404. Release solution build and VSIX generation passed with 0 warnings and 0 errors. XAML XML parsing and `git diff --check` passed. Claude review found no actionable findings after the focus-return change. The user verified screenshots with one or more history rows visible at the compact heights. CI on the first pushed revision exposed a missing `[DataMember]` on the new Remote UI binding property; the attribute was restored, and `ChatToolWindowXaml_EveryBindingRoot_IsSerializableDataMember` passed locally. CI on the corrected revision passed, including the Release build, Core and UI suites, and latest CLI smoke check. The full test suites were not run locally.
+
+### 2026-11-30: PR #342 Copilot review follow-up
+Tracking: [Issue #302](https://github.com/kkamegawa/vsextensionforcodex/issues/302), under [Issue #272](https://github.com/kkamegawa/vsextensionforcodex/issues/272), and [PR #342](https://github.com/kkamegawa/vsextensionforcodex/pull/342).
+
+- Hardened provider error sanitization for bare hostnames, UNC paths, explicit endpoints, and private IPv4 addresses while preserving source paths, file diagnostics, and explicit four-part version values.
+- Prevented hidden provider selections from being sent when the selector is not visible. A late Gateway OAuth cancellation failure now preserves a newer status from another provider.
+- Added Core and UI regression coverage. The XAML status width remains checked through the parsed `MaxWidth` and `TextWrapping` assertions.
+
+Validation: .NET SDK 10.0.404. Release solution build passed with 0 warnings and 0 errors. Focused Core regressions passed 7/7 and focused UI regressions passed 4/4. Full local Release suites had 0 failed tests: Core 823 passed with 5 filesystem-link skips (828 total); UI 770 passed with 1 filesystem-link skip (771 total). The suite runner reports `blocked` because this machine cannot create the symlinks required by those skipped tests. Final Claude review found no actionable findings. `git diff --check` passed. No APM manifest or lockfile changes were needed.
 
 ### 2026-11-28: Phase 4 — diagnostics and status display (#305)
 
