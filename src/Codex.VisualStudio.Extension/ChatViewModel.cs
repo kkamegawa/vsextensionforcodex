@@ -19,6 +19,23 @@ using ReentrantSemaphore = Microsoft.VisualStudio.Threading.ReentrantSemaphore;
 
 namespace Codex.VisualStudio.Extension;
 
+[DataContract]
+public sealed class ThreadTurnOptionViewModel
+{
+    public ThreadTurnOptionViewModel(string id, string displayLabel, string? errorText = null, string? errorReason = null)
+    {
+        Id = id;
+        DisplayLabel = displayLabel;
+        ErrorText = errorText;
+        ErrorReason = errorReason;
+    }
+
+    [DataMember] public string Id { get; }
+    [DataMember] public string DisplayLabel { get; }
+    [DataMember] public string? ErrorText { get; }
+    [DataMember] public string? ErrorReason { get; }
+}
+
 // Remote UI serializes the data context to a proxy in the VS process. Only DataMember
 // properties of DataContract types reach that proxy — a class without the attributes is
 // serialized as an EMPTY object and every binding to it silently fails (buttons with bound
@@ -40,6 +57,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly IWorkspaceFileSearchService workspaceFileSearchService;
     private readonly IProtectedDirectoryPolicy protectedDirectoryPolicy;
     private readonly VisualStudioExtensibility? extensibility;
+    private readonly Func<string, CancellationToken, Task<bool>>? deleteThreadConfirmationPrompt;
     private readonly SlashCommandCatalog slashCommandCatalog = new();
     private readonly SlashCommandParser slashCommandParser;
     private readonly SlashCommandCoordinator slashCommandCoordinator = new();
@@ -93,12 +111,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private InterruptibilityDiagnostic? lastInterruptibilityDiagnostic;
     private WorkerStatus status = new() { State = WorkerConnectionState.Disconnected, Message = "Open Codex to connect." };
     private ThreadSummary? selectedThread;
+    private bool historyRowSelectionCleared;
+    private bool isRebuildingThreadRows;
     private string? providerRejectedThreadId;
     private long selectedThreadGeneration;
     private string composerText = string.Empty;
     private string? nextCursor;
     private bool initialized;
     private bool isHistoryOpen;
+    private bool shouldFocusHistoryOpenButton;
+    private int historyFocusGeneration;
     private bool isUsageOpen;
     private bool isConnectionTargetOpen;
     // Profile name the current or last connection attempt used; null means local stdio.
@@ -174,7 +196,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private const int MaximumBufferedHistoryEvents = 1024;
     private const long MaximumBufferedHistoryBytes = 8 * 1024 * 1024;
     private readonly ObservableCollection<ThreadAttachmentPresentationViewModel> threadAttachments = [];
-    private readonly ObservableCollection<ThreadTurnSummary> threadTurns = [];
+    private readonly ObservableCollection<ThreadTurnOptionViewModel> threadTurns = [];
     private readonly ObservableCollection<ThreadHistoryRowViewModel> threadRows = [];
     private readonly ObservableCollection<ChatItemViewModel> transcriptItems = [];
     private readonly WindowsSandboxTranscriptHeaderPresentationViewModel transcriptHeaderPresentation;
@@ -202,12 +224,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         IExtensionSettingsStore? settingsStore = null,
         IExternalLinkOpener? externalLinkOpener = null,
         TimeProvider? timeProvider = null,
-        Func<IWorkerBridge>? bridgeFactory = null)
+        Func<IWorkerBridge>? bridgeFactory = null,
+        Func<string, CancellationToken, Task<bool>>? deleteThreadConfirmationPrompt = null)
     {
         this.bridge = bridge;
         this.bridgeFactory = bridgeFactory ?? (() => new WorkerBridge(outputChannel));
         this.outputChannel = outputChannel;
         this.extensibility = extensibility;
+        this.deleteThreadConfirmationPrompt = deleteThreadConfirmationPrompt;
         artifactFileActions = new ArtifactFileActions(extensibility);
         ConversationTextDocuments = new ConversationTextDocuments(extensibility);
         workspaceDirectoryResolver = new WorkspaceDirectoryResolver(extensibility);
@@ -222,6 +246,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         this.externalLinkOpener = externalLinkOpener ?? new ExternalLinkOpener();
         InitializeConversationText();
         InitializeTranscriptSearch();
+        InitializeThreadListScopeOptions();
         settings = this.settingsStore.Load();
         remoteProfiles = new RemoteProfilesPresentationViewModel(settings, this.settingsStore, profileOperationGate);
         connectionHealth = new ConnectionHealthPresentationViewModel(markdown);
@@ -235,7 +260,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         transcriptItems.Add(transcriptSandboxHeader);
         Items.CollectionChanged += OnItemsCollectionChanged;
         Threads.CollectionChanged += OnThreadsCollectionChanged;
-        ThreadTurns.CollectionChanged += (_, _) => OnPropertyChanged(nameof(HistoryTurnSummaryText));
+        ThreadTurns.CollectionChanged += (_, _) =>
+        {
+            OnPropertyChanged(nameof(HistoryTurnSummaryText));
+            NotifyThreadManagementCanExecuteChanged();
+        };
         PendingSkills.CollectionChanged += (_, _) =>
         {
             OnPropertyChanged(nameof(HasPendingSkill));
@@ -262,16 +291,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         InterruptCommand = new AsyncCommand(InterruptAsync, CanInterruptSelectedThread);
         AccountCommand = new AsyncCommand(ExecuteAccountActionAsync, CanExecuteAccountAction);
         InitializeWorkspaceCommands();
-        ToggleHistoryCommand = new AsyncCommand(() =>
-        {
-            IsHistoryOpen = !IsHistoryOpen;
-            return IsHistoryOpen ? RefreshThreadListScopesAsync() : Task.CompletedTask;
-        });
-        CloseHistoryCommand = new AsyncCommand(() =>
-        {
-            IsHistoryOpen = false;
-            return Task.CompletedTask;
-        });
+        ToggleHistoryCommand = new AsyncCommand(() => SetHistoryOpenAsync(!IsHistoryOpen));
+        CloseHistoryCommand = new AsyncCommand(() => SetHistoryOpenAsync(false));
         ToggleUsageCommand = new AsyncCommand(ToggleUsageAsync, () => IsUsageAvailable);
         CloseUsageCommand = new AsyncCommand(() =>
         {
@@ -425,14 +446,54 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     [DataMember]
     public ThreadHistoryRowViewModel? SelectedThreadRow
     {
-        get => selectedThread is null ? null : FindThreadRow(selectedThread.Id);
+        get => historyRowSelectionCleared || selectedThread is null ? null : FindThreadRow(selectedThread.Id);
         set
         {
-            if (value is not null && !string.Equals(selectedThread?.Id, value.Id, StringComparison.Ordinal))
+            if (value is null)
+            {
+                // Remote UI can write null back asynchronously after a ListBox collection rebuild,
+                // after isRebuildingThreadRows has already been cleared. Preserve the selection
+                // while its row is still present; Reset explicitly clears it through
+                // ClearHistoryRowSelection.
+                if (!isRebuildingThreadRows
+                    && (selectedThread is null || FindThreadRow(selectedThread.Id) is null))
+                {
+                    ClearHistoryRowSelection();
+                }
+
+                return;
+            }
+
+            historyRowSelectionCleared = false;
+            if (!string.Equals(selectedThread?.Id, value.Id, StringComparison.Ordinal))
             {
                 SelectedThread = value.Thread;
             }
+            else
+            {
+                if (selectedThread is not null && selectedThread.Archived != value.Thread.Archived)
+                {
+                    // The same conversation can be refreshed with a new archive state while it
+                    // remains selected. Update only that mutable state to preserve join/transcript state.
+                    selectedThread.Archived = value.Thread.Archived;
+                    OnPropertyChanged(nameof(ThreadArchiveActionText));
+                    RaiseCommandStates();
+                }
+
+                OnPropertyChanged(nameof(SelectedThreadRow));
+            }
         }
+    }
+
+    private void ClearHistoryRowSelection()
+    {
+        if (historyRowSelectionCleared)
+        {
+            return;
+        }
+
+        historyRowSelectionCleared = true;
+        OnPropertyChanged(nameof(SelectedThreadRow));
     }
 
     public ObservableCollection<ChatItemViewModel> Items { get; } = new();
@@ -760,7 +821,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
     private static partial Regex HeaderWhitespace();
 
-    private OwnerSnapshot CaptureOwnerSnapshot()
+    internal OwnerSnapshot CaptureOwnerSnapshot()
     {
         ConnectionTargetSnapshot? target = Status.Target;
         return new OwnerSnapshot(
@@ -806,6 +867,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         source.AccountChanged += OnAccountChangedAsync;
         source.ConversationEventReceived += OnConversationEventAsync;
         source.ThreadReadStateChanged += OnThreadReadStateChangedAsync;
+        source.ThreadSearchPartial += OnThreadSearchPartialAsync;
+        source.ThreadHistoryChanged += OnThreadHistoryChangedAsync;
         source.ThreadAttachmentUpdated += OnThreadAttachmentUpdatedAsync;
         source.WindowsSandboxSetupChanged += OnWindowsSandboxSetupChangedAsync;
         source.ApprovalRequested += OnApprovalRequestedAsync;
@@ -837,6 +900,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         source.AccountChanged -= OnAccountChangedAsync;
         source.ConversationEventReceived -= OnConversationEventAsync;
         source.ThreadReadStateChanged -= OnThreadReadStateChangedAsync;
+        source.ThreadSearchPartial -= OnThreadSearchPartialAsync;
+        source.ThreadHistoryChanged -= OnThreadHistoryChangedAsync;
         source.ThreadAttachmentUpdated -= OnThreadAttachmentUpdatedAsync;
         source.ApprovalRequested -= OnApprovalRequestedAsync;
         source.ApprovalResolved -= OnApprovalResolvedAsync;
@@ -1222,12 +1287,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         try
         {
+            long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
             await OnUiAsync(RaiseCommandStates).ConfigureAwait(false);
             Dictionary<string, long> readStateWatermark = CaptureThreadReadStateSequences();
             long scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
             IReadOnlyList<string>? workingDirectories = threadListWorkingDirectories;
             ThreadPage page = await bridge.ListThreadsAsync(
-                StampOwner(new ListThreadsRequest { WorkingDirectories = workingDirectories }, owner), cancellationToken).ConfigureAwait(false);
+                StampOwner(CreateManagedThreadListRequest(workingDirectories), owner), cancellationToken).ConfigureAwait(false);
             bool applied = false;
             IReadOnlyList<SlashCommandInvocation> canceled = Array.Empty<SlashCommandInvocation>();
             await OnUiAsync(() =>
@@ -1236,7 +1302,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 {
                     if (!IsCurrentOwner(owner)
                         || !MatchesOwner(page, owner)
-                        || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration))
+                        || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
+                        || historyGeneration != Interlocked.Read(ref historyManagementGeneration))
                     {
                         return;
                     }
@@ -1250,7 +1317,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     HistoryStatusText = successMessage;
 
                     // A filtered list says nothing about conversations outside it.
-                    if (page.NextCursor is null && workingDirectories is null)
+                    if (page.NextCursor is null && workingDirectories is null
+                        && !showArchivedThreads
+                        && string.IsNullOrWhiteSpace(historySearchText)
+                        && string.IsNullOrWhiteSpace(selectedThreadSectionId))
                     {
                         canceled = CancelMissingThreads(owner);
                     }
@@ -1313,6 +1383,25 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             {
                 activeThreadListRequest = null;
             }
+        }
+    }
+
+    private bool QueueThreadListRefreshIfBusy(OwnerSnapshot requestedOwner)
+    {
+        _ = requestedOwner; // A stale caller can still queue a refresh for the current owner.
+        lock (threadListRequestGate)
+        {
+            if (activeThreadListRequest is not { } active
+                || !IsCurrentOwner(active.Owner))
+            {
+                return false;
+            }
+
+            // requestedOwner can become stale between observing Busy and acquiring this gate.
+            // The pending refresh is drained through ReloadThreadsAsync, which captures the current
+            // owner, so keep it when any live owner's request can drain it.
+            Volatile.Write(ref threadListReloadPending, 1);
+            return true;
         }
     }
 
@@ -1578,7 +1667,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             || connectionGeneration >= current.ConnectionGeneration;
     }
 
-    private readonly record struct OwnerSnapshot(
+    internal readonly record struct OwnerSnapshot(
         string? StatePartitionFingerprint,
         long OwnerGeneration,
         long ConnectionGeneration);
@@ -1951,6 +2040,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref selectedThread, value))
             {
+                historyRowSelectionCleared = false;
+                OnManagedSelectedThreadChanged();
                 ResetTranscriptSearchForThreadChange();
                 lock (threadHistoryStateGate)
                 {
@@ -2123,19 +2214,76 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     [DataMember]
     public bool IsComposerEmpty => string.IsNullOrEmpty(composerText);
 
-    // Two-way bound to the thread-history Popup.IsOpen. The History, Usage, and connection-target
-    // flyouts are mutually exclusive.
+    // Two-way bound to the in-tree thread-history panel. The History, Usage, and
+    // connection-target flyouts are mutually exclusive.
     [DataMember]
     public bool IsHistoryOpen
     {
         get => isHistoryOpen;
         set
         {
-            if (SetProperty(ref isHistoryOpen, value) && value)
+            if (SetProperty(ref isHistoryOpen, value))
             {
-                CloseOtherFlyouts(nameof(IsHistoryOpen));
+                Interlocked.Increment(ref historyFocusGeneration);
+                ShouldFocusHistoryOpenButton = false;
+                if (value)
+                {
+                    CloseOtherFlyouts(nameof(IsHistoryOpen));
+                }
             }
         }
+    }
+
+    [DataMember]
+    public bool ShouldFocusHistoryOpenButton
+    {
+        get => shouldFocusHistoryOpenButton;
+        private set => SetProperty(ref shouldFocusHistoryOpenButton, value);
+    }
+
+    private async Task SetHistoryOpenAsync(bool isOpen)
+    {
+        if (IsHistoryOpen == isOpen)
+        {
+            return;
+        }
+
+        IsHistoryOpen = isOpen;
+        if (isOpen)
+        {
+            OnThreadManagementHistoryOpened();
+            await RefreshThreadListScopesAsync().ConfigureAwait(false);
+            return;
+        }
+
+        int focusGeneration = Volatile.Read(ref historyFocusGeneration);
+        _ = RestoreHistoryToggleFocusAsync(focusGeneration);
+    }
+
+    private async Task RestoreHistoryToggleFocusAsync(int focusGeneration)
+    {
+        // Let the collapsed header become visible before asking its button to take focus.
+        await Task.Delay(TimeSpan.FromMilliseconds(50)).ConfigureAwait(false);
+        await OnUiAsync(() =>
+        {
+            if (Volatile.Read(ref disposed) == 0
+                && Volatile.Read(ref historyFocusGeneration) == focusGeneration
+                && !IsHistoryOpen)
+            {
+                ShouldFocusHistoryOpenButton = true;
+            }
+        }).ConfigureAwait(false);
+
+        await Task.Delay(TimeSpan.FromMilliseconds(250)).ConfigureAwait(false);
+        await OnUiAsync(() =>
+        {
+            if (Volatile.Read(ref disposed) == 0
+                && Volatile.Read(ref historyFocusGeneration) == focusGeneration
+                && !IsHistoryOpen)
+            {
+                ShouldFocusHistoryOpenButton = false;
+            }
+        }).ConfigureAwait(false);
     }
 
     [DataMember]
@@ -2204,6 +2352,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (keep != nameof(IsHistoryOpen) && isHistoryOpen)
         {
             isHistoryOpen = false;
+            Interlocked.Increment(ref historyFocusGeneration);
+            ShouldFocusHistoryOpenButton = false;
             OnPropertyChanged(nameof(IsHistoryOpen));
         }
 
@@ -2558,6 +2708,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (SetProperty(ref field, value))
             {
                 OnPropertyChanged(nameof(IsHistoryOnly));
+                NotifyThreadManagementCanExecuteChanged();
                 NotifyInterruptibilityChanged();
                 RaiseCommandStates();
             }
@@ -2569,6 +2720,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     [DataMember]
     public bool HasHistoryNotice => IsHistoryOnly || IsHistoryStale || !string.IsNullOrWhiteSpace(ThreadAttachmentsStatusText);
+
+    [DataMember]
+    public bool HasHistoryStatusText => !string.IsNullOrWhiteSpace(HistoryStatusText);
 
     [DataMember]
     public bool IsHistoryStale
@@ -2590,7 +2744,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     public string HistoryStatusText
     {
         get => field;
-        private set => SetProperty(ref field, value);
+        private set
+        {
+            if (SetProperty(ref field, value))
+            {
+                OnPropertyChanged(nameof(HasHistoryStatusText));
+            }
+        }
     } = string.Empty;
 
     [DataMember]
@@ -2623,7 +2783,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     } = string.Empty;
 
     [DataMember]
-    public ObservableCollection<ThreadTurnSummary> ThreadTurns => threadTurns;
+    public ObservableCollection<ThreadTurnOptionViewModel> ThreadTurns => threadTurns;
 
     [DataMember]
     public string HistoryTurnSummaryText => ThreadTurns.Count == 1 ? "1 turn in loaded history" : $"{ThreadTurns.Count} turns in loaded history";
@@ -3508,9 +3668,18 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         await DrainSlashQueuesAsync(thread.Id).ConfigureAwait(false);
     }
 
-    private async Task ReadSelectedThreadHistoryAsync(ThreadSummary thread, string? completionStatusText = null)
+    private async Task ReadSelectedThreadHistoryAsync(
+        ThreadSummary thread,
+        string? completionStatusText = null,
+        bool replaceTranscript = false,
+        OwnerSnapshot? ownerFence = null)
     {
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
+        OwnerSnapshot owner = ownerFence ?? CaptureOwnerSnapshot();
+        if (!IsCurrentOwner(owner))
+        {
+            return;
+        }
+
         long selectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
 
         // A watermark, not a reservation: the row keeps its last known state while this read is
@@ -3550,7 +3719,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     return;
                 }
 
-                thread.Preview = read.Thread.Preview;
+                if (replaceTranscript)
+                {
+                    ResetSelectedHistoryState(thread);
+                }
+
+                thread.Preview = string.IsNullOrWhiteSpace(read.Thread.Preview) ? thread.Preview : read.Thread.Preview;
                 thread.Cwd = read.Thread.Cwd;
                 thread.UpdatedAt = read.Thread.UpdatedAt;
                 lock (threadHistoryStateGate)
@@ -4127,13 +4301,21 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void RebuildThreadRows()
     {
-        threadRows.Clear();
-        foreach (ThreadSummary thread in Threads)
+        isRebuildingThreadRows = true;
+        try
         {
-            threadRows.Add(GetOrCreateThreadRow(thread));
-        }
+            threadRows.Clear();
+            foreach (ThreadSummary thread in Threads)
+            {
+                threadRows.Add(GetOrCreateThreadRow(thread));
+            }
 
-        PruneThreadRows();
+            PruneThreadRows();
+        }
+        finally
+        {
+            isRebuildingThreadRows = false;
+        }
     }
 
     private void PruneThreadRows()
@@ -4348,8 +4530,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private void MergeThreadTurns(string threadId, IEnumerable<ThreadTurnSummary> turns, OwnerSnapshot owner, bool prepend)
     {
         var knownIds = ThreadTurns.Select(static turn => turn.Id).ToHashSet(StringComparer.Ordinal);
-        foreach (ThreadTurnSummary turn in turns)
+        foreach (ThreadTurnSummary summary in turns)
         {
+            var turn = new ThreadTurnOptionViewModel(
+                summary.Id,
+                CreateThreadTurnDisplayLabel(summary),
+                summary.ErrorText,
+                summary.ErrorReason);
             if (knownIds.Add(turn.Id))
             {
                 if (prepend)
@@ -4379,6 +4566,29 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
             }
         }
+    }
+
+    private string CreateThreadTurnDisplayLabel(ThreadTurnSummary turn)
+    {
+        string normalizedId = new(turn.Id.Where(static character => !char.IsControl(character)).ToArray());
+        string displayId = normalizedId.Length > 16
+            ? $"{normalizedId[..8]}…{normalizedId[^8..]}"
+            : normalizedId;
+        if (displayId.Length == 0)
+        {
+            displayId = IsJapaneseUi ? "不明" : "unknown";
+        }
+        displayId = SafeMarkdownService.ToSafeLiteralText(displayId);
+
+        string status = turn.Status switch
+        {
+            "completed" => IsJapaneseUi ? "完了" : "completed",
+            "inProgress" or "in_progress" => IsJapaneseUi ? "進行中" : "in progress",
+            "failed" => IsJapaneseUi ? "失敗" : "failed",
+            "interrupted" => IsJapaneseUi ? "中断" : "interrupted",
+            _ => IsJapaneseUi ? "状態不明" : "status unknown",
+        };
+        return IsJapaneseUi ? $"ターン {displayId} · {status}" : $"Turn {displayId} · {status}";
     }
 
     private static string TurnErrorItemId(string? turnId) => $"turn-error-{turnId}";
@@ -4942,15 +5152,17 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             string? cursor = nextCursor;
             Dictionary<string, long> readStateWatermark = CaptureThreadReadStateSequences();
             long scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
+            long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
             ThreadPage page = await bridge.ListThreadsAsync(
-                StampOwner(new ListThreadsRequest { Cursor = cursor, WorkingDirectories = threadListWorkingDirectories }, owner), lifetime.Token).ConfigureAwait(false);
+                StampOwner(CreateManagedThreadListRequest(threadListWorkingDirectories, cursor), owner), lifetime.Token).ConfigureAwait(false);
             await OnUiAsync(() =>
             {
                 lock (threadHistoryStateGate)
                 {
                     if (!IsCurrentOwner(owner)
                         || !MatchesOwner(page, owner)
-                        || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration))
+                        || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
+                        || historyGeneration != Interlocked.Read(ref historyManagementGeneration))
                     {
                         return;
                     }
@@ -4985,6 +5197,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private async Task ReloadThreadsAsync()
     {
+        if (settings.ExperimentalApiEnabled && !string.IsNullOrWhiteSpace(HistorySearchText))
+        {
+            // A refresh queued behind an in-flight list request must preserve the active
+            // experimental search instead of replacing its rows with unfiltered data.
+            await SearchHistoryAsync().ConfigureAwait(false);
+            return;
+        }
+
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         ThreadListRefreshOutcome outcome = await RefreshCompleteThreadListAsync(
             owner,
@@ -4992,19 +5212,45 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             lifetime.Token).ConfigureAwait(false);
         if (outcome == ThreadListRefreshOutcome.Busy)
         {
+            if (QueueThreadListRefreshIfBusy(owner))
+            {
+                return;
+            }
+
+            outcome = await RefreshCompleteThreadListAsync(
+                owner,
+                "Conversation list refreshed. Select one to inspect read-only history.",
+                lifetime.Token).ConfigureAwait(false);
+            if (outcome == ThreadListRefreshOutcome.Busy && !QueueThreadListRefreshIfBusy(owner))
+            {
+                await SetThreadListFailureStatusAsync(
+                    owner,
+                    "Conversation list refresh is busy. Try again.").ConfigureAwait(false);
+            }
+
+            return;
+        }
+
+        if (outcome == ThreadListRefreshOutcome.Failed)
+        {
             await SetThreadListFailureStatusAsync(
                 owner,
-                "The conversation list is still loading. Refresh again after it finishes.").ConfigureAwait(false);
+                "Conversation list could not be refreshed. Existing conversations were kept; try again.").ConfigureAwait(false);
         }
     }
 
-    private void AddDistinctThreads(IEnumerable<ThreadSummary> pageThreads, bool skipExisting)
+    private void AddDistinctThreads(IEnumerable<ThreadSummary> pageThreads, bool skipExisting, bool trackLinkedRelationships = true)
     {
         var existingIds = skipExisting
             ? new HashSet<string>(Threads.Select(static thread => thread.Id), StringComparer.Ordinal)
             : new HashSet<string>(StringComparer.Ordinal);
         foreach (ThreadSummary thread in pageThreads)
         {
+            if (trackLinkedRelationships)
+            {
+                TrackLinkedForkRelationship(thread);
+            }
+
             if (string.IsNullOrWhiteSpace(thread.LinkedParentThreadId) && existingIds.Add(thread.Id))
             {
                 Threads.Add(thread);
@@ -7031,6 +7277,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            if (string.IsNullOrWhiteSpace(result.Thread.LinkedParentThreadId)
+                && !string.IsNullOrWhiteSpace(result.ParentThreadId))
+            {
+                result.Thread.LinkedParentThreadId = result.ParentThreadId;
+            }
+
+            TrackLinkedForkRelationship(result.Thread);
             Threads.Insert(0, result.Thread);
             // Selection loads read-only history. Joining the forked conversation remains an
             // explicit user action, just like selecting any other history entry.
@@ -8378,6 +8631,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         WorkerStatus value = notification.Value;
         bool applied = false;
         bool reconnected = false;
+        bool refreshThreadManagementData = false;
         await OnUiAsync(() =>
         {
             if (!CanApplyStatusNotification(notification))
@@ -8390,6 +8644,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             reconnected = value.State == WorkerConnectionState.Ready
                 && previous is not (WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval);
             Status = value;
+            _ = OnThreadManagementOwnerChanged();
+            refreshThreadManagementData = value.State == WorkerConnectionState.Ready && threadManagementOwnerDataRefreshPending;
+            NotifyThreadManagementCanExecuteChanged();
             ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
             LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
             CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
@@ -8458,6 +8715,25 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
             }
         }).ConfigureAwait(false);
+
+        if (applied && refreshThreadManagementData)
+        {
+            bool refreshIsCurrent = false;
+            await OnUiAsync(() =>
+            {
+                refreshIsCurrent = IsNotificationCurrent(notification)
+                    && Status.State == WorkerConnectionState.Ready
+                    && threadManagementOwnerDataRefreshPending;
+                if (refreshIsCurrent)
+                {
+                    threadManagementOwnerDataRefreshPending = false;
+                }
+            }).ConfigureAwait(false);
+            if (refreshIsCurrent)
+            {
+                await RefreshThreadManagementOwnerDataAsync().ConfigureAwait(false);
+            }
+        }
 
         // Only a reconnect refreshes the goal read-only; turn boundaries are covered by goal
         // notifications. No stop or other goal mutation is ever replayed.
@@ -10413,6 +10689,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         RaiseThreadReadStateCommandStates();
         RestoreQuarantinedDraftCommand?.RaiseCanExecuteChanged();
         DiscardQuarantinedDraftCommand?.RaiseCanExecuteChanged();
+        NotifyThreadManagementCanExecuteChanged();
     }
 
     private void RaiseThreadReadStateCommandStates()
@@ -11838,11 +12115,13 @@ public sealed class ThreadHistoryRowViewModel : ObservableObject
 {
     private readonly SafeMarkdownService markdown = new();
     private ThreadSummary thread;
+    private string searchSnippet;
     private ThreadReadStateSnapshot readState = new() { Kind = ThreadReadStateKind.Unavailable };
 
     internal ThreadHistoryRowViewModel(ThreadSummary thread)
     {
         this.thread = thread;
+        searchSnippet = SafeMarkdownService.ToSafeLiteralText(thread.SearchSnippet ?? string.Empty);
     }
 
     internal ThreadSummary Thread => thread;
@@ -11855,6 +12134,18 @@ public sealed class ThreadHistoryRowViewModel : ObservableObject
 
     [DataMember]
     public string Cwd => markdown.ToSafeText(thread.Cwd ?? string.Empty);
+
+    [DataMember]
+    public string SearchSnippet => searchSnippet;
+
+    [DataMember]
+    public string SectionName => markdown.ToSafeText(thread.SectionName ?? string.Empty);
+
+    [DataMember]
+    public bool HasSectionName => !string.IsNullOrWhiteSpace(thread.SectionName);
+
+    [DataMember]
+    public bool HasSearchSnippet => !string.IsNullOrWhiteSpace(searchSnippet);
 
     [DataMember]
     public bool IsUnread => readState.Kind is ThreadReadStateKind.UnreadThreadStart or ThreadReadStateKind.UnreadTurn;
@@ -11873,16 +12164,26 @@ public sealed class ThreadHistoryRowViewModel : ObservableObject
     {
         if (ReferenceEquals(thread, value))
         {
+            searchSnippet = SafeMarkdownService.ToSafeLiteralText(value.SearchSnippet ?? string.Empty);
             OnPropertyChanged(nameof(Preview));
             OnPropertyChanged(nameof(Cwd));
+            OnPropertyChanged(nameof(SearchSnippet));
+            OnPropertyChanged(nameof(SectionName));
+            OnPropertyChanged(nameof(HasSectionName));
+            OnPropertyChanged(nameof(HasSearchSnippet));
             OnPropertyChanged(nameof(AccessibilityName));
             return;
         }
 
         thread = value;
+        searchSnippet = SafeMarkdownService.ToSafeLiteralText(value.SearchSnippet ?? string.Empty);
         OnPropertyChanged(nameof(Id));
         OnPropertyChanged(nameof(Preview));
         OnPropertyChanged(nameof(Cwd));
+        OnPropertyChanged(nameof(SearchSnippet));
+        OnPropertyChanged(nameof(SectionName));
+        OnPropertyChanged(nameof(HasSectionName));
+        OnPropertyChanged(nameof(HasSearchSnippet));
         OnPropertyChanged(nameof(AccessibilityName));
     }
 

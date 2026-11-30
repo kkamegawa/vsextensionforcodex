@@ -197,7 +197,7 @@ public sealed class UsagePresentationTests
     }
 
     [TestMethod]
-    public void ChatToolWindowXaml_HistoryScopeComboBox_KeepsFlyoutOpenAndCanBeDismissed()
+    public void ChatToolWindowXaml_HistoryPanelIsInTreeAndCanBeDismissed()
     {
         const string resourceName = "Codex.VisualStudio.Extension.ToolWindows.ChatToolWindowContent.xaml";
         using Stream? stream = typeof(ChatViewModel).Assembly.GetManifestResourceStream(resourceName);
@@ -205,18 +205,46 @@ public sealed class UsagePresentationTests
         XDocument document = XDocument.Load(stream);
         XNamespace presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
 
-        XElement popup = document.Descendants(presentation + "Popup")
-            .Single(value => value.Attribute("IsOpen")?.Value == "{Binding IsHistoryOpen, Mode=TwoWay}");
-        Assert.AreEqual("True", popup.Attribute("StaysOpen")?.Value);
+        XElement historyPanel = document.Descendants(presentation + "Grid")
+            .Single(value => value.Attribute("Visibility")?.Value == "{Binding IsHistoryOpen, Converter={StaticResource BoolToVis}}");
+        Assert.AreEqual("1", historyPanel.Attribute("Grid.Row")?.Value);
+        Assert.IsNull(historyPanel.Ancestors(presentation + "Popup").FirstOrDefault(),
+            "Conversation history must remain in the Visual Studio tool-window tree.");
+        XElement[] hostRows = historyPanel.Parent!
+            .Element(presentation + "Grid.RowDefinitions")!
+            .Elements(presentation + "RowDefinition")
+            .ToArray();
+        Assert.AreEqual("*", hostRows[1].Attribute("Height")?.Value);
 
-        XElement scopePicker = popup.Descendants(presentation + "ComboBox")
-            .Single(value => value.Attribute("AutomationProperties.Name")?.Value == "Conversation history scope");
+        XElement scopePicker = historyPanel.Descendants(presentation + "ComboBox")
+            .Single(value => value.Attribute("AutomationProperties.Name")?.Value == "{Binding ThreadListScopeAutomationName}");
         Assert.AreEqual("{Binding SelectedThreadListScopeId, Mode=TwoWay}", scopePicker.Attribute("SelectedValue")?.Value);
+        Assert.AreEqual("{Binding ThreadListScopeToolTipText}", scopePicker.Attribute("ToolTip")?.Value);
+        Assert.AreEqual("{Binding ThreadListScopeAutomationName}", scopePicker.Attribute("AutomationProperties.Name")?.Value);
+        Assert.AreEqual("{Binding ThreadListScopeHelpText}", scopePicker.Attribute("AutomationProperties.HelpText")?.Value);
 
-        XElement closeButton = popup.Descendants(presentation + "Button")
+        XElement mutationConfirmation = historyPanel.Descendants(presentation + "Border")
+            .Single(value => value.Attribute("Visibility")?.Value == "{Binding IsThreadMutationConfirmationOpen, Converter={StaticResource BoolToVis}}");
+        Assert.AreEqual("1", mutationConfirmation.Attribute("Grid.Row")?.Value);
+        Assert.AreEqual("{Binding ElementName=CancelThreadMutationButton}", mutationConfirmation.Attribute("FocusManager.FocusedElement")?.Value);
+        Assert.IsNull(mutationConfirmation.Ancestors(presentation + "ScrollViewer").FirstOrDefault(),
+            "An open destructive confirmation must stay visible while the history header is scrolled.");
+        Assert.IsNull(mutationConfirmation.Ancestors(presentation + "Expander").FirstOrDefault(),
+            "An open destructive confirmation must not depend on the details expander being open.");
+        XElement cancelMutationButton = mutationConfirmation.Descendants(presentation + "Button")
+            .Single(value => value.Attribute("Command")?.Value == "{Binding CancelThreadMutationCommand}");
+        Assert.AreEqual("True", cancelMutationButton.Attribute("IsCancel")?.Value);
+
+        XElement closeButton = historyPanel.Descendants(presentation + "Button")
             .Single(value => value.Attribute("Command")?.Value == "{Binding CloseHistoryCommand}");
-        Assert.AreEqual("Close conversation history", closeButton.Attribute("AutomationProperties.Name")?.Value);
-        Assert.IsTrue(popup.Descendants(presentation + "KeyBinding")
+        Assert.AreEqual("{Binding HistoryCloseButtonText}", closeButton.Attribute("AutomationProperties.Name")?.Value);
+        Assert.AreNotEqual(
+            closeButton.Attribute("Command")?.Value,
+            historyPanel.Descendants(presentation + "Button")
+                .Single(value => value.Attribute("Command")?.Value == "{Binding ResetHistoryViewCommand}")
+                .Attribute("Command")?.Value,
+            "Reset and Close must remain separate actions.");
+        Assert.IsTrue(historyPanel.Descendants(presentation + "KeyBinding")
             .Any(value => value.Attribute("Key")?.Value == "Escape"
                 && value.Attribute("Command")?.Value == "{Binding CloseHistoryCommand}"));
     }
