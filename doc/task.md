@@ -1167,3 +1167,11 @@ Tracking: [Issue #304](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 - Visual Studio acceptance of Delete's standard modal prompt: the prompt appeared in the Experimental Instance and Cancel left the conversation intact. The user accepted this behavior on 2026-11-30.
 
 Validation: Final Release solution build and VSIX generation passed with 0 warnings and 0 errors. Full Core suite passed 785 with 5 filesystem-link skips (790 total). Full UI suite passed 729 with 1 filesystem-link skip (730 total); focused Core review and busy-state regressions passed 9/9 and focused UI tests passed 5/5. One preceding full Core run had a timing-sensitive plan-delta failure, which passed in isolation and on two subsequent full runs. Final Claude review found no actionable defects. Its only remaining note is to verify the expanded/collapsed RowDefinition.DataTrigger in the Visual Studio Experimental Instance because XML contract tests cannot prove actual rendering. `git diff --check` passed. APM manifests and lockfiles are unchanged. The newly adjusted compact-height history proportions still need a screenshot check in Visual Studio Experimental Instance; the accepted screenshot covers the Delete modal prompt.
+
+### 2026-11-30: PR #340 compact history height follow-up
+Tracking: Issue #304 and PR #340. Approved plan: Conversation History Panel and Reset.
+
+- User-provided short-window screenshots showed that the history header and filters remained visible while the conversation list and pagination were clipped. The top-level Authentication panel and Composer were still taking Auto-row height while the read-only history view was open.
+- The Authentication panel now retains its existing `HasInteractionAuthStatus` visibility when history is closed, and collapses only while history is open. The Composer similarly collapses for the history view and returns when it closes. No conversation or server state changes.
+
+Validation: Repository-selected .NET SDK 10.0.404. Release solution build and VSIX generation passed with 0 warnings and 0 errors. `git diff --check` passed. Claude review found no actionable findings; it confirmed the Composer has no local `Visibility` value overriding the trigger. The compact-window screenshots still need user re-verification in the Visual Studio Experimental Instance. No tests were run for this follow-up.

@@ -2310,8 +2310,17 @@
          remote connections receive status and guidance without login/cancel controls. -->
     <Border Grid.Row="2" Margin="10,0,10,8" Padding="8,6" CornerRadius="6"
             Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
-            BorderThickness="1" BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
-            Visibility="{Binding HasInteractionAuthStatus, Converter={StaticResource BoolToVis}}">
+            BorderThickness="1" BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}">
+      <Border.Style>
+        <Style TargetType="Border">
+          <Setter Property="Visibility" Value="{Binding HasInteractionAuthStatus, Converter={StaticResource BoolToVis}}" />
+          <Style.Triggers>
+            <DataTrigger Binding="{Binding IsHistoryOpen}" Value="True">
+              <Setter Property="Visibility" Value="Collapsed" />
+            </DataTrigger>
+          </Style.Triggers>
+        </Style>
+      </Border.Style>
       <StackPanel>
         <TextBlock FontWeight="SemiBold" Text="Authentication" />
         <TextBlock Text="{Binding InteractionAuthStatus.StatusText}" TextWrapping="Wrap" />
@@ -2386,6 +2395,15 @@
             Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
             BorderThickness="0,1,0,0"
             BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}">
+      <Border.Style>
+        <Style TargetType="Border">
+          <Style.Triggers>
+            <DataTrigger Binding="{Binding IsHistoryOpen}" Value="True">
+              <Setter Property="Visibility" Value="Collapsed" />
+            </DataTrigger>
+          </Style.Triggers>
+        </Style>
+      </Border.Style>
       <Border CornerRadius="10"
               BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
               BorderThickness="1"
