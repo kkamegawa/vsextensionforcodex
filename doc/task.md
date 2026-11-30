@@ -1272,3 +1272,12 @@ Tracking: Issue #284 under Issue #269; stacked on PR #346. Approved platform pla
 - [x] Derive the manual VSIX version from the repository's single unconditional `VersionPrefix`. Reject missing, duplicate, conditioned, and nonnumeric values; retain tag version normalization for tag-triggered releases.
 - [x] Staged YAML and extracted PowerShell validation passed. Mock cases cover the current manual version, three- and four-part tag versions, malformed tags, and missing/duplicate/conditioned properties. No real release was created during these checks.
 - [x] Before creating the second PR, Release workflow dispatch run 46440402641 at commit 5660dde passed with .NET SDK 10.0.404: 0 build warnings/errors, Core 870 passed, UI 800 passed, zero skips/retries, and all 24 VSIX inspection checks passed. The tag ancestry step and release artifact upload were skipped, and the publish job was skipped; no tag or release was created. The recorded execution used the stacked branch; Issue #284 closes when the verified stack reaches main.
+
+### 2026-12-01: Packaged Worker startup verification, stack step 1
+
+Tracking: Issue #281 under Issue #269. Approved platform plan: `plan/2026-11-15/vs2026-dotnet10-codex-cli-0-169`.
+
+- [x] Added a packaged-Worker verifier that discovers a completed Visual Studio IDE in the requested minor version, selects its bundled .NET 10 host, checks the packaged `RollForward=Minor`, and extracts a bounded Worker payload into a fresh folder.
+- [x] Added a .NET 10 probe using the packaged contract and RPC assemblies without new NuGet references. It requires a typed `worker/status` response with the matching Worker contract version, so a pipe accepting a connection alone is not startup evidence. The verifier drains output, bounds execution, clears credential and runtime override variables, and cleans up only its own processes.
+- [x] Local harness verification on Visual Studio 18.13.12412.241 returned contract version 30 and Disconnected using its bundled .NET 10 runtime. The probe built with zero warnings/errors. Wrong-version, empty-payload, archive-escape, and no-server timeout checks passed. Source formatting is UTF-8 BOM and CRLF.
+- [ ] The local 18.13 run does not satisfy the required 18.12 acceptance. The following stacked change executes this verifier on the Windows hosted image that contains Visual Studio 18.12 and records the actual discovered version. This does not claim IDE tool-window or turn acceptance for the parent issue.
