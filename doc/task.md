@@ -1242,3 +1242,16 @@ Tracking: Issue #305 under Issue #272; PR #343. Approved plan: `plan/2026-11-15/
 - [x] Final Release solution build passed with .NET SDK 10.0.404, 0 warnings, and 0 errors. Core: 803 passed / 5 filesystem-link skips (808 total). UI: 732 passed / 1 filesystem-link skip (733 total). `git diff --check` passed.
 - [x] Final Claude review found no practical blocker. No APM manifest or lockfile changes were required.
 - [ ] Visual Studio 2026 Experimental Instance acceptance screenshots for the diagnostics and status UI remain pending.
+### 2026-11-30: Phase 1 completion audit
+
+Tracking: Issue #269; residual implementation: #278 and #283. Approved plan: `plan/2026-11-15/vs2026-dotnet10-codex-cli-0-169`.
+
+- [x] Removed the orphaned `src/Codex.VisualStudio.Package/Properties/AssemblyInfo.cs` left after the placeholder project removal. Updated the endpoint-redaction test fixture and its expected result to use a `net10.0` output path; `src/`, `tests/`, and `scripts/` contain no `net8.0` references.
+- [x] Release solution build with .NET SDK 10.0.404: 0 warnings, 0 errors. The first schema-generation build emitted sandbox-related Codex temporary-directory warnings; the subsequent build against the validated 0.171.0 schema cache passed without warnings.
+- [x] Release VSIX inspection passed: generated installation targets `[18.12,)`, amd64/arm64, `net10.0`, packaged Worker hashes, and `RollForward=Minor`.
+- [x] Existing README/setup/implementation and agent guidance meet #286; generated manifest values meet #280; project targets and the zero-warning build meet #277. These three issues were closed after current-state verification.
+- [x] Outside-sandbox Release suites have no failures: Core 865 passed / 5 skipped (870 total); UI 799 passed / 1 skipped (800 total). All six skips require unavailable symbolic-link privileges, so the evidence runner correctly reports `blocked`, not an unconditional pass. The initial sandbox run had five file-move access-denied failures; the full-access rerun resolved them.
+- [ ] Required link tests still need a supported Windows CI environment. Real Visual Studio 2026 18.12 Worker startup and one completed turn with screenshots remain unverified. No runtime acceptance or release-workflow success is inferred from the unit tests.
+- [x] #279: all 32 added/updated package versions passed the nuget-validate skill (listed, not deprecated, no known vulnerabilities); the full dependency graph has no known vulnerability. All 12 OOP host-shared assemblies declared by the exact SDK targets are absent at the VSIX root. Existing deprecated transitive metadata/runtime packages were reported separately and were not introduced by this migration. Issue #279 was closed after verification.
+- [x] #285: the existing packaged-manifest test passed before and after two independent mutations. Lowering the installation floor to 17.14 and changing the .NET target to net8.0 each failed the expected assertion; the original VSIX SHA256 was restored exactly. Issue #285 was closed.
+- [x] #283 packaging startup: extracted only the packaged Worker payload and launched it through the installed VS 18.13 Insiders .NET 10.0.15 host; its named pipe connected. Closing the smoke client's pipe caused an abnormal shutdown, so this proves startup and connectivity only, not graceful shutdown or real IDE turn acceptance.

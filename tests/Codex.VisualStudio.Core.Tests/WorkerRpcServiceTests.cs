@@ -408,7 +408,7 @@ public sealed class WorkerRpcServiceTests
     [TestMethod]
     public async Task ListModelProviders_RedactsEndpointPathsAndPreservesRelativePathsAndFileLines()
     {
-        const string message = "ip=10.0.0.5/openapi.json local=localhost:8080/swagger.json domain=example.com/index.php private=api.foo.ai/v1/models.json pl=example.pl:8443 cc=api.example.cc:443 md=host.md:8080 source=script.pl:12 go=app.go:42 js=index.js:10 cs=Program.cs:12 highJs=index.js:1500 highPy=test_x.py:1500 lowPy=foo.bar.py:12 src=src/Codex.VisualStudio.Worker/Services bin=bin/Debug/net8.0/Foo bare=api.mycorp.io corp=db.corp.internal cluster=svc.cluster.local net=api.example.net refused=/10.0.0.5:8080";
+        const string message = "ip=10.0.0.5/openapi.json local=localhost:8080/swagger.json domain=example.com/index.php private=api.foo.ai/v1/models.json pl=example.pl:8443 cc=api.example.cc:443 md=host.md:8080 source=script.pl:12 go=app.go:42 js=index.js:10 cs=Program.cs:12 highJs=index.js:1500 highPy=test_x.py:1500 lowPy=foo.bar.py:12 src=src/Codex.VisualStudio.Worker/Services bin=bin/Debug/net10.0/Foo bare=api.mycorp.io corp=db.corp.internal cluster=svc.cluster.local net=api.example.net refused=/10.0.0.5:8080";
         var connection = new StubConnection
         {
             Handler = method => method switch
@@ -432,7 +432,7 @@ public sealed class WorkerRpcServiceTests
                 CancellationToken.None));
 
         Assert.AreEqual(
-            "ip=[endpoint redacted] local=[endpoint redacted] domain=[endpoint redacted] private=[endpoint redacted] pl=[endpoint redacted] cc=[endpoint redacted] md=[endpoint redacted] source=script.pl:12 go=app.go:42 js=index.js:10 cs=Program.cs:12 highJs=index.js:1500 highPy=test_x.py:1500 lowPy=foo.bar.py:12 src=src/Codex.VisualStudio.Worker/Services bin=bin/Debug/net8.0/Foo bare=[endpoint redacted] corp=[endpoint redacted] cluster=[endpoint redacted] net=[endpoint redacted] refused=/[endpoint redacted]",
+            "ip=[endpoint redacted] local=[endpoint redacted] domain=[endpoint redacted] private=[endpoint redacted] pl=[endpoint redacted] cc=[endpoint redacted] md=[endpoint redacted] source=script.pl:12 go=app.go:42 js=index.js:10 cs=Program.cs:12 highJs=index.js:1500 highPy=test_x.py:1500 lowPy=foo.bar.py:12 src=src/Codex.VisualStudio.Worker/Services bin=bin/Debug/net10.0/Foo bare=[endpoint redacted] corp=[endpoint redacted] cluster=[endpoint redacted] net=[endpoint redacted] refused=/[endpoint redacted]",
             exception.Message);
     }
 
