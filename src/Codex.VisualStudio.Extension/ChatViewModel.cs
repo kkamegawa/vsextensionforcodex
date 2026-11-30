@@ -462,9 +462,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (value is null)
             {
-                // WPF can write null synchronously while the bound ListBox items are rebuilt.
-                // Outside that rebuild, a null is an explicit request to clear the row selection.
-                if (!isRebuildingThreadRows)
+                // Remote UI can write null back asynchronously after a ListBox collection rebuild,
+                // after isRebuildingThreadRows has already been cleared. Preserve the selection
+                // while its row is still present; Reset explicitly clears it through
+                // ClearHistoryRowSelection.
+                if (!isRebuildingThreadRows
+                    && (selectedThread is null || FindThreadRow(selectedThread.Id) is null))
                 {
                     ClearHistoryRowSelection();
                 }
@@ -479,6 +482,15 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
             else
             {
+                if (selectedThread is not null && selectedThread.Archived != value.Thread.Archived)
+                {
+                    // The same conversation can be refreshed with a new archive state while it
+                    // remains selected. Update only that mutable state to preserve join/transcript state.
+                    selectedThread.Archived = value.Thread.Archived;
+                    OnPropertyChanged(nameof(ThreadArchiveActionText));
+                    RaiseCommandStates();
+                }
+
                 OnPropertyChanged(nameof(SelectedThreadRow));
             }
         }
@@ -5137,6 +5149,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private async Task ReloadThreadsAsync()
     {
+        if (settings.ExperimentalApiEnabled && !string.IsNullOrWhiteSpace(HistorySearchText))
+        {
+            // A refresh queued behind an in-flight list request must preserve the active
+            // experimental search instead of replacing its rows with unfiltered data.
+            await SearchHistoryAsync().ConfigureAwait(false);
+            return;
+        }
+
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         ThreadListRefreshOutcome outcome = await RefreshCompleteThreadListAsync(
             owner,

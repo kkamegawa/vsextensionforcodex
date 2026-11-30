@@ -3025,6 +3025,14 @@ public sealed partial class CodexSessionServiceTests
             Target = new ReviewTarget { Kind = ReviewTargetKind.UncommittedChanges },
         };
 
+    private static StartReviewRequest InlineReviewRequest(string threadId = "thread-1")
+        => new()
+        {
+            ThreadId = threadId,
+            Placement = ReviewPlacement.CurrentThread,
+            Target = new ReviewTarget { Kind = ReviewTargetKind.BaseBranch, Value = "main" },
+        };
+
     private static JsonElement ReviewThreadResponse(
         string threadId,
         string sandbox = "readOnly",
@@ -5354,6 +5362,311 @@ public sealed partial class CodexSessionServiceTests
 
         Assert.AreEqual("completed-review-turn", (await start).TurnId);
         Assert.IsNull(service.ActiveTurnId);
+    }
+
+    [TestMethod]
+    public async Task InlineReviewReservesThreadAgainstDeleteUntilItsTurnCompletes()
+    {
+        var reviewStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reviewResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) =>
+            {
+                if (method == "review/start")
+                {
+                    reviewStarted.TrySetResult();
+                    return reviewResponse.Task;
+                }
+
+                return Task.FromResult(method == "thread/turns/list"
+                    ? JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() })
+                    : JsonSerializer.SerializeToElement(new { }));
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        Task<StartReviewResult> review = service.StartReviewAsync(InlineReviewRequest(), CancellationToken.None);
+        await reviewStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await Assert.ThrowsExactlyAsync<ThreadMutationPreDispatchRejectedException>(() => service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-1", UserConfirmed = true },
+            CancellationToken.None));
+        Assert.AreEqual(0, connection.Requests.Count(item => item.Method is "thread/turns/list" or "thread/delete"));
+
+        reviewResponse.TrySetResult(JsonSerializer.SerializeToElement(new
+        {
+            reviewThreadId = "thread-1",
+            turn = new { id = "review-turn" },
+        }));
+        Assert.AreEqual("review-turn", (await review).TurnId);
+        await Assert.ThrowsExactlyAsync<ThreadMutationPreDispatchRejectedException>(() => service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-1", UserConfirmed = true },
+            CancellationToken.None));
+        Assert.AreEqual(0, connection.Requests.Count(item => item.Method == "thread/delete"));
+
+        await connection.EmitNotificationAsync(
+            "turn/completed",
+            new { threadId = "thread-1", turn = new { id = "review-turn", status = "completed" } });
+
+        ThreadMutationResult deletion = await service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-1", UserConfirmed = true },
+            CancellationToken.None);
+        Assert.IsTrue(deletion.Succeeded);
+        Assert.AreEqual(1, connection.Requests.Count(item => item.Method == "thread/delete"));
+    }
+
+    [TestMethod]
+    public async Task InlineReviewRemoteRejectionReleasesPendingMutationReservation()
+    {
+        int reviewAttempts = 0;
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) =>
+            {
+                if (method == "review/start" && Interlocked.Increment(ref reviewAttempts) == 1)
+                {
+                    return Task.FromException<JsonElement>(new JsonRpcRemoteException(-32000, "rejected"));
+                }
+
+                return Task.FromResult(method == "thread/turns/list"
+                    ? JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() })
+                    : JsonSerializer.SerializeToElement(new { reviewThreadId = "thread-1" }));
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        await Assert.ThrowsExactlyAsync<JsonRpcRemoteException>(() => service.StartReviewAsync(
+            InlineReviewRequest(),
+            CancellationToken.None));
+        StartReviewResult retry = await service.StartReviewAsync(InlineReviewRequest(), CancellationToken.None);
+        Assert.AreEqual("thread-1", retry.ReviewThreadId);
+
+        ThreadMutationResult deletion = await service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-1", UserConfirmed = true },
+            CancellationToken.None);
+        Assert.IsTrue(deletion.Succeeded);
+        Assert.AreEqual(1, connection.Requests.Count(item => item.Method == "thread/delete"));
+    }
+
+    [TestMethod]
+    public async Task InlineReviewUnknownOutcomeRemainsBusyUntilCompletionNotification()
+    {
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method == "review/start"
+                ? Task.FromException<JsonElement>(new IOException("connection lost"))
+                : Task.FromResult(method == "thread/turns/list"
+                    ? JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() })
+                    : JsonSerializer.SerializeToElement(new { })),
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        await Assert.ThrowsExactlyAsync<TurnStartOutcomeUnknownException>(() => service.StartReviewAsync(
+            InlineReviewRequest(),
+            CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<ThreadMutationPreDispatchRejectedException>(() => service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-1", UserConfirmed = true },
+            CancellationToken.None));
+        Assert.AreEqual(0, connection.Requests.Count(item => item.Method == "thread/delete"));
+
+        await connection.EmitNotificationAsync(
+            "turn/completed",
+            new { threadId = "thread-1", turn = new { id = "review-turn", status = "completed" } });
+
+        ThreadMutationResult deletion = await service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-1", UserConfirmed = true },
+            CancellationToken.None);
+        Assert.IsTrue(deletion.Succeeded);
+    }
+
+    [TestMethod]
+    public async Task OtherThreadTurnsRemainBusyByIdentityWithoutChangingActivePresentation()
+    {
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) => method switch
+            {
+                "turn/start" => JsonSerializer.SerializeToElement(new { turn = new { id = "active-turn" } }),
+                "thread/turns/list" => JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() }),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        await service.StartTurnAsync(
+            new StartTurnRequest { ThreadId = "thread-a", Text = "active" },
+            CancellationToken.None);
+
+        await connection.EmitNotificationAsync(
+            "turn/started",
+            new { threadId = "thread-b", turn = new { id = "older-turn", rootTurnId = "root-b" } });
+        await connection.EmitNotificationAsync(
+            "turn/started",
+            new { threadId = "thread-b", turn = new { id = "newer-turn", rootTurnId = "root-b" } });
+
+        Assert.AreEqual("thread-a", service.ActiveThreadId);
+        Assert.AreEqual("active-turn", service.ActiveTurnId);
+        await Assert.ThrowsExactlyAsync<ThreadMutationPreDispatchRejectedException>(() => service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-b", UserConfirmed = true },
+            CancellationToken.None));
+
+        await connection.EmitNotificationAsync(
+            "turn/completed",
+            new { threadId = "thread-b", turn = new { id = "older-turn", rootTurnId = "root-b", status = "completed" } });
+        await Assert.ThrowsExactlyAsync<ThreadMutationPreDispatchRejectedException>(() => service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-b", UserConfirmed = true },
+            CancellationToken.None));
+
+        await connection.EmitNotificationAsync(
+            "turn/completed",
+            new { threadId = "thread-b", turn = new { id = "newer-turn", rootTurnId = "root-b", status = "completed" } });
+        ThreadMutationResult deletion = await service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-b", UserConfirmed = true },
+            CancellationToken.None);
+
+        Assert.IsTrue(deletion.Succeeded);
+        Assert.AreEqual("thread-a", service.ActiveThreadId);
+        Assert.AreEqual("active-turn", service.ActiveTurnId);
+    }
+
+    [TestMethod]
+    public async Task InlineReviewDoesNotOverwriteAnotherThreadsPendingTurnStart()
+    {
+        var turnStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var turnResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reviewCalls = 0;
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) =>
+            {
+                if (method == "turn/start")
+                {
+                    turnStarted.TrySetResult();
+                    return turnResponse.Task;
+                }
+
+                if (method == "review/start")
+                {
+                    Interlocked.Increment(ref reviewCalls);
+                }
+
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        Task<string> turn = service.StartTurnAsync(
+            new StartTurnRequest { ThreadId = "thread-a", Text = "hello" },
+            CancellationToken.None);
+        await turnStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.StartReviewAsync(
+            InlineReviewRequest("thread-b"),
+            CancellationToken.None));
+        Assert.AreEqual(0, reviewCalls);
+
+        turnResponse.TrySetResult(JsonSerializer.SerializeToElement(new { turn = new { id = "turn-a" } }));
+        Assert.AreEqual("turn-a", await turn);
+        Assert.AreEqual("thread-a", service.ActiveThreadId);
+        Assert.AreEqual("turn-a", service.ActiveTurnId);
+    }
+
+    [TestMethod]
+    public async Task OtherThreadBusyStateClearsWhenCompletionHasNoIdentity()
+    {
+        var connection = new RecordingConnection();
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        await connection.EmitNotificationAsync(
+            "turn/started",
+            new { threadId = "thread-other", turn = new { id = "turn-one", rootTurnId = "root-one" } });
+        await connection.EmitNotificationAsync(
+            "turn/started",
+            new { threadId = "thread-other", turn = new { id = "turn-two", rootTurnId = "root-one" } });
+        await Assert.ThrowsExactlyAsync<ThreadMutationPreDispatchRejectedException>(() => service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-other", UserConfirmed = true },
+            CancellationToken.None));
+
+        await connection.EmitNotificationAsync("turn/completed", new { threadId = "thread-other" });
+
+        ThreadMutationResult deletion = await service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-other", UserConfirmed = true },
+            CancellationToken.None);
+        Assert.IsTrue(deletion.Succeeded);
+    }
+
+    [TestMethod]
+    public async Task OtherThreadBusyRootStateClearsWhenCompletionOmitsTurnId()
+    {
+        var connection = new RecordingConnection();
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        await connection.EmitNotificationAsync(
+            "turn/started",
+            new { threadId = "thread-other", turn = new { id = "turn-one", rootTurnId = "shared-root" } });
+        await connection.EmitNotificationAsync(
+            "turn/started",
+            new { threadId = "thread-other", turn = new { id = "turn-two", rootTurnId = "shared-root" } });
+        await Assert.ThrowsExactlyAsync<ThreadMutationPreDispatchRejectedException>(() => service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-other", UserConfirmed = true },
+            CancellationToken.None));
+
+        await connection.EmitNotificationAsync(
+            "turn/completed",
+            new { threadId = "thread-other", turn = new { rootTurnId = "shared-root", status = "completed" } });
+
+        ThreadMutationResult deletion = await service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-other", UserConfirmed = true },
+            CancellationToken.None);
+        Assert.IsTrue(deletion.Succeeded);
+    }
+
+    [TestMethod]
+    public async Task InlineReviewCancellationIsPreservedAndRetainsBusyStateUntilCompletion()
+    {
+        var reviewStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, token) => method == "review/start"
+                ? StartCancellableReviewAsync(reviewStarted, token)
+                : Task.FromResult(method == "thread/turns/list"
+                    ? JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() })
+                    : JsonSerializer.SerializeToElement(new { })),
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        Task<StartReviewResult> review = service.StartReviewAsync(InlineReviewRequest(), cancellation.Token);
+        await reviewStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => review);
+        await Assert.ThrowsExactlyAsync<ThreadMutationPreDispatchRejectedException>(() => service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-1", UserConfirmed = true },
+            CancellationToken.None));
+
+        await connection.EmitNotificationAsync("turn/completed", new { threadId = "thread-1" });
+        ThreadMutationResult deletion = await service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-1", UserConfirmed = true },
+            CancellationToken.None);
+        Assert.IsTrue(deletion.Succeeded);
+    }
+
+    private static async Task<JsonElement> StartCancellableReviewAsync(
+        TaskCompletionSource reviewStarted,
+        CancellationToken cancellationToken)
+    {
+        reviewStarted.TrySetResult();
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        return JsonSerializer.SerializeToElement(new { });
     }
 
     [TestMethod]

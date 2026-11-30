@@ -138,7 +138,7 @@ public sealed partial class ChatViewModel
                         retiredSearch = RetireHistorySearchAndAdvanceGenerationLocked();
                     }
                 }
-                retiredSearch?.Cancel();
+                CancelRetiredHistorySearch(retiredSearch);
                 nextCursor = null;
                 RaiseCommandStates();
                 applied = true;
@@ -208,6 +208,18 @@ public sealed partial class ChatViewModel
         }
     }
 
+    private static void CancelRetiredHistorySearch(CancellationTokenSource? retiredSearch)
+    {
+        try
+        {
+            retiredSearch?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // A search can finish and dispose its source after retirement but before cancellation.
+        }
+    }
+
     private void ResetThreadListScope()
     {
         threadListScopes = null;
@@ -222,7 +234,7 @@ public sealed partial class ChatViewModel
                 retiredSearch = RetireHistorySearchAndAdvanceGenerationLocked();
             }
         }
-        retiredSearch?.Cancel();
+        CancelRetiredHistorySearch(retiredSearch);
         Volatile.Write(ref threadListReloadPending, 0);
         ThreadListScopes.Clear();
         ThreadListScopes.Add(new ThreadListScopeOption(AllConversationsScopeId, IsJapaneseUi ? "すべて" : "All"));

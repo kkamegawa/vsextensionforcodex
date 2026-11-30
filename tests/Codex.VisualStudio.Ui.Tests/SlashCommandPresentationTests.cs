@@ -235,6 +235,7 @@ public sealed class SlashCommandPresentationTests
     public void Xaml_HistoryPanelStaysInTheToolWindowAndGivesTheListTheFlexibleArea()
     {
         XDocument document = LoadXaml();
+        XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
         XElement resetButton = document
             .Descendants(Presentation + "Button")
             .Single(element => element.Attribute("Command")?.Value == "{Binding ResetHistoryViewCommand}");
@@ -250,6 +251,10 @@ public sealed class SlashCommandPresentationTests
         XElement loadMoreHistory = historyPanel.Descendants(Presentation + "Button")
             .Single(element => element.Attribute("Command")?.Value == "{Binding LoadMoreCommand}");
         XElement details = historyPanel.Descendants(Presentation + "Expander").Single();
+        XElement historyGrid = historyPanel.Descendants(Presentation + "Grid")
+            .Single(element => element.Attribute(xaml + "Name")?.Value == "HistoryPanelGrid");
+        XElement[] historyRows = historyGrid.Element(Presentation + "Grid.RowDefinitions")!
+            .Elements(Presentation + "RowDefinition").ToArray();
 
         Assert.AreEqual("1", historyPanel.Attribute("Grid.Row")?.Value,
             "History must overlay the flexible transcript viewport inside the tool window.");
@@ -276,8 +281,23 @@ public sealed class SlashCommandPresentationTests
             "The details expander must use the Visual Studio themed header and glyph.");
         Assert.AreEqual("Visible", details.Attribute("Visibility")?.Value,
             "The expander style must not inherit its command-output-only collapsed default.");
-        Assert.AreEqual("320", details.Attribute("MaxHeight")?.Value,
-            "The details region must stay bounded so the tool-window panel can allocate space to the history list.");
+        Assert.AreEqual("2*", historyRows[2].Attribute("Height")?.Value,
+            "The virtualized history list receives twice the expanded details region's flexible space.");
+        Assert.AreEqual("Auto", historyRows[3].Attribute("Height")?.Value,
+            "Pagination keeps a compact row independent of the flexible list and details regions.");
+        XElement detailsRowStyle = historyRows[4].Element(Presentation + "RowDefinition.Style")!.Element(Presentation + "Style")!;
+        Assert.AreEqual("Auto", detailsRowStyle.Elements(Presentation + "Setter")
+            .Single(setter => setter.Attribute("Property")?.Value == "Height")
+            .Attribute("Value")?.Value,
+            "Collapsed details should consume only their header height.");
+        XElement detailsExpandedTrigger = detailsRowStyle.Descendants(Presentation + "DataTrigger").Single();
+        Assert.AreEqual("{Binding DataContext.IsHistoryDetailsExpanded, ElementName=HistoryPanelGrid}",
+            detailsExpandedTrigger.Attribute("Binding")?.Value);
+        Assert.AreEqual("True", detailsExpandedTrigger.Attribute("Value")?.Value);
+        Assert.AreEqual("*", detailsExpandedTrigger.Element(Presentation + "Setter")?.Attribute("Value")?.Value,
+            "Expanded details share flexible space with the history list without a measure feedback loop.");
+        Assert.IsNull(details.Attribute("MaxHeight"),
+            "The details row is allocated proportionally instead of using a fixed expander height.");
         Assert.AreEqual("280", details
             .Descendants(Presentation + "ScrollViewer")
             .Single()
@@ -292,7 +312,6 @@ public sealed class SlashCommandPresentationTests
         Assert.AreEqual("120", headerScrollViewer.Attribute("MaxHeight")?.Value,
             "History filters and status must scroll within a bounded header on short tool-window viewports.");
 
-        XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
         XElement historySearch = historyPanel.Descendants(Presentation + "TextBox")
             .Single(element => element.Attribute(xaml + "Name")?.Value == "HistorySearchInput");
         Assert.AreEqual("{Binding HistorySearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}",

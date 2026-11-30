@@ -1926,13 +1926,24 @@
             <Border.InputBindings>
               <KeyBinding Key="Escape" Command="{Binding CloseHistoryCommand}" />
             </Border.InputBindings>
-            <Grid Margin="8">
+            <Grid x:Name="HistoryPanelGrid" Margin="8">
               <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
-                <RowDefinition Height="*" />
+                <RowDefinition Height="2*" />
                 <RowDefinition Height="Auto" />
-                <RowDefinition Height="Auto" />
+                <RowDefinition>
+                  <RowDefinition.Style>
+                    <Style TargetType="RowDefinition">
+                      <Setter Property="Height" Value="Auto" />
+                      <Style.Triggers>
+                        <DataTrigger Binding="{Binding DataContext.IsHistoryDetailsExpanded, ElementName=HistoryPanelGrid}" Value="True">
+                          <Setter Property="Height" Value="*" />
+                        </DataTrigger>
+                      </Style.Triggers>
+                    </Style>
+                  </RowDefinition.Style>
+                </RowDefinition>
               </Grid.RowDefinitions>
               <ScrollViewer Grid.Row="0" MaxHeight="120"
                             VerticalScrollBarVisibility="Auto"
@@ -2081,7 +2092,7 @@
                       Command="{Binding LoadMoreCommand}"
                       Style="{StaticResource SmallRoundButtonStyle}"
                       AutomationProperties.Name="Load more conversations" />
-              <Expander Grid.Row="4" Margin="0,6,0,0" MaxHeight="320"
+              <Expander Grid.Row="4" Margin="0,6,0,0"
                         Style="{StaticResource CommandOutputExpanderStyle}" Visibility="Visible"
                         IsExpanded="{Binding IsHistoryDetailsExpanded, Mode=TwoWay}"
                         Header="{Binding HistoryDetailsHeaderText}"

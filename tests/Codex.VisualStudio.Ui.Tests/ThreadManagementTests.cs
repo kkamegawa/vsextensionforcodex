@@ -64,6 +64,31 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task SelectedThreadRow_RefreshesSameIdArchiveStateWithoutReplacingConversation()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-archive-refresh", 1, 1));
+
+        var selected = new ThreadSummary { Id = "thread-archive-refresh", Archived = false };
+        vm.Threads.Add(selected);
+        vm.SelectedThread = selected;
+        string archiveText = vm.ThreadArchiveActionText;
+
+        var refreshed = new ThreadSummary { Id = selected.Id, Archived = true };
+        vm.Threads.Clear();
+        vm.Threads.Add(refreshed);
+        vm.SelectedThreadRow = vm.ThreadRows.Single();
+
+        Assert.AreSame(selected, vm.SelectedThread,
+            "Refreshing an already-selected row must not reset the open transcript or join state.");
+        Assert.IsTrue(vm.SelectedThread!.Archived);
+        Assert.AreNotEqual(archiveText, vm.ThreadArchiveActionText);
+        Assert.IsTrue(vm.ThreadArchiveActionText.Contains("Unarchive", StringComparison.Ordinal)
+            || vm.ThreadArchiveActionText.Contains("アーカイブ解除", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public async Task ArchiveAndUnarchiveFailuresRemainVisibleWithoutChangingSelection()
     {
         var bridge = new FakeWorkerBridge
@@ -1094,6 +1119,81 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task PendingThreadListRefresh_ReplaysExperimentalSearchInsteadOfUnfilteredList()
+    {
+        var firstListStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstList = new TaskCompletionSource<ThreadPage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstSearchStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstSearch = new TaskCompletionSource<ThreadSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var searchRequests = new System.Collections.Concurrent.ConcurrentQueue<ThreadSearchRequest>();
+        int listCalls = 0;
+        int searchCalls = 0;
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(
+            bridge,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }));
+        await bridge.PublishStateAsync(OwnerStatus("history-pending-search-refresh", 1, 1));
+        int initialListCalls = bridge.ListThreadsCallCount;
+        bridge.ListThreadsRequestHandler = async (_, _) =>
+        {
+            if (Interlocked.Increment(ref listCalls) == 1)
+            {
+                firstListStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+                return await releaseFirstList.Task;
+#pragma warning restore VSTHRD003
+            }
+
+            return new ThreadPage { Threads = [new ThreadSummary { Id = "stale-list-row" }] };
+        };
+        bridge.SearchThreadsHandler = async (request, cancellationToken) =>
+        {
+            searchRequests.Enqueue(request);
+            if (Interlocked.Increment(ref searchCalls) == 1)
+            {
+                firstSearchStarted.TrySetResult();
+#pragma warning disable VSTHRD003
+                return await releaseFirstSearch.Task.WaitAsync(cancellationToken);
+#pragma warning restore VSTHRD003
+            }
+
+            return new ThreadSearchResult
+            {
+                Results = [new ThreadSearchHit
+                {
+                    Thread = new ThreadSummary { Id = "search-result" },
+                    Snippet = "needle result",
+                }],
+            };
+        };
+        vm.HistorySearchText = "needle";
+
+        Task activeList = InvokeThreadListMethodAsync(vm, "LoadMoreAsync");
+        await firstListStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Task activeSearch = vm.SearchHistoryAsync();
+        await firstSearchStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        MethodInfo queueMethod = typeof(ChatViewModel).GetMethod("QueueThreadListRefreshIfBusy", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        bool queued = (bool)queueMethod.Invoke(vm, [CaptureOwnerSnapshot(vm)])!;
+        Assert.IsTrue(queued, "The refresh must be queued behind the active page request.");
+
+        releaseFirstList.TrySetResult(new ThreadPage { Threads = [new ThreadSummary { Id = "older-list-page" }] });
+#pragma warning disable VSTHRD003
+        await activeList.WaitAsync(TimeSpan.FromSeconds(10));
+        await activeSearch.WaitAsync(TimeSpan.FromSeconds(10));
+#pragma warning restore VSTHRD003
+
+        Assert.AreEqual(2, searchRequests.Count,
+            "Draining the queued refresh must rerun the current experimental search.");
+        Assert.IsTrue(searchRequests.All(request => request.SearchTerm == "needle"));
+        Assert.AreEqual(initialListCalls + 1, bridge.ListThreadsCallCount,
+            "The queued refresh must not issue another unfiltered thread/list request.");
+        Assert.IsTrue(vm.ThreadRows.Any(row => row.Id == "search-result"));
+        Assert.IsFalse(vm.ThreadRows.Any(row => row.Id is "stale-list-row" or "older-list-page"));
+    }
+
+    [TestMethod]
     public async Task ThreadSearchPagesPastFilteredHitsAndUsesArchivedView()
     {
         var requests = new List<ThreadSearchRequest>();
@@ -1780,12 +1880,14 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public void SelectedThreadRow_IgnoresBindingNullDuringListRebuild()
+    public async Task SelectedThreadRow_IgnoresBindingNullDuringListRebuild()
     {
+        var bridge = new FakeWorkerBridge();
         using var vm = new ChatViewModel(
-            new FakeWorkerBridge(),
+            bridge,
             autoConnect: false,
             settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("history-selection-reset", 1, 1));
         var activeThread = new ThreadSummary { Id = "active-history", Preview = "Active conversation" };
         vm.SelectedThread = activeThread;
         vm.Threads.Add(activeThread);
@@ -1810,8 +1912,30 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(vm.ThreadRows.Contains(selectedRow));
 
         vm.SelectedThreadRow = null;
-        Assert.IsNull(vm.SelectedThreadRow, "An explicit null selection outside a rebuild must clear the history row selection.");
-        Assert.AreSame(activeThread, vm.SelectedThread, "Clearing the history row selection must keep the active conversation open.");
+        Assert.AreSame(selectedRow, vm.SelectedThreadRow,
+            "Remote UI can deliver a delayed null after the rebuild callback; preserve the row while it remains loaded.");
+
+        await RunCommandAsync(vm.ResetHistoryViewCommand);
+        Assert.IsNull(vm.SelectedThreadRow, "Reset explicitly clears the history row selection.");
+        Assert.AreSame(activeThread, vm.SelectedThread, "Resetting history selection must keep the active conversation open.");
+    }
+
+    [TestMethod]
+    public void ResetThreadListScope_ContinuesWhenRetiredSearchWasAlreadyDisposed()
+    {
+        using var vm = new ChatViewModel(
+            new FakeWorkerBridge(),
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        var disposedSearch = new CancellationTokenSource();
+        disposedSearch.Dispose();
+        typeof(ChatViewModel).GetField("historySearchCancellation", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(vm, disposedSearch);
+
+        typeof(ChatViewModel).GetMethod("ResetThreadListScope", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(vm, null);
+
+        Assert.AreEqual(ChatViewModel.AllConversationsScopeId, vm.SelectedThreadListScopeId);
     }
 
     [TestMethod]
