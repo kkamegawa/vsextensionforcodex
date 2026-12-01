@@ -12,6 +12,7 @@ Tracking: [parent Issue #350](https://github.com/kkamegawa/vsextensionforcodex/i
 - [x] Omit the provider override for new-conversation model lists and thread starts; keep saved conversations scoped to their stored provider and use the configured provider for Gateway OAuth.
 - [x] Update the 0.169/0.171 design documents and regression coverage in English and Japanese.
 - [x] Release solution build completed with zero warnings and errors. Debug and Release UI suites each passed 795 tests with 3 environment-dependent symlink tests skipped and no failures.
+- [x] The Copilot review finding was fixed: unscoped model-list failures now propagate instead of becoming empty successes. The session-level regression test and the existing-model-retention UI test pass. Release Core tests passed 866 with 5 environment-dependent symlink tests skipped and no failures.
 - [x] Visual Studio 18.13 Experimental Instance acceptance: user-provided screenshots show the provider selector/default action removed, the conversation provider displayed read-only, a completed session, and the history view.
 - [x] Live `config.toml` provider switching/reload is implemented but untested because the user cannot switch providers in this environment; the owner accepts this verification gap and Issue #353 is closed.
 

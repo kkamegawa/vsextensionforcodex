@@ -10,5 +10,6 @@
 - [x] 新規会話のmodel一覧取得とthread開始ではprovider上書きを省略。保存済み会話は保存providerを使い、Gateway OAuthには設定済みproviderを使う。
 - [x] 0.169/0.171の設計文書と回帰テストを英語・日本語で更新。
 - [x] Releaseソリューションビルドは警告0・エラー0。Debug/ReleaseのUIテストはそれぞれ795件成功、環境依存のsymlinkテスト3件をスキップ、失敗0件。
+- [x] Copilotレビュー指摘を修正: provider指定なしのmodel一覧取得失敗を空成功に変換せず伝播。session層の回帰テストと既存model保持のUIテストが成功。Release Coreテストは866件成功、環境依存のsymlinkテスト5件をスキップ、失敗0件。
 - [x] Visual Studio 18.13 Experimental Instanceの受け入れ確認: ユーザー提供のスクリーンショットでprovider選択と既定変更操作がなくなり、会話のproviderが読み取り専用で表示されること、セッション完走、履歴表示を確認。
 - [x] `config.toml`のprovider切り替え・再読込は実装済みだが、この環境ではユーザーがproviderを切り替えられないため未テスト。オーナーがこの未検証状態を了承し、Issue #353を完了扱いでクローズ。

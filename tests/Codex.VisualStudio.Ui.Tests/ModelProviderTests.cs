@@ -893,6 +893,7 @@ public sealed partial class ViewModelTests
         CollectionAssert.AreEqual(OpenAiModelIds, vm.Models.ToArray());
         Assert.AreEqual("openai-model", vm.SelectedModel);
         Assert.AreEqual(LocalizedStrings.Get("Provider.ModelsUnavailable"), vm.ModelProviderStatusText);
+        Assert.IsNull(bridge.LastListModelsRequest?.ModelProviderId, "The configured default model list request remains unscoped when it fails.");
     }
 
     [TestMethod]
