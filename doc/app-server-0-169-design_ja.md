@@ -8,7 +8,7 @@
 
 ## 目的
 
-Visual Studio 2026 と .NET 10 のプラットフォーム上で Codex App Server 0.167.0 から 0.169.0 に対応し、これらのリリースから 4 群の機能を取り込みます。モデルプロバイダー切り替え、承認 UI の強化、スレッド管理、診断・状態表示です。
+Visual Studio 2026 と .NET 10 のプラットフォーム上で Codex App Server 0.167.0 から 0.169.0 に対応し、これらのリリースから 4 群の機能を取り込みます。設定済み model provider の動作、承認 UI の強化、スレッド管理、診断・状態表示です。
 
 決定事項は [ADR-022](adr/ADR-022-visual-studio-2026-dotnet-10_ja.md)、[ADR-023](adr/ADR-023-codex-cli-0-167-minimum_ja.md)、および 2026-11-16 付の ADR-011 追補に記録します。一次情報は上流リリース `rust-v0.167.0` から `rust-v0.169.0` と、固定した実行ファイルから生成した stable と experimental のスキーマです。
 
@@ -45,7 +45,7 @@ Visual Studio 2026 と .NET 10 のプラットフォーム上で Codex App Serve
 | `Unsupported` | 不明、不正、`0.0.0`、または 0.167.0 未満 | `initialize` の後、`initialized` の前に接続を拒否します |
 | `Baseline` | 0.167.0 以降 | 既存の全機能、スレッド管理、セクション表示、承認 UI の強化、MCP 診断、終端エラーのメッセージ |
 | `Tier168` | 0.168.0 以降 | アシスタントのトークン数 |
-| `Tier169` | 0.169.0 以降 | モデルプロバイダー切り替え、アカウントのセキュリティリマインダー、`inferenceHookDenied` |
+| `Tier169` | 0.169.0 以降 | 設定済み model provider の動作、アカウントのセキュリティリマインダー、`inferenceHookDenied` |
 
 `GetFeatureTier` は各ティアの導入バージョンと比較し、ターゲットバージョンとは比較しません。ターゲットより新しいバージョンは `Tier169` になります。比較は Semantic Versioning の優先順位に従います。ビルドメタデータは無視し、プレリリースはそのリリースより下に並ぶため、`0.167.0-alpha.1` は `Unsupported` です。experimental の機能には、ティアと、交渉済みの `experimentalApi` 機能の両方が必要です。experimental API は既定で無効のままです。
 
@@ -110,10 +110,11 @@ Worker はペイロードを JSON 要素として読み取るため、Worker が
 | `mcpServer/elicitation/request` の `_meta` | `McpElicitationFormParser` | 4 章のとおり `tool_name` と `tool_annotations` を読み取ります |
 | `item/completed` の `contentTokenCount` | `CodexSessionService.DispatchNotificationAsync` | `Tier168` で `agentMessage` 項目について読み取ります |
 | ライブと再生されたターンの `codexErrorInfo` にある `inferenceHookDenied`、`sessionBudgetExceeded` | `CodexSessionService.ReadTurnErrorReason` とライブ／再生ターンリーダー | 認識し、ペイロードのテキストを秘匿化して安全な固定説明を表示します。ターンは自動で再送しません |
-| `model/list` の `modelProvider` | `CodexSessionService.ListModelsAsync` | 既定以外のプロバイダーを選んだとき、`Tier169` で送ります |
-| `thread/start` の `modelProvider` | `CodexSessionService.StartThreadAsync` | 新しい会話のプロバイダーを選んだとき、`Tier169` で送ります |
+| `model/list` の `modelProvider` | `CodexSessionService.ListModelsAsync` | 新しい会話では省略して app-server の有効な Codex 設定に従い、保存済みの会話では保存された provider を `Tier169` で送ります |
+| `thread/start` の `modelProvider` | `CodexSessionService.StartThreadAsync` | 新しい会話では省略して app-server の有効な Codex 設定に従います |
+| `thread/resume` の `modelProvider` | `CodexSessionService.ResumeThreadAsync` | RPCには送らず、app-serverが保存済みproviderで会話を再開します。拡張は会話参加時のGateway OAuth事前確認に保存providerを使います |
 | `account/read` の `userId` | `CodexSessionService.ReadAccountStatus` | セキュリティリマインダーの照合のため、`Tier169` で読み取ります |
-| `account/gatewayOAuth/read`、`account/gatewayOAuth/login` の `modelProvider` | ゲートウェイ OAuth の操作 | 選んだプロバイダーについて `Tier169` で送ります。`deviceAuth` は送らないため、`prompt` は `null` のままで、読み取りません |
+| `account/gatewayOAuth/read`、`account/gatewayOAuth/login` の `modelProvider` | ゲートウェイ OAuth の操作 | 有効な設定の既定 provider または保存済み provider を指定して `Tier169` で送ります。`deviceAuth` は送らないため、`prompt` は `null` のままで、読み取りません |
 | `account/gatewayOAuth/changed` の `loginId` | ゲートウェイ OAuth の通知ハンドラー | 読み取りません。完了は `providerId` で照合します |
 | `thread/section/changed` | 新しい通知ハンドラー | 一覧にある会話のセクションを更新します |
 | `ThreadItem` の `agentMessage.moderation` | 型付き項目のリーダー | 読み取りません。拡張機能は `AgentMessageDisplay` のアクションを適用しません |
@@ -135,16 +136,16 @@ Worker はペイロードを JSON 要素として読み取るため、Worker が
 
 各群は、既存の要求ヘルパー、通知ディスパッチ、Worker 契約レコード、表示クラスを再利用します。動的な文字列は `SafeMarkdownService`、ログは `ISecretRedactor`、破壊的な操作は `IApprovalPolicyEngine` を通します。各群で、これらの経路を迂回できないことを示すテストを追加します。
 
-### 4.1 モデルプロバイダー切り替え
+### 4.1 設定済み model provider の動作
 
 **利用条件:** `Tier169`、stable サーフェス。
 
-- **プロトコル:** `modelProvider/list` は `data`(`id`、`name`、`baseUrl`、`canEdit`、`settings` を持つ `ModelProviderSummary`)、`defaultProviderId`、`canChangeDefault` を返します。`modelProvider` を指定した `model/list` は、そのプロバイダーのモデルを返します。`modelProvider` を指定した `thread/start` は、そのプロバイダーで会話を開始します。
-- **情報構造:** モデルピッカーの上にプロバイダー選択を置きます。各プロバイダーの `name` を表示し、既定のものに印を付け、`baseUrl` は `null` でないときだけ 2 行目に表示します。プロバイダーの種類は `settings.type` から求め、ラベル(OpenAI、カスタムゲートウェイ、Amazon Bedrock、Google Cloud)で表示します。プロバイダーを選ぶとそのモデル一覧を読み直し、入力欄は使える状態のままです。既存の会話のプロバイダーは `Thread.modelProvider` から読み取り専用で表示します。切り替えは新しい会話にだけ適用します。
-- **既定のプロバイダー:** `canChangeDefault` が `true` のとき、選択欄に「新しい会話の既定にする」を表示します。`keyPath: "model_provider"`、`value` にプロバイダーの `id`、`mergeStrategy: "replace"` で `config/value/write` を送り、その後 `modelProvider/list` を読み直します。`canChangeDefault` が `false` のときは操作を表示せず、サーバーの設定で既定が固定されていることを説明します。書き込みに失敗した場合は以前の既定を保ち、エラーを表示します。書き込みは再試行しません。
-- **ゲートウェイのサインイン:** プロバイダーを選んだ後、`modelProvider` を指定した `account/gatewayOAuth/read` で、ゲートウェイ OAuth が `required` かどうかと `status` を取得します。サインインが必要な場合は、既存のゲートウェイのサインイン経路で `modelProvider` を指定して `account/gatewayOAuth/login` を実行します。認可 URL は安全なブラウザー経路でだけ開きます。
-- **エラー:** JSON-RPC エラーの `data.type` の値 `modelProviderNotConfigured`、`modelProviderPolicyConflict`、`modelProviderMismatch` を、`thread/start`、`thread/resume`、`model/list` で読み取ります。それぞれ、Codex の設定でプロバイダーを構成する、組織のポリシーが許可するプロバイダーを選ぶ、保存されたプロバイダーで会話を開く、という案内を表示します。不明な値は秘匿化したサーバーのメッセージを表示します。
-- **取り込まないもの:** `modelProvider/config/write`。プロバイダーの作成・編集と、ゲートウェイ、Bedrock、Google Cloud の設定は、Codex CLI と設定ファイルで行います。
+- **プロトコル:** `modelProvider/list` は `data`（`id`、`name`、`baseUrl`、`canEdit`、`settings` を持つ `ModelProviderSummary`）、`defaultProviderId`、`canChangeDefault` を返します。新しい会話では `model/list` と `thread/start` の `modelProvider` を省略し、app-server が読み込んだ Codex 設定に従います。保存済みの会話では、保存された provider を `model/list` に指定します。`thread/resume` には provider の上書きを含めず、app-server が保存済みproviderで再開します。拡張は会話参加時のGateway OAuth事前確認に保存providerを使います。
+- **Composer:** モデルピッカーは残し、provider 選択欄と既定 provider の変更操作を削除します。保存済みの会話では `Thread.modelProvider` の provider を読み取り専用で表示します。provider カタログの既定値は Gateway OAuth とエラー案内のために内部で使います。app-serverのowner/connectionが変わったときにカタログを更新します。拡張自身は`config.toml`を読み取らず、監視もしません。
+- **設定:** 新しい会話ではapp-serverの有効設定が正になります。通常のユーザー設定ではCodex `config.toml`の`model_provider`が既定値ですが、managed設定や起動時上書きが優先される場合があります。拡張は`config.toml`を読み書きせず、監視もしません。新しい要求はapp-serverが読み込んだ設定を使います。外部で設定を変更した後、新しい会話とproviderカタログで更新値を確実に使うには、ローカルCodex app-serverを再起動します。拡張を再接続するとカタログは更新されますが、app-serverがファイルを再読込する保証にはなりません。
+- **ゲートウェイのサインイン:** `account/gatewayOAuth/read` と `account/gatewayOAuth/login` では、有効な設定の既定 provider または保存済み provider を `modelProvider` に指定します。認可 URL は安全なブラウザー経路でだけ開きます。
+- **エラー:** JSON-RPC エラーの `data.type` の値 `modelProviderNotConfigured`、`modelProviderPolicyConflict`、`modelProviderMismatch` を、`thread/start`、`thread/resume`、`model/list` で読み取ります。それぞれ、Codex 設定で provider を構成する、組織のポリシーに従う、保存済み provider で会話を開く案内を表示します。不明な値は秘匿化したサーバーのメッセージを表示します。
+- **取り込まないもの:** `modelProvider/config/write`。provider、ゲートウェイ、Bedrock、Google Cloud の作成・編集は Codex の設定ファイルで行います。
 
 ### 4.2 承認 UI の強化
 
@@ -189,7 +190,7 @@ Worker はペイロードを JSON 要素として読み取るため、Worker が
 
 Worker 契約は次の未使用のバージョンにし、次を追加します。
 
-- プロバイダー一覧、モデル一覧と新しい会話のプロバイダー指定、既定のプロバイダーの書き込み。
+- プロバイダーカタログ、有効な設定を既定とするモデル一覧・新しい会話、保存済み会話の provider 指定、Gateway OAuth。
 - コマンド承認の種類と、MCP のツール名・annotation のヒント。
 - アーカイブ、アーカイブ解除、削除、巻き戻し、検索、セクション一覧、セクション変更のレコード。
 - MCP の起動エラーのテキスト、トークン数、新しいエラー理由、セキュリティ通知。

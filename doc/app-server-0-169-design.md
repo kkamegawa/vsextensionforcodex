@@ -8,7 +8,7 @@ Tracking: [Issue #268](https://github.com/kkamegawa/vsextensionforcodex/issues/2
 
 ## Purpose
 
-Support Codex App Server 0.167.0 through 0.169.0 on the Visual Studio 2026 and .NET 10 platform, and add four groups of features from those releases: model provider switching, approval UI improvements, thread management, and diagnostics and status display.
+Support Codex App Server 0.167.0 through 0.169.0 on the Visual Studio 2026 and .NET 10 platform, and add four groups of features from those releases: configured model provider behavior, approval UI improvements, thread management, and diagnostics and status display.
 
 Decisions are recorded in [ADR-022](adr/ADR-022-visual-studio-2026-dotnet-10.md), [ADR-023](adr/ADR-023-codex-cli-0-167-minimum.md), and the ADR-011 amendment of 2026-11-16. Primary sources are the upstream releases `rust-v0.167.0` through `rust-v0.169.0` and the stable and experimental schemas generated from the pinned executables.
 
@@ -45,7 +45,7 @@ Only the latest patch release of each minor series is pinned and verified. Every
 | `Unsupported` | Unknown, invalid, `0.0.0`, or below 0.167.0 | The connection is rejected after `initialize` and before `initialized` |
 | `Baseline` | 0.167.0 or later | Every existing feature, thread management, section display, approval UI improvements, MCP diagnostics, terminal error messages |
 | `Tier168` | 0.168.0 or later | Assistant token counts |
-| `Tier169` | 0.169.0 or later | Model provider switching, account security reminder, `inferenceHookDenied` |
+| `Tier169` | 0.169.0 or later | Configured model provider behavior, account security reminder, `inferenceHookDenied` |
 
 `GetFeatureTier` compares with each tier's introduction version and never with the target version. A version newer than the target uses `Tier169`. The comparison uses Semantic Versioning precedence: build metadata is ignored and a prerelease sorts below its release, so `0.167.0-alpha.1` is `Unsupported`. An experimental feature requires both its tier and the negotiated `experimentalApi` capability. The experimental API stays disabled by default.
 
@@ -110,10 +110,11 @@ The Worker reads payloads as JSON elements, so each changed shape that the Worke
 | `mcpServer/elicitation/request` `_meta` | `McpElicitationFormParser` | Read `tool_name` and `tool_annotations` as described in section 4 |
 | `item/completed` `contentTokenCount` | `CodexSessionService.DispatchNotificationAsync` | Read on `Tier168` for `agentMessage` items |
 | `codexErrorInfo` `inferenceHookDenied`, `sessionBudgetExceeded` in live and replayed turns | `CodexSessionService.ReadTurnErrorReason` and live/replay turn readers | Recognized; raw payload text is redacted and display uses a safe static description; the turn is never resent automatically |
-| `model/list` `modelProvider` | `CodexSessionService.ListModelsAsync` | Sent on `Tier169` when a provider other than the default is selected |
-| `thread/start` `modelProvider` | `CodexSessionService.StartThreadAsync` | Sent on `Tier169` when a provider is selected for the new conversation |
+| `model/list` `modelProvider` | `CodexSessionService.ListModelsAsync` | Omitted for new conversations so the app-server uses its effective Codex configuration; sent for a saved conversation with its stored provider on `Tier169` |
+| `thread/start` `modelProvider` | `CodexSessionService.StartThreadAsync` | Omitted for new conversations so the app-server uses its effective Codex configuration |
+| `thread/resume` `modelProvider` | `CodexSessionService.ResumeThreadAsync` | Not sent on the wire; the app-server resumes the saved thread with its stored provider. The extension uses that provider for Gateway OAuth preflight when joining the conversation |
 | `account/read` `userId` | `CodexSessionService.ReadAccountStatus` | Read on `Tier169` to bind the security reminder |
-| `account/gatewayOAuth/read`, `account/gatewayOAuth/login` `modelProvider` | Gateway OAuth operations | Sent on `Tier169` for the selected provider. `deviceAuth` is not sent, so `prompt` stays `null` and is ignored |
+| `account/gatewayOAuth/read`, `account/gatewayOAuth/login` `modelProvider` | Gateway OAuth operations | Sent on `Tier169` for the effective configured provider or the saved conversation provider. `deviceAuth` is not sent, so `prompt` stays `null` and is ignored |
 | `account/gatewayOAuth/changed` `loginId` | Gateway OAuth notification handler | Ignored; completion is matched by `providerId` |
 | `thread/section/changed` | New notification handler | Updates the section of a listed thread |
 | `ThreadItem` `agentMessage.moderation` | Typed item reader | Ignored; the extension does not apply `AgentMessageDisplay` actions |
@@ -135,16 +136,16 @@ The Worker reads payloads as JSON elements, so each changed shape that the Worke
 
 Each group reuses the existing request helpers, notification dispatch, Worker contract records, and display classes. Dynamic strings pass through `SafeMarkdownService`, log text through `ISecretRedactor`, and destructive operations through `IApprovalPolicyEngine`. Each group adds tests showing that these paths cannot be bypassed.
 
-### 4.1 Model provider switching
+### 4.1 Configured model provider behavior
 
 **Availability:** `Tier169`, stable surface.
 
-- **Protocol:** `modelProvider/list` returns `data` (`ModelProviderSummary` with `id`, `name`, `baseUrl`, `canEdit`, `settings`), `defaultProviderId`, and `canChangeDefault`. `model/list` with `modelProvider` lists the models for that provider. `thread/start` with `modelProvider` starts a conversation on that provider.
-- **Information structure:** the model picker gains a provider selector above it. The selector shows each provider's `name`, marks the default, and shows `baseUrl` only as a secondary line when it is not `null`. The provider type comes from `settings.type` and appears as a label (OpenAI, custom gateway, Amazon Bedrock, Google Cloud). Selecting a provider reloads the model list for it and keeps the composer usable. The provider of an existing conversation is shown read-only from `Thread.modelProvider`; switching applies to new conversations only.
-- **Default provider:** when `canChangeDefault` is `true`, the selector offers Set as default for new conversations. It writes `config/value/write` with `keyPath: "model_provider"`, `value` set to the provider `id`, and `mergeStrategy: "replace"`, then reads `modelProvider/list` again. When `canChangeDefault` is `false`, the action is hidden and the selector explains that the server configuration fixes the default. A write failure keeps the previous default and shows the error. The write is not retried.
-- **Gateway sign-in:** after a provider is selected, `account/gatewayOAuth/read` with `modelProvider` reports whether gateway OAuth is `required` and its `status`. When sign-in is needed, the existing gateway sign-in path runs `account/gatewayOAuth/login` with `modelProvider`. The authorization URL opens only through the safe browser path.
-- **Errors:** JSON-RPC error `data.type` values `modelProviderNotConfigured`, `modelProviderPolicyConflict`, and `modelProviderMismatch` are read on `thread/start`, `thread/resume`, and `model/list`. Each shows guidance: configure the provider in the Codex configuration, choose a provider allowed by the organization policy, or open the conversation with its saved provider. An unknown value shows the redacted server message.
-- **Not adopted:** `modelProvider/config/write`. Creating or editing providers, gateway, Bedrock, and Google Cloud settings stays in the Codex CLI and configuration files.
+- **Protocol:** `modelProvider/list` returns `data` (`ModelProviderSummary` with `id`, `name`, `baseUrl`, `canEdit`, and `settings`), `defaultProviderId`, and `canChangeDefault`. For a new conversation, omit `modelProvider` from `model/list` and `thread/start`; the app-server uses its loaded Codex configuration. For a saved conversation, send its stored provider on `model/list`; `thread/resume` has no provider override and the app-server resumes the thread with its stored provider. The extension uses that saved provider for Gateway OAuth preflight when joining the conversation.
+- **Composer:** Keep the model picker and remove the provider selector and default-provider action. Show a saved conversation's provider as read-only from `Thread.modelProvider`. The provider catalog supplies the configured default internally for Gateway OAuth and provider guidance. The extension refreshes this catalog when its app-server owner/connection changes; it does not read or watch `config.toml` itself.
+- **Configuration:** The app-server effective configuration is authoritative for new conversations. For ordinary user configuration, `model_provider` in Codex `config.toml` supplies the default; managed settings or startup overrides can take precedence. The extension does not read, write, or watch `config.toml`. New requests use the configuration loaded by the app-server; after an external edit, restart the local Codex app-server to guarantee that new conversations and the provider catalog use the updated value. Reconnecting the extension refreshes its catalog but does not guarantee that the app-server reloads the file.
+- **Gateway sign-in:** `account/gatewayOAuth/read` and `account/gatewayOAuth/login` use `modelProvider` for the effective configured provider or the saved conversation provider. The authorization URL opens only through the safe browser path.
+- **Errors:** JSON-RPC error `data.type` values `modelProviderNotConfigured`, `modelProviderPolicyConflict`, and `modelProviderMismatch` are read on `thread/start`, `thread/resume`, and `model/list`. Each shows guidance: configure the provider in Codex configuration, follow the organization policy, or open the conversation with its saved provider. An unknown value shows the redacted server message.
+- **Not adopted:** `modelProvider/config/write`. Creating or editing providers, gateways, Bedrock, and Google Cloud settings stays in Codex configuration files.
 
 ### 4.2 Approval UI improvements
 
@@ -189,7 +190,7 @@ Each group reuses the existing request helpers, notification dispatch, Worker co
 
 The Worker contract takes the next unused version and adds:
 
-- Provider list, provider selection for model lists and new conversations, and the default provider write.
+- Provider catalog access, config-default model listing and new conversations, saved-conversation provider scoping, and Gateway OAuth.
 - The command approval kind and the MCP tool name and annotation hints.
 - Archive, unarchive, delete, revert, search, section list, and section change records.
 - MCP startup error text, the token count, the new error reasons, and the security notice.

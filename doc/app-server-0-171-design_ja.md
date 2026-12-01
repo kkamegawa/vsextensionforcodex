@@ -8,7 +8,7 @@
 
 | 契約変更 | 拡張の動作 |
 | --- | --- |
-| 0.171.0 stable の `modelProvider/default/set` | 0.171 で `providerId` を指定し、0.169 と 0.170 では承認済みの `config/value/write` を使う。利用者の操作ごとに書き込みは1回とする。[#302](https://github.com/kkamegawa/vsextensionforcodex/issues/302) |
+| 0.171.0 stable の `modelProvider/default/set` | 型付きスキーマは記録しますが、拡張からsetter RPCは送信しません。新しい会話ではapp-serverの有効設定に従います。[#350](https://github.com/kkamegawa/vsextensionforcodex/issues/350) |
 | 0.171.0 experimental の `thread/search/stream` | 途中結果とキャンセルを検索要求と接続に紐付け、最終応答で確定したページに置き換える。以前の版で実験 API を有効にした場合は一括検索を使い、stable ではタイトル検索を使う。[#304](https://github.com/kkamegawa/vsextensionforcodex/issues/304) |
 | 0.170.0 の回答表示 v1 | アシスタントメッセージの本文を項目完了まで保留し、待機中は進行状態を表示する。表示・コピー・エクスポートの前に表示指示を適用する。モデレーションが明示され、表示指示が欠損または未対応なら本文を伏せる。中断時や履歴の復元には確定した履歴を使う。[#328](https://github.com/kkamegawa/vsextensionforcodex/issues/328) |
 | 0.171.0 の MCP 登録スコープ | 対応する操作をスレッド、サーバー名、登録環境で指定する。宛先が曖昧な操作は抑止する。[#329](https://github.com/kkamegawa/vsextensionforcodex/issues/329) |
@@ -24,10 +24,10 @@ Worker 契約の変更とパーサーのテストは該当する機能 Issue で
 | 比較 | stable 変更ファイル数 | experimental 変更ファイル数 | Worker の判断 |
 | --- | ---: | ---: | --- |
 | 0.169.1 → 0.170.0 | 18 | 23 | 0.170 以降では版付きの `AgentMessageDisplay` v1 の表示判断を採用し、0.169 のストリーミング動作は維持する。本文は完了まで保留し、モデレーション対象に認識可能な表示指示がなければ fail closed とする。（#328） |
-| 0.170.0 → 0.171.0 | 35 | 50 | 型付き既定プロバイダー変更、ストリーミング検索とキャンセル、環境スコープ付き MCP 登録 ID、Enterprise MCP・管理 OTLP の新動作は、対応する版とネゴシエート済み capability でのみ使う。（#302、#304、#329、#330） |
+| 0.170.0 → 0.171.0 | 35 | 50 | 型付きprovider既定値setterをスキーマ基準に記録するがRPCは送信せず、新しい会話では設定済みproviderを使う。ストリーミング検索・キャンセル、環境スコープ付きMCP登録ID、Enterprise MCP・管理OTLPは対応する版とネゴシエート済みcapabilityでのみ使う。（#350、#304、#329、#330） |
 | 0.169.1 → 0.171.0 | 35 | 51 | 統合差分は上記の機能別バージョン・capability gate で扱う。無関係なスキーマ追加によって、Worker が未使用メソッドを呼び出したり解釈したりすることはない。 |
 
-0.171 スキーマでは `ModelProviderDefaultSetParams`、`ThreadSearchPartialNotification`、`ThreadSearchCancelParams`/`Response`、`ThreadRealtimeListParams`/`Response` が追加される。MCP 操作には登録スコープとして `environmentId` も含まれる。Worker はこれらのフィールドを該当機能が使う場合だけ引き渡す。MCP ID が欠落または曖昧な場合、名前だけの経路へフォールバックせず、影響する操作を無効にする。`workspaceRoutingReady` は所有者を確認してから更新するシグナル、`bioPolicy` は終端拒否として扱う。（#305、#329）
+0.171 スキーマでは `ModelProviderDefaultSetParams`、`ThreadSearchPartialNotification`、`ThreadSearchCancelParams`/`Response`、`ThreadRealtimeListParams`/`Response` が追加される。provider既定値setterは拡張から呼ばないため、`ModelProviderDefaultSetParams`はスキーマ基準に記録するだけである。MCP 操作には登録スコープとして `environmentId` も含まれる。Worker はそれ以外の新しいフィールドを該当機能が使う場合だけ引き渡す。MCP ID が欠落または曖昧な場合、名前だけの経路へフォールバックせず、影響する操作を無効にする。`workspaceRoutingReady` は所有者を確認してから更新するシグナル、`bioPolicy` は終端拒否として扱う。（#305、#329）
 
 ## 受け入れ確認
 
