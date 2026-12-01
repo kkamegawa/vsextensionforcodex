@@ -66,6 +66,29 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task DefaultModelListFailurePropagatesInsteadOfReturningEmptySuccess()
+    {
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" })),
+                "model/list" => Task.FromException<JsonElement>(new IOException("model list unavailable")),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        IOException exception = await Assert.ThrowsExactlyAsync<IOException>(
+            () => service.ListModelsAsync(CancellationToken.None));
+
+        Assert.AreEqual("model list unavailable", exception.Message);
+        JsonElement parameters = ParametersFor(connection, "model/list");
+        Assert.IsFalse(parameters.TryGetProperty("modelProvider", out _), "The default model list request must stay unscoped.");
+    }
+
+    [TestMethod]
     public async Task DefaultThreadStartDoesNotReuseReadyStatusFromScopedProvider()
     {
         int defaultReadCount = 0;

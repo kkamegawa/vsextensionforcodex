@@ -2864,11 +2864,6 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             throw;
         }
-        catch (Exception ex) when (normalizedProviderId is null)
-        {
-            WorkerDiagnostics.Write("app-server model list request failed; keeping fallback models", ex);
-            return new ListModelsResult();
-        }
     }
 
     public async Task<ListPermissionProfilesResult> ListPermissionProfilesAsync(CancellationToken cancellationToken)

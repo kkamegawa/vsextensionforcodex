@@ -10,6 +10,7 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed partial class ViewModelTests
 {
     private static readonly string[] AzureModelIds = ["azure-model"];
+    private static readonly string[] ConfiguredDefaultModelIds = ["configured-default-model"];
     private static readonly string[] OpenAiModelIds = ["openai-model"];
     private static readonly string[] BuiltInFallbackModelIds = ["gpt-5-codex", "gpt-5"];
     private static readonly string[] RequiredModelProviderStringKeys =
@@ -85,14 +86,15 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_ModelProviderSelectionScopesModelsOAuthAndNewThreads()
+    public async Task ChatViewModel_ConfiguredDefaultScopesOAuthButNotNewConversationRequests()
     {
         var bridge = new FakeWorkerBridge
         {
-            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+            ModelProvidersResult = ProviderCatalog(defaultProviderId: "azure"),
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "new-thread", ModelProviderId = "azure" }),
             ListModelsHandler = (request, _) =>
             {
-                string modelId = request.ModelProviderId is null ? "default-model" : $"{request.ModelProviderId}-model";
+                string modelId = request.ModelProviderId is null ? "configured-default-model" : request.ModelProviderId + "-model";
                 return Task.FromResult(new ListModelsResult
                 {
                     Models = [new ModelInfo { Id = modelId }],
@@ -104,58 +106,53 @@ public sealed partial class ViewModelTests
 
         await vm.PopulateModelsAsync();
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
-
-        Assert.AreEqual("openai", vm.SelectedModelProviderId);
-        Assert.AreEqual("openai", bridge.LastListModelsRequest?.ModelProviderId);
-        Assert.IsTrue(vm.IsModelProviderSelectorEnabled);
-        Assert.IsFalse(vm.CanSetDefaultModelProvider);
-
-        vm.SelectedModelProviderId = "azure";
-        await WaitForAsync(() => bridge.LastListModelsRequest?.ModelProviderId == "azure");
-        await WaitForAsync(() => vm.Models.Contains("azure-model"));
         await WaitForAsync(() => bridge.LastReadGatewayOAuthRequest?.ProviderId == "azure");
-        CollectionAssert.AreEqual(AzureModelIds, vm.Models.ToArray());
+
+        Assert.AreEqual("azure", vm.SelectedModelProviderId, "The provider catalog identifies the effective configured provider for OAuth.");
+        Assert.IsNull(bridge.LastListModelsRequest?.ModelProviderId, "New-conversation model listing must let the app-server use its configured default.");
+        CollectionAssert.AreEqual(ConfiguredDefaultModelIds, vm.Models.ToArray());
 
         await RunCommandAsync(vm.NewThreadCommand);
 
-        Assert.AreEqual("azure", bridge.LastStartThreadRequest?.ModelProviderId);
-        Assert.AreEqual("azure", vm.SelectedThread?.ModelProviderId);
+        Assert.IsNull(bridge.LastStartThreadRequest?.ModelProviderId, "New conversations must let the app-server use its configured default.");
+        Assert.AreEqual("azure", vm.SelectedThread?.ModelProviderId, "The app-server response reports the effective provider without a request override.");
 
         int modelListCallsBeforeSavedThread = bridge.ModelListCallCount;
         vm.SelectedThread = new ThreadSummary { Id = "saved-thread", ModelProviderId = "openai" };
         await WaitForAsync(() =>
             bridge.ModelListCallCount > modelListCallsBeforeSavedThread
             && bridge.LastListModelsRequest?.ModelProviderId == "openai");
-        Assert.AreEqual("openai", bridge.LastListModelsRequest?.ModelProviderId, "A saved conversation must use its stored provider instead of the new-thread selection.");
-        Assert.IsFalse(vm.ShowModelProviderSelector);
+        Assert.AreEqual("openai", bridge.LastListModelsRequest?.ModelProviderId, "A saved conversation must use its stored provider.");
+        Assert.IsTrue(vm.ShowSelectedThreadProvider);
+        Assert.IsTrue(vm.SelectedThreadProviderText.Contains("OpenAI", StringComparison.Ordinal));
 
         int modelListCallsBeforeLegacyThread = bridge.ModelListCallCount;
         vm.SelectedThread = new ThreadSummary { Id = "legacy-thread" };
         await WaitForAsync(() => bridge.ModelListCallCount > modelListCallsBeforeLegacyThread);
-        Assert.IsNull(bridge.LastListModelsRequest?.ModelProviderId, "A saved conversation without provider metadata must not inherit the current new-thread choice.");
+        Assert.IsNull(bridge.LastListModelsRequest?.ModelProviderId, "A saved conversation without provider metadata must not inherit the configured provider.");
     }
 
     [TestMethod]
-    public async Task ChatViewModel_NewThreadFromSavedConversationDoesNotUseHiddenProviderSelection()
+    public async Task ChatViewModel_NewThreadDoesNotForwardLegacyProviderSelection()
     {
         var bridge = new FakeWorkerBridge
         {
             ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "new-thread", ModelProviderId = "openai" }),
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
 
         vm.SelectedModelProviderId = "azure";
-        await WaitForAsync(() => bridge.LastListModelsRequest?.ModelProviderId == "azure");
         vm.SelectedThread = new ThreadSummary { Id = "saved-thread", ModelProviderId = "openai" };
 
         await RunCommandAsync(vm.NewThreadCommand);
 
         Assert.AreEqual(1, bridge.StartThreadCallCount);
         Assert.IsNotNull(bridge.LastStartThreadRequest);
-        Assert.IsFalse(vm.ShowModelProviderSelector, "The saved-thread view hides the new-thread provider selector.");
-        Assert.IsNull(bridge.LastStartThreadRequest!.ModelProviderId, "A hidden old selection must not override the app-server default.");
+        Assert.IsNull(bridge.LastStartThreadRequest!.ModelProviderId, "The new conversation always follows the app-server configuration.");
+        Assert.AreEqual("openai", vm.SelectedThread?.ModelProviderId, "The app-server starts the thread with its configured default.");
     }
 
     [TestMethod]
@@ -240,7 +237,7 @@ public sealed partial class ViewModelTests
 
         Assert.AreEqual(1, bridge.ListModelProvidersCallCount);
         Assert.AreEqual(1, bridge.ModelListCallCount);
-        Assert.AreEqual("openai", bridge.LastListModelsRequest?.ModelProviderId);
+        Assert.IsNull(bridge.LastListModelsRequest?.ModelProviderId, "New-conversation model listing uses the app-server default.");
     }
 
     [TestMethod]
@@ -279,8 +276,6 @@ public sealed partial class ViewModelTests
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
-        vm.SelectedModelProviderId = "azure";
-        await WaitForAsync(() => bridge.LastListModelsRequest?.ModelProviderId == "azure");
 
         await RunCommandAsync(vm.NewThreadCommand);
 
@@ -305,8 +300,6 @@ public sealed partial class ViewModelTests
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
-        vm.SelectedModelProviderId = "azure";
-        await WaitForAsync(() => bridge.LastListModelsRequest?.ModelProviderId == "azure");
 
         await RunCommandAsync(vm.NewThreadCommand);
 
@@ -319,7 +312,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_NewThreadCapturesProviderBeforeTrackedMutationUiHopCompletes()
+    public async Task ChatViewModel_NewThreadUsesConfiguredDefaultWhenTrackedMutationIsDelayed()
     {
         var mutationUiHopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseMutationUiHop = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -327,7 +320,7 @@ public sealed partial class ViewModelTests
         var startThreadResponse = new TaskCompletionSource<ThreadSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
         var bridge = new FakeWorkerBridge
         {
-            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+            ModelProvidersResult = ProviderCatalog(defaultProviderId: "azure"),
             StartThreadHandler = (request, _) =>
             {
                 startRequestReceived.TrySetResult(request);
@@ -346,69 +339,29 @@ public sealed partial class ViewModelTests
         await vm.PopulateModelsAsync();
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
 
-        vm.SelectedModelProviderId = "azure";
-        await WaitForAsync(() => bridge.LastListModelsRequest?.ModelProviderId == "azure");
-
         Task starting = RunCommandAsync(vm.NewThreadCommand);
         try
         {
             await mutationUiHopStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.IsNull(bridge.LastStartThreadRequest, "The tracked mutation must still be waiting before its RPC dispatch.");
 
-            vm.SelectedModelProviderId = "openai";
             releaseMutationUiHop.TrySetResult();
             StartThreadRequest request = await startRequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            startThreadResponse.TrySetResult(new ThreadSummary { Id = "thread-azure", ModelProviderId = request.ModelProviderId });
+            startThreadResponse.TrySetResult(new ThreadSummary { Id = "thread-default", ModelProviderId = "azure" });
 #pragma warning disable VSTHRD003 // The test awaits the specific NewThread command it started above.
             await starting.WaitAsync(TimeSpan.FromSeconds(5));
 #pragma warning restore VSTHRD003
 
-            Assert.AreEqual("azure", request.ModelProviderId);
-            Assert.AreEqual("openai", vm.SelectedModelProviderId, "Changing the picker while the tracked mutation waits applies to future conversations.");
-            Assert.AreEqual("azure", vm.SelectedThread?.ModelProviderId, "The conversation keeps the provider selected when its start command began.");
+            Assert.IsNull(request.ModelProviderId, "The configured provider is resolved by the app-server.");
+            Assert.AreEqual("azure", vm.SelectedThread?.ModelProviderId);
         }
         finally
         {
             releaseMutationUiHop.TrySetResult();
-            startThreadResponse.TrySetResult(new ThreadSummary { Id = "thread-azure", ModelProviderId = "azure" });
+            startThreadResponse.TrySetResult(new ThreadSummary { Id = "thread-default", ModelProviderId = "azure" });
         }
     }
 
-    [TestMethod]
-    public async Task ChatViewModel_NewThreadKeepsProviderCapturedWhenSelectionChangesDuringStart()
-    {
-        var startRequestReceived = new TaskCompletionSource<StartThreadRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var startThreadResponse = new TaskCompletionSource<ThreadSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var bridge = new FakeWorkerBridge
-        {
-            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
-            StartThreadHandler = (request, _) =>
-            {
-                startRequestReceived.TrySetResult(request);
-#pragma warning disable VSTHRD003 // The test controls the response to keep thread creation in flight.
-                return startThreadResponse.Task;
-#pragma warning restore VSTHRD003
-            },
-        };
-        using var vm = new ChatViewModel(bridge, autoConnect: false);
-        await vm.PopulateModelsAsync();
-        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
-
-        vm.SelectedModelProviderId = "azure";
-        await WaitForAsync(() => bridge.LastListModelsRequest?.ModelProviderId == "azure");
-
-        Task starting = RunCommandAsync(vm.NewThreadCommand);
-        StartThreadRequest request = await startRequestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        vm.SelectedModelProviderId = "openai";
-        startThreadResponse.SetResult(new ThreadSummary { Id = "thread-azure", ModelProviderId = request.ModelProviderId });
-#pragma warning disable VSTHRD003 // The test awaits the specific NewThread command it started above.
-        await starting.WaitAsync(TimeSpan.FromSeconds(5));
-#pragma warning restore VSTHRD003
-
-        Assert.AreEqual("azure", request.ModelProviderId);
-        Assert.AreEqual("openai", vm.SelectedModelProviderId, "Changing the picker while the request is in flight applies to future conversations.");
-        Assert.AreEqual("azure", vm.SelectedThread?.ModelProviderId, "The conversation keeps the provider selected when its start command began.");
-    }
     [TestMethod]
     public async Task ChatViewModel_StaleProviderCatalogResponseDoesNotOverwriteNewerCatalog()
     {
@@ -485,12 +438,12 @@ public sealed partial class ViewModelTests
         var bridge = new FakeWorkerBridge
         {
             ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "new-thread", ModelProviderId = "openai" }),
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
-
         vm.SelectedModelProviderId = "azure";
-        await WaitForAsync(() => bridge.LastListModelsRequest?.ModelProviderId == "azure");
+
         Assert.IsFalse(vm.CanSetDefaultModelProvider, "Disconnected workers cannot change the default provider.");
 
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
@@ -768,56 +721,6 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_ChangingFutureProviderSelectionDoesNotInvalidateSavedThreadModelRead()
-    {
-        var modelReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var pendingModelRead = new TaskCompletionSource<ListModelsResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var bridge = new FakeWorkerBridge
-        {
-            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
-            ListModelsHandler = (request, _) => Task.FromResult(new ListModelsResult
-            {
-                Models = [new ModelInfo { Id = $"{request.ModelProviderId}-model" }],
-                DefaultModel = $"{request.ModelProviderId}-model",
-            }),
-        };
-        using var vm = new ChatViewModel(bridge, autoConnect: false);
-        await vm.PopulateModelsAsync();
-
-        bridge.ListModelsHandler = (request, _) =>
-        {
-            if (request.ModelProviderId == "azure")
-            {
-                modelReadStarted.TrySetResult();
-#pragma warning disable VSTHRD003 // The test controls this response to hold the in-flight model read.
-                return pendingModelRead.Task;
-#pragma warning restore VSTHRD003
-            }
-
-            return Task.FromResult(new ListModelsResult
-            {
-                Models = [new ModelInfo { Id = "openai-model" }],
-                DefaultModel = "openai-model",
-            });
-        };
-
-        vm.SelectedThread = new ThreadSummary { Id = "saved-thread", ModelProviderId = "azure" };
-        await modelReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-
-        // The saved thread keeps using Azure while this value changes the provider for future threads.
-        vm.SelectedModelProviderId = "openai";
-        pendingModelRead.SetResult(new ListModelsResult
-        {
-            Models = [new ModelInfo { Id = "azure-model" }],
-            DefaultModel = "azure-model",
-        });
-        await WaitForAsync(() => vm.Models.Contains("azure-model"));
-
-        Assert.AreEqual("azure", bridge.LastListModelsRequest?.ModelProviderId);
-        Assert.IsTrue(vm.Models.Contains("azure-model"));
-    }
-
-    [TestMethod]
     public async Task ChatViewModel_CatalogFallbackDoesNotReloadTheSavedThreadProvider()
     {
         var bridge = new FakeWorkerBridge
@@ -837,6 +740,7 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("azure", bridge.LastListModelsRequest?.ModelProviderId);
         Assert.AreEqual(1, bridge.ModelListCallCount, "The automatic catalog load should fetch the saved conversation's provider models once.");
     }
+
     [TestMethod]
     public async Task ChatViewModel_ProviderCatalogDeduplicatesAndReconcilesItemsById()
     {
@@ -900,7 +804,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_StaleModelListResponseDoesNotReplaceTheSelectedProviderModels()
+    public async Task ChatViewModel_StaleModelListResponseDoesNotReplaceSavedProviderModels()
     {
         var staleModelList = new TaskCompletionSource<ListModelsResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         int modelListCalls = 0;
@@ -926,7 +830,7 @@ public sealed partial class ViewModelTests
         Task stalePopulation = vm.PopulateModelsAsync();
         await WaitForAsync(() => Volatile.Read(ref modelListCalls) == 1);
 
-        vm.SelectedModelProviderId = "azure";
+        vm.SelectedThread = new ThreadSummary { Id = "saved-azure-thread", ModelProviderId = "azure" };
         await WaitForAsync(() =>
             Volatile.Read(ref modelListCalls) == 2
             && vm.Models.Contains("azure-model"));
@@ -943,7 +847,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_ModelListFailureDropsModelsFromThePreviousProvider()
+    public async Task ChatViewModel_SavedProviderModelListFailureDropsModelsFromThePreviousProvider()
     {
         var bridge = new FakeWorkerBridge
         {
@@ -958,7 +862,7 @@ public sealed partial class ViewModelTests
         await vm.PopulateModelsAsync();
         bridge.ListModelsHandler = (_, _) => Task.FromException<ListModelsResult>(new InvalidOperationException("provider model list failed"));
 
-        vm.SelectedModelProviderId = "azure";
+        vm.SelectedThread = new ThreadSummary { Id = "saved-azure-thread", ModelProviderId = "azure" };
         await WaitForAsync(() => vm.ShowModelProviderStatus && vm.SelectedModel == "gpt-5-codex");
 
         CollectionAssert.AreEqual(BuiltInFallbackModelIds, vm.Models.ToArray());
@@ -989,26 +893,27 @@ public sealed partial class ViewModelTests
         CollectionAssert.AreEqual(OpenAiModelIds, vm.Models.ToArray());
         Assert.AreEqual("openai-model", vm.SelectedModel);
         Assert.AreEqual(LocalizedStrings.Get("Provider.ModelsUnavailable"), vm.ModelProviderStatusText);
+        Assert.IsNull(bridge.LastListModelsRequest?.ModelProviderId, "The configured default model list request remains unscoped when it fails.");
     }
 
     [TestMethod]
-    public async Task ChatViewModel_SwitchingProviderWithEmptyModelListKeepsBuiltInFallback()
+    public async Task ChatViewModel_SavedProviderWithEmptyModelListKeepsBuiltInFallback()
     {
         var bridge = new FakeWorkerBridge
         {
             ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
-            ListModelsHandler = (request, _) => request.ModelProviderId == "openai"
-                ? Task.FromResult(new ListModelsResult
+            ListModelsHandler = (request, _) => request.ModelProviderId == "azure"
+                ? Task.FromResult(new ListModelsResult())
+                : Task.FromResult(new ListModelsResult
                 {
                     Models = [new ModelInfo { Id = "openai-model" }],
                     DefaultModel = "openai-model",
-                })
-                : Task.FromResult(new ListModelsResult()),
+                }),
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
 
-        vm.SelectedModelProviderId = "azure";
+        vm.SelectedThread = new ThreadSummary { Id = "saved-azure-thread", ModelProviderId = "azure" };
         await WaitForAsync(() => bridge.LastListModelsRequest?.ModelProviderId == "azure"
             && vm.Models.SequenceEqual(BuiltInFallbackModelIds));
 
@@ -1043,7 +948,7 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(2, bridge.ModelListCallCount);
         Assert.AreEqual(0, vm.Models.Count);
         Assert.IsNull(vm.SelectedModel);
-        Assert.AreEqual("openai", bridge.LastListModelsRequest?.ModelProviderId);
+        Assert.IsNull(bridge.LastListModelsRequest?.ModelProviderId, "New-conversation model listing uses the app-server default.");
     }
 
     [TestMethod]
@@ -1093,7 +998,7 @@ public sealed partial class ViewModelTests
         int loginCalls = 0;
         var bridge = new FakeWorkerBridge
         {
-            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+            ModelProvidersResult = ProviderCatalog(defaultProviderId: "azure"),
             LoginGatewayOAuthHandler = (_, _) =>
             {
                 Interlocked.Increment(ref loginCalls);
@@ -1112,7 +1017,7 @@ public sealed partial class ViewModelTests
             State = InteractionAuthState.Unavailable,
         });
 
-        vm.SelectedModelProviderId = "azure";
+        await RunCommandAsync(vm.ReadGatewayOAuthCommand);
         await WaitForAsync(() =>
             bridge.ReadGatewayOAuthCallCount > previousStatusReads
             && vm.ShowGatewayOAuthLogin);
@@ -1133,7 +1038,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_GatewayOAuthCancelRemainsAvailableWhileSelectedProviderStatusLoads()
+    public async Task ChatViewModel_GatewayOAuthCancelRemainsAvailableWhileSavedProviderStatusLoads()
     {
         var azureReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var firstAzureRead = new TaskCompletionSource<InteractionAuthStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1191,7 +1096,7 @@ public sealed partial class ViewModelTests
         await WaitForAsync(() => vm.InteractionAuthStatus?.State == InteractionAuthState.LoginPending);
 
         int readsBeforeSelection = bridge.ReadGatewayOAuthCallCount;
-        vm.SelectedModelProviderId = "azure";
+        vm.SelectedThread = new ThreadSummary { Id = "saved-azure-thread", ModelProviderId = "azure" };
         await azureReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.AreEqual(InteractionAuthState.LoginPending, vm.InteractionAuthStatus?.State);
@@ -1271,7 +1176,7 @@ public sealed partial class ViewModelTests
 
         Task cancelTask = RunCommandAsync(vm.CancelGatewayOAuthCommand);
         await cancelStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        vm.SelectedModelProviderId = "azure";
+        vm.SelectedThread = new ThreadSummary { Id = "saved-azure-thread", ModelProviderId = "azure" };
         await azureReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         azureRead.SetResult(new InteractionAuthStatus
         {
@@ -1324,29 +1229,20 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_OwnerChangeSuppressesTwoWaySelectionWritebackDuringCatalogClear()
+    public async Task ChatViewModel_OwnerChangeClearsProviderCatalog()
     {
         var bridge = new FakeWorkerBridge
         {
             ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "new-thread", ModelProviderId = "openai" }),
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await bridge.PublishStateAsync(OwnerStatus("provider-owner-a", 1, 1));
         await vm.PopulateModelsAsync();
-        vm.SelectedModelProviderId = "azure";
-        bool bindingWroteNullDuringReset = false;
-        vm.ModelProviders.CollectionChanged += (_, args) =>
-        {
-            if (args.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset)
-            {
-                vm.SelectedModelProviderId = null;
-                bindingWroteNullDuringReset = vm.SelectedModelProviderId is null;
-            }
-        };
 
+        Assert.AreEqual("openai", vm.SelectedModelProviderId);
         await bridge.PublishStateAsync(OwnerStatus("provider-owner-b", 2, 2));
 
-        Assert.IsFalse(bindingWroteNullDuringReset, "The owner clear must ignore the ComboBox's transient null selection writeback.");
         Assert.IsNull(vm.SelectedModelProviderId);
         Assert.AreEqual(0, vm.ModelProviders.Count);
     }
@@ -1356,13 +1252,12 @@ public sealed partial class ViewModelTests
     {
         var bridge = new FakeWorkerBridge
         {
-            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+            ModelProvidersResult = ProviderCatalog(defaultProviderId: "azure"),
             ListModelsHandler = (_, _) => Task.FromException<ListModelsResult>(
                 new RemoteInvocationException("**Model request failed** at [endpoint redacted].", WorkerErrorCodes.UpstreamOperationFailed, errorData: null)),
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await vm.PopulateModelsAsync();
-        vm.SelectedModelProviderId = "azure";
         await WaitForAsync(() => vm.ShowModelProviderStatus);
 
         Assert.AreEqual("Model request failed at [endpoint redacted].", vm.ModelProviderStatusText);
