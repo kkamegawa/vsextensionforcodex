@@ -6233,6 +6233,17 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(xaml.Contains("ItemsSource=\"{Binding ReasoningEfforts}\"", StringComparison.Ordinal));
         Assert.IsTrue(xaml.Contains("SelectedValue=\"{Binding SelectedReasoningEffortId, Mode=TwoWay}\"", StringComparison.Ordinal));
         XDocument document = XDocument.Parse(xaml);
+        Assert.IsFalse(xaml.Contains("{Binding ModelProviderSelectionHelpText}", StringComparison.Ordinal), "New conversations no longer expose provider-selection guidance.");
+        Assert.IsFalse(xaml.Contains("{Binding SelectedModelProviderId", StringComparison.Ordinal), "The composer has no provider selector.");
+        Assert.IsFalse(xaml.Contains("{Binding SetDefaultModelProviderCommand}", StringComparison.Ordinal), "The composer cannot write the provider default.");
+        Assert.IsFalse(xaml.Contains("{Binding ShowFixedModelProviderDefaultNotice", StringComparison.Ordinal));
+        Assert.IsTrue(xaml.Contains("{Binding SelectedThreadProviderText}", StringComparison.Ordinal), "Saved conversations retain read-only provider information.");
+        Assert.IsTrue(xaml.Contains("{Binding ModelProviderStatusText}", StringComparison.Ordinal), "Provider status guidance remains visible.");
+        XElement? modelPicker = document.Descendants()
+            .SingleOrDefault(element => element.Name.LocalName == "ComboBox"
+                && (string?)element.Attribute("ItemsSource") == "{Binding Models}"
+                && (string?)element.Attribute("SelectedItem") == "{Binding SelectedModel}");
+        Assert.IsNotNull(modelPicker, "The model picker remains in the composer.");
         XElement? providerStatus = document.Descendants()
             .SingleOrDefault(element => element.Name.LocalName == "TextBlock"
                 && (string?)element.Attribute("Text") == "{Binding ModelProviderStatusText}");

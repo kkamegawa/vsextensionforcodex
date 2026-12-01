@@ -3612,9 +3612,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private async Task NewThreadAsync()
     {
-        // A saved conversation hides the new-thread provider selector. Do not dispatch its
-        // previously selected value invisibly; let the app-server default apply instead.
-        string? modelProviderId = ShowModelProviderSelector ? selectedModelProviderId : null;
+        // New conversations omit the provider so the app-server uses its effective Codex configuration.
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         ThreadSummary? thread = null;
         StreamJsonRpc.RemoteInvocationException? providerStartFailure = null;
@@ -3623,7 +3621,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             try
             {
                 thread = await bridge.StartThreadAsync(
-                    StampOwner(new StartThreadRequest { ModelProviderId = modelProviderId }, owner),
+                    StampOwner(new StartThreadRequest(), owner),
                     lifetime.Token).ConfigureAwait(false);
             }
             catch (StreamJsonRpc.RemoteInvocationException exception) when (exception.ErrorCode == WorkerErrorCodes.UpstreamOperationFailed)
@@ -5421,12 +5419,15 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         long providerSelectionGeneration = Interlocked.Read(ref modelProviderSelectionGeneration);
-        string? providerId = CurrentModelProviderId;
+        ThreadSummary? selectedThread = SelectedThread;
+        string? savedThreadProviderId = selectedThread?.ModelProviderId;
+        string? modelListProviderId = savedThreadProviderId;
+        string? providerId = selectedThread is null ? selectedModelProviderId : savedThreadProviderId;
         ListModelsResult result;
         try
         {
             result = await bridge.ListModelsAsync(
-                StampOwner(new ListModelsRequest { ModelProviderId = providerId }, owner),
+                StampOwner(new ListModelsRequest { ModelProviderId = modelListProviderId }, owner),
                 lifetime.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
