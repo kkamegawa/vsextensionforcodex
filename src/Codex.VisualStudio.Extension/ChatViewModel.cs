@@ -7805,6 +7805,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             OnGoalThreadChanged(thread.Id);
             IsThreadJoined = true;
             OnPropertyChanged(nameof(SelectedThread));
+            NotifyModelProviderPresentationChanged();
             ThreadReadStateStatusText = string.Empty;
             NotifySelectedThreadReadStateChanged();
             OnPropertyChanged(nameof(IsHistoryOnly));

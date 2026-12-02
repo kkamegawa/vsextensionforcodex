@@ -215,6 +215,7 @@ public sealed partial class ViewModelTests
                 return catalogResponse.Task;
 #pragma warning restore VSTHRD003
             },
+            SetDefaultModelProviderHandler = (_, _) => Task.FromResult(ProviderCatalog(defaultProviderId: "azure")),
             StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "new-thread" }),
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
@@ -233,6 +234,15 @@ public sealed partial class ViewModelTests
         await WaitForAsync(() => vm.ShowCurrentModelProviderName);
 
         Assert.AreEqual("OpenAI", vm.CurrentModelProviderName);
+
+        ThreadSummary createdThread = vm.SelectedThread!;
+        vm.SelectedThread = null;
+        vm.SelectedModelProviderId = "azure";
+        await RunCommandAsync(vm.SetDefaultModelProviderCommand);
+        Assert.IsTrue(vm.ModelProviders.Single(provider => provider.Id == "azure").IsDefault);
+
+        vm.SelectedThread = createdThread;
+        Assert.AreEqual("OpenAI", vm.CurrentModelProviderName, "A created conversation keeps the provider first resolved when its late catalog arrives.");
     }
 
     [TestMethod]

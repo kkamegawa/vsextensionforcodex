@@ -23,3 +23,5 @@
 - [x] 英語・日本語の設計記録を更新し、既定provider、保存済みprovider、カタログ更新、owner変更、Remote UIバインディングを回帰テストでカバー。
 - [x] provider関連の重点テストが成功。Release UIテストは799件成功、環境依存のsymlinkテスト1件をスキップ、失敗0件。Releaseソリューションビルドは警告0件・エラー0件。
 - [x] Visual Studio Insiders Experimental Instanceで通常幅・狭い幅、ライト・ダーク各テーマの表示を確認。読み取り専用のOpenAIラベルはSign outの横に表示され、狭い幅では検索と新規スレッド操作が次の行へ移動しても欠けない。
+- [x] Copilotレビューを反映: provider snapshotへのアクセスを同期し、遅れてカタログが届いた場合に最初に解決したproviderを保持。レビュー会話への切り替え時にヘッダーのproviderプロパティを通知。既定provider変更後も会話のproviderが維持されることと、レビュー会話への切り替えで両方のヘッダー通知が発生することを回帰テストで確認。
+- [x] Release UIテストプロジェクトのビルド成功。レビュー回帰テストは2件成功。UIテスト全体は799件成功、環境依存のsymlinkテスト1件をスキップ、失敗0件。

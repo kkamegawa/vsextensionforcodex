@@ -7645,13 +7645,25 @@ public sealed partial class ViewModelTests
                 {
                     ReviewThreadId = "thread-review",
                     TurnId = "turn-review",
-                    CreatedThread = new ThreadSummary { Id = "thread-review" },
+                    CreatedThread = new ThreadSummary
+                    {
+                        Id = "thread-review",
+                        ModelProviderId = "azure",
+                        ModelProviderName = "Azure",
+                    },
                 });
             },
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "thread-1" });
-        vm.SelectedThread = new ThreadSummary { Id = "thread-1" };
+        vm.SelectedThread = new ThreadSummary
+        {
+            Id = "thread-1",
+            ModelProviderId = "openai",
+            ModelProviderName = "OpenAI",
+        };
+        var providerHeaderNotifications = new List<string?>();
+        vm.PropertyChanged += (_, args) => providerHeaderNotifications.Add(args.PropertyName);
         vm.ComposerText = "/review --new-thread custom check the queued review";
         await RunCommandAsync(vm.JoinThreadCommand);
         await bridge.PublishStateAsync(new WorkerStatus
@@ -7664,6 +7676,7 @@ public sealed partial class ViewModelTests
         await InvokeComposerSendAsync(vm);
         Assert.AreEqual(0, bridge.ReviewCallCount);
         Assert.IsNull(bridge.LastSteerTurnRequest);
+        providerHeaderNotifications.Clear();
 
         await bridge.PublishStateAsync(new WorkerStatus
         {
@@ -7675,6 +7688,9 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(1, bridge.ReviewCallCount);
         Assert.IsTrue(vm.IsThreadJoined);
         Assert.IsTrue(vm.Threads.Any(thread => thread.Id == "thread-review"));
+        Assert.AreEqual("Azure", vm.CurrentModelProviderName);
+        CollectionAssert.Contains(providerHeaderNotifications, nameof(ChatViewModel.CurrentModelProviderName));
+        CollectionAssert.Contains(providerHeaderNotifications, nameof(ChatViewModel.ShowCurrentModelProviderName));
     }
 
     [TestMethod]
