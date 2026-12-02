@@ -1303,3 +1303,13 @@ Tracking: Issue #281 under Issue #269; stacked on PR #348. Approved platform pla
 - [x] The same run used .NET SDK 10.0.404 and built with 0 warnings and 0 errors. Core 870/870 and UI 800/800 passed with zero skips and retries; all 24 VSIX inspection checks passed, including packaged `RollForward=Minor`. Validation evidence includes `worker-startup.json`. The publish job, tag ancestry check, and release VSIX upload were skipped; no tag or release was created.
 - [x] The roll-forward decision is recorded in `doc/design.md` and ADR-022 and applied in the Worker project. This completes the two acceptance criteria of Issue #281 when the verified stack reaches main.
 - [ ] Parent Issue #269 tool-window opening, extension connection, completed turn, and screenshots on Visual Studio 18.12 remain unverified; the Worker backend acceptance does not claim these UI results.
+
+### 2026-12-02: Effective model provider in the chat header (Issues #364–#367)
+
+Tracking: Issues #364–#367. Approved plan: provider-header-display (English and Japanese GitHub Wiki pages).
+
+- [x] Added Remote UI view-model properties for the effective provider name and its visibility. New conversations resolve the provider marked as default in the current catalog; newly started threads retain that provider snapshot when the app-server omits its provider ID, while providerless historical threads remain unlabeled. Saved conversations prefer their stored provider name and fall back to catalog or localized unknown-provider text.
+- [x] Added a theme-aware, read-only provider label beside Sign out, with truncation, a full-name tooltip, and an accessible name. Removed the duplicate provider label from the composer.
+- [x] Updated English and Japanese design records and added regression coverage for default resolution, saved provider fallback, catalog updates, owner changes, and the Remote UI binding contract.
+- [x] Focused provider tests passed. The full Release UI suite passed 799 tests, skipped 1 environment-dependent symbolic-link test, and had 0 failures. The Release solution build completed with 0 warnings and 0 errors.
+- [x] Visual Studio Insiders Experimental Instance acceptance passed at normal and narrow widths in both Light and Dark themes. The read-only OpenAI badge stays beside Sign out; at narrow width, search and new-thread controls reflow to a second row without clipping.

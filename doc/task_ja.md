@@ -13,3 +13,13 @@
 - [x] Copilotレビュー指摘を修正: provider指定なしのmodel一覧取得失敗を空成功に変換せず伝播。session層の回帰テストと既存model保持のUIテストが成功。Release Coreテストは866件成功、環境依存のsymlinkテスト5件をスキップ、失敗0件。
 - [x] Visual Studio 18.13 Experimental Instanceの受け入れ確認: ユーザー提供のスクリーンショットでprovider選択と既定変更操作がなくなり、会話のproviderが読み取り専用で表示されること、セッション完走、履歴表示を確認。
 - [x] `config.toml`のprovider切り替え・再読込は実装済みだが、この環境ではユーザーがproviderを切り替えられないため未テスト。オーナーがこの未検証状態を了承し、Issue #353を完了扱いでクローズ。
+
+## 2026-12-02: チャットヘッダーへの有効なモデルプロバイダー表示（Issue #364–#367）
+
+関連Issue: #364–#367。承認済み計画: provider-header-display（英語・日本語のGitHub Wiki）。
+
+- [x] Remote UIのViewModelに、有効なprovider名と表示状態を追加。新規会話ではカタログの既定providerを解決し、app-serverがprovider IDを省略した新規スレッドには開始時の既定provider情報を保持。provider情報のない履歴スレッドには推測で適用せず、保存済み会話では記録済みprovider名を優先してカタログまたはローカライズ済みの不明なprovider名にフォールバック。
+- [x] Sign outの横にテーマ対応の読み取り専用providerラベルを追加し、長い名前の省略表示、全文ツールチップ、アクセシブル名を設定。Composerの重複表示を削除。
+- [x] 英語・日本語の設計記録を更新し、既定provider、保存済みprovider、カタログ更新、owner変更、Remote UIバインディングを回帰テストでカバー。
+- [x] provider関連の重点テストが成功。Release UIテストは799件成功、環境依存のsymlinkテスト1件をスキップ、失敗0件。Releaseソリューションビルドは警告0件・エラー0件。
+- [x] Visual Studio Insiders Experimental Instanceで通常幅・狭い幅、ライト・ダーク各テーマの表示を確認。読み取り専用のOpenAIラベルはSign outの横に表示され、狭い幅では検索と新規スレッド操作が次の行へ移動しても欠けない。
