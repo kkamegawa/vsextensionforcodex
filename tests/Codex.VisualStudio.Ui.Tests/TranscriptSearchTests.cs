@@ -8,6 +8,29 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed partial class ViewModelTests
 {
     [TestMethod]
+    public async Task TranscriptSearch_WhitespaceCommandParameterDoesNotReadHistoryItems()
+    {
+        int pageCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ListThreadItemsHandler = (_, _) =>
+            {
+                pageCount++;
+                return Task.FromResult(new ThreadItemsPage());
+            },
+        };
+        using ChatViewModel vm = await CreateJoinedViewModelAsync(bridge);
+        int pagesBeforeSearch = pageCount;
+
+        await RunCommandAsync(vm.SearchTranscriptCommand, "  ");
+
+        Assert.AreEqual("  ", vm.TranscriptSearchText);
+        Assert.AreEqual(pagesBeforeSearch, pageCount,
+            "A blank SearchBox submission must not begin a transcript scan.");
+        Assert.IsFalse(vm.IsTranscriptSearchLoading);
+    }
+
+    [TestMethod]
     public async Task TranscriptSearch_ReadsEveryPageAndPublishesCompleteResults()
     {
         int pageCount = 0;
@@ -31,10 +54,10 @@ public sealed partial class ViewModelTests
         using ChatViewModel vm = await CreateJoinedViewModelAsync(bridge);
         ChatItemViewModel[] originalTranscript = vm.Items.ToArray();
         int pagesBeforeSearch = pageCount;
-        vm.TranscriptSearchText = "match";
+        await RunCommandAsync(vm.SearchTranscriptCommand, "match");
 
-        await RunCommandAsync(vm.SearchTranscriptCommand);
-
+        Assert.AreEqual("match", vm.TranscriptSearchText,
+            "The command parameter must synchronize the search term before asynchronous work starts.");
         Assert.AreEqual(2, pageCount - pagesBeforeSearch);
         Assert.AreEqual(2, vm.TranscriptSearchResults.Count);
         Assert.AreEqual("old", vm.TranscriptSearchResults[0].ItemId);

@@ -17,6 +17,7 @@ public sealed class TranscriptPresentationTests
     private const string ToolWindowTextBrushKey = "ToolWindowTextBrushKey";
     private static readonly XNamespace Presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
     private static readonly XNamespace X = "http://schemas.microsoft.com/winfx/2006/xaml";
+    private static readonly XNamespace VisualStudioExtensibility = "http://schemas.microsoft.com/visualstudio/extensibility/2022/xaml";
 
     [TestMethod]
     public void Xaml_WindowsSandboxPanelAndEmptyWelcomeShareTheVirtualizedTranscript()
@@ -349,19 +350,40 @@ public sealed class TranscriptPresentationTests
     }
 
     [TestMethod]
-    public void Xaml_ConversationSearchUsesButtonWithoutVisualStudioShortcutClaim()
+    public void Xaml_ConversationSearchUsesVisualStudioSearchBoxWithoutShortcutClaim()
     {
         XDocument document = LoadXaml();
         XElement[] bindings = document.Descendants(Presentation + "KeyBinding").ToArray();
         Assert.IsFalse(bindings.Any(element => element.Attribute("Key")?.Value == "F"
             && element.Attribute("Modifiers")?.Value == "Alt+Shift"));
 
-        XElement searchButton = document
+        XElement openSearchButton = document
             .Descendants(Presentation + "Button")
             .Single(element => element.Attribute("Command")?.Value == "{Binding OpenTranscriptSearchCommand}");
-        Assert.AreEqual("Search conversation", searchButton.Attribute("ToolTip")?.Value);
-        Assert.AreEqual("Search conversation", searchButton.Attributes()
+        Assert.AreEqual("Search conversation", openSearchButton.Attribute("ToolTip")?.Value);
+        Assert.AreEqual("Search conversation", openSearchButton.Attributes()
             .Single(attribute => attribute.Name.LocalName == "AutomationProperties.Name").Value);
+
+        XElement searchBox = document.Descendants()
+            .Single(element => element.Name.LocalName == "SearchBox"
+                && element.Attribute(X + "Name")?.Value == "TranscriptSearchInput");
+        Assert.AreEqual("{Binding TranscriptSearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}",
+            searchBox.Attribute("Text")?.Value);
+        Assert.AreEqual("True", searchBox.Attribute("ShowSearchButton")?.Value);
+        Assert.AreEqual("False", searchBox.Attribute("AllowRecentItems")?.Value,
+            "Transcript search terms must not be retained by the Visual Studio search history.");
+        Assert.AreEqual("Search conversation text", searchBox.Attributes()
+            .Single(attribute => attribute.Name.LocalName == "AutomationProperties.Name").Value);
+
+        XElement searchHandler = searchBox.Descendants(VisualStudioExtensibility + "EventHandler")
+            .Single(element => element.Attribute("Event")?.Value == "Searching");
+        Assert.AreEqual("{Binding SearchTranscriptCommand}", searchHandler.Attribute("Command")?.Value);
+        Assert.AreEqual("{Binding Text, ElementName=TranscriptSearchInput}",
+            searchHandler.Attribute("CommandParameter")?.Value);
+        Assert.IsTrue(searchBox.Descendants(Presentation + "KeyBinding")
+            .Any(element => element.Attribute("Key")?.Value == "Escape"
+                && element.Attribute("Command")?.Value == "{Binding CloseTranscriptSearchCommand}"),
+            "Escape must continue to close conversation search.");
     }
 
     private static void AssertDynamicThemeKey(XElement element, string attributeName, string expectedKey)

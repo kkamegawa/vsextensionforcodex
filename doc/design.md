@@ -559,6 +559,10 @@ The approved [design and plan](app-server-0-162-1-plan.md) ([日本語](app-serv
 
 [The 0.171 support design](app-server-0-171-design.md) ([日本語](app-server-0-171-design_ja.md)) defines the current version policy and protocol changes.
 
+## 19. Visual Studio SDK 18.12 search UI
+
+[Visual Studio SDK 18.12 Search UI Design](vs-sdk-18.12-search-design.md) ([日本語](vs-sdk-18.12-search-design_ja.md)) defines the adoption of the Visual Studio `SearchBox` for conversation-history and transcript search, including Remote UI command-parameter synchronization and the decision to retain the existing JSON preferences because Unified Settings does not expose the required user/profile scope. Tracking: Issues #369–#372. Visual Studio 2026 18.12 remains the required manual acceptance version.
+
 ## Historical Codex App Server 0.169 feature phase
 
 The [0.169 feature design](app-server-0-169-design.md) ([日本語](app-server-0-169-design_ja.md)) records the historical Phase 4 scope and its version policy as approved on 2026-11-16. That old minimum and tier table are superseded by current [ADR-024](adr/ADR-024-codex-cli-0-169-minimum.md) and the [0.171 support design](app-server-0-171-design.md). The four feature groups remain tracked in #272 and #302–#305.

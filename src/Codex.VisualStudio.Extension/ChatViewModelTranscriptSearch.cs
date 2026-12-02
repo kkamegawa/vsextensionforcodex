@@ -91,7 +91,13 @@ public sealed partial class ChatViewModel
             IsTranscriptSearchOpen = true;
             return Task.CompletedTask;
         });
-        SearchTranscriptCommand = new AsyncCommand(SearchTranscriptAsync, CanSearchTranscript);
+        SearchTranscriptCommand = new AsyncCommand(parameter =>
+        {
+            string searchText = parameter as string ?? TranscriptSearchText;
+            TranscriptSearchText = searchText;
+
+            return string.IsNullOrWhiteSpace(searchText) ? Task.CompletedTask : SearchTranscriptAsync();
+        }, CanSearchTranscript);
         CancelTranscriptSearchCommand = new AsyncCommand(() =>
         {
             transcriptSearchCancellation?.Cancel();
@@ -106,7 +112,7 @@ public sealed partial class ChatViewModel
     }
 
     private bool CanSearchTranscript()
-        => SelectedThread is not null && TranscriptSearchText.Trim().Length > 0 && !IsTranscriptSearchLoading;
+        => SelectedThread is not null && !IsTranscriptSearchLoading;
 
     private async Task SearchTranscriptAsync()
     {
