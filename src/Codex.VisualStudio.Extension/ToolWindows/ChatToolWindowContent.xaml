@@ -659,7 +659,7 @@
       <RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
 
-    <!-- Header: status (first row) · account + connection target + usage + history flyout + new + restart (second row, right-aligned) -->
+    <!-- Header: status (first row) · account + provider + connection target + usage + history flyout + new + restart (second row, right-aligned) -->
     <Border Grid.Row="0"
             Padding="10,6"
             Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
@@ -686,6 +686,18 @@
           <Button Content="{Binding AccountActionText}" Command="{Binding AccountCommand}"
                   Style="{StaticResource SmallRoundButtonStyle}" Margin="0,0,8,0"
                   Visibility="{Binding ShowAccountAction, Converter={StaticResource BoolToVis}}" />
+
+          <Border Margin="0,0,8,0" Padding="10,3" MaxWidth="160" VerticalAlignment="Center"
+                  CornerRadius="14" BorderThickness="1"
+                  BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.SystemButtonFaceBrushKey}}"
+                  Background="{DynamicResource {x:Static colors:EnvironmentColors.SystemButtonFaceBrushKey}}"
+                  Visibility="{Binding ShowCurrentModelProviderName, Converter={StaticResource BoolToVis}}"
+                  ToolTip="{Binding CurrentModelProviderName}">
+            <TextBlock Text="{Binding CurrentModelProviderName}" FontSize="11"
+                       Foreground="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowTextBrushKey}}"
+                       AutomationProperties.Name="{Binding CurrentModelProviderName}"
+                       TextTrimming="CharacterEllipsis" />
+          </Border>
 
           <Grid Margin="0,0,6,0"
                 Visibility="{Binding ShowWorkspaceSwitcherButton, Converter={StaticResource BoolToVis}}">
@@ -3106,11 +3118,6 @@
                         AutomationProperties.Name="Permissions"
                         AutomationProperties.HelpText="{Binding ApprovalModeHelpText}" />
               <StackPanel Margin="6,0,0,0" VerticalAlignment="Center">
-                <TextBlock Margin="0,2,0,0" FontSize="10" Opacity="0.75"
-                           MaxWidth="166"
-                           Text="{Binding SelectedThreadProviderText}" TextWrapping="Wrap"
-                           Visibility="{Binding ShowSelectedThreadProvider, Converter={StaticResource BoolToVis}}"
-                           AutomationProperties.Name="{Binding SelectedThreadProviderText}" />
                 <TextBlock Margin="0,2,0,0" FontSize="10" Opacity="0.75"
                            MaxWidth="166"
                            Text="{Binding ModelProviderStatusText}" TextWrapping="Wrap"

@@ -109,6 +109,7 @@ public sealed partial class ViewModelTests
         await WaitForAsync(() => bridge.LastReadGatewayOAuthRequest?.ProviderId == "azure");
 
         Assert.AreEqual("azure", vm.SelectedModelProviderId, "The provider catalog identifies the effective configured provider for OAuth.");
+        Assert.AreEqual("Azure", vm.CurrentModelProviderName, "A new conversation shows the provider marked as the configured default.");
         Assert.IsNull(bridge.LastListModelsRequest?.ModelProviderId, "New-conversation model listing must let the app-server use its configured default.");
         CollectionAssert.AreEqual(ConfiguredDefaultModelIds, vm.Models.ToArray());
 
@@ -123,13 +124,30 @@ public sealed partial class ViewModelTests
             bridge.ModelListCallCount > modelListCallsBeforeSavedThread
             && bridge.LastListModelsRequest?.ModelProviderId == "openai");
         Assert.AreEqual("openai", bridge.LastListModelsRequest?.ModelProviderId, "A saved conversation must use its stored provider.");
+        Assert.AreEqual("OpenAI", vm.CurrentModelProviderName, "A saved conversation shows its stored provider, resolved through the catalog.");
         Assert.IsTrue(vm.ShowSelectedThreadProvider);
         Assert.IsTrue(vm.SelectedThreadProviderText.Contains("OpenAI", StringComparison.Ordinal));
+
+        vm.SelectedThread = new ThreadSummary
+        {
+            Id = "named-saved-thread",
+            ModelProviderId = "openai",
+            ModelProviderName = "Saved OpenAI",
+        };
+        Assert.AreEqual("Saved OpenAI", vm.CurrentModelProviderName, "A saved provider name takes precedence over the catalog name.");
+
+        int modelListCallsBeforeUnknownProvider = bridge.ModelListCallCount;
+        vm.SelectedThread = new ThreadSummary { Id = "unknown-provider-thread", ModelProviderId = "future-provider" };
+        await WaitForAsync(() => bridge.ModelListCallCount > modelListCallsBeforeUnknownProvider);
+        Assert.AreEqual(LocalizedStrings.Get("Provider.Unknown"), vm.CurrentModelProviderName);
+        Assert.IsTrue(vm.ShowCurrentModelProviderName);
 
         int modelListCallsBeforeLegacyThread = bridge.ModelListCallCount;
         vm.SelectedThread = new ThreadSummary { Id = "legacy-thread" };
         await WaitForAsync(() => bridge.ModelListCallCount > modelListCallsBeforeLegacyThread);
         Assert.IsNull(bridge.LastListModelsRequest?.ModelProviderId, "A saved conversation without provider metadata must not inherit the configured provider.");
+        Assert.AreEqual(string.Empty, vm.CurrentModelProviderName);
+        Assert.IsFalse(vm.ShowCurrentModelProviderName);
     }
 
     [TestMethod]
@@ -145,6 +163,7 @@ public sealed partial class ViewModelTests
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
 
         vm.SelectedModelProviderId = "azure";
+        Assert.AreEqual("OpenAI", vm.CurrentModelProviderName, "The header follows the configured default instead of the legacy composer selection.");
         vm.SelectedThread = new ThreadSummary { Id = "saved-thread", ModelProviderId = "openai" };
 
         await RunCommandAsync(vm.NewThreadCommand);
@@ -153,6 +172,118 @@ public sealed partial class ViewModelTests
         Assert.IsNotNull(bridge.LastStartThreadRequest);
         Assert.IsNull(bridge.LastStartThreadRequest!.ModelProviderId, "The new conversation always follows the app-server configuration.");
         Assert.AreEqual("openai", vm.SelectedThread?.ModelProviderId, "The app-server starts the thread with its configured default.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_NewThreadWithoutProviderMetadataShowsConfiguredDefaultAndNotifiesRemoteUi()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "new-thread" }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await vm.PopulateModelsAsync();
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        var changedProperties = new List<string?>();
+        vm.PropertyChanged += (_, args) => changedProperties.Add(args.PropertyName);
+
+        await RunCommandAsync(vm.NewThreadCommand);
+
+        Assert.AreEqual("new-thread", vm.SelectedThread?.Id);
+        Assert.AreEqual("OpenAI", vm.CurrentModelProviderName);
+        Assert.IsTrue(vm.ShowCurrentModelProviderName);
+        CollectionAssert.Contains(changedProperties, nameof(ChatViewModel.CurrentModelProviderName));
+        CollectionAssert.Contains(changedProperties, nameof(ChatViewModel.ShowCurrentModelProviderName));
+
+        vm.SelectedThread = new ThreadSummary { Id = "legacy-thread" };
+        Assert.AreEqual(string.Empty, vm.CurrentModelProviderName, "A providerless historical thread must not inherit a new conversation's provider snapshot.");
+        Assert.IsFalse(vm.ShowCurrentModelProviderName);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_NewThreadWithoutProviderMetadataShowsDefaultWhenCatalogArrivesLater()
+    {
+        var catalogRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var catalogResponse = new TaskCompletionSource<ListModelProvidersResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+            ListModelProvidersHandler = (_, _) =>
+            {
+                catalogRequested.TrySetResult();
+#pragma warning disable VSTHRD003 // The test controls the response to verify late catalog delivery.
+                return catalogResponse.Task;
+#pragma warning restore VSTHRD003
+            },
+            SetDefaultModelProviderHandler = (_, _) => Task.FromResult(ProviderCatalog(defaultProviderId: "azure")),
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "new-thread" }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        Task ready = bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAsync(() => vm.Status.State == WorkerConnectionState.Ready);
+        Task catalogLoad = vm.PopulateModelsAsync();
+        await catalogRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await RunCommandAsync(vm.NewThreadCommand);
+
+        Assert.AreEqual("new-thread", vm.SelectedThread?.Id);
+        Assert.IsFalse(vm.ShowCurrentModelProviderName, "The provider label stays hidden until the configured catalog is known.");
+
+        catalogResponse.TrySetResult(ProviderCatalog(defaultProviderId: "openai"));
+        await Task.WhenAll(ready, catalogLoad).WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitForAsync(() => vm.ShowCurrentModelProviderName);
+
+        Assert.AreEqual("OpenAI", vm.CurrentModelProviderName);
+
+        ThreadSummary createdThread = vm.SelectedThread!;
+        vm.SelectedThread = null;
+        vm.SelectedModelProviderId = "azure";
+        await RunCommandAsync(vm.SetDefaultModelProviderCommand);
+        Assert.IsTrue(vm.ModelProviders.Single(provider => provider.Id == "azure").IsDefault);
+
+        vm.SelectedThread = createdThread;
+        Assert.AreEqual("OpenAI", vm.CurrentModelProviderName, "A created conversation keeps the provider first resolved when its late catalog arrives.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_LateDefaultDoesNotRelabelThreadWhenInitialCatalogHasNoDefault()
+    {
+        var catalogRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var catalogResponse = new TaskCompletionSource<ListModelProvidersResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+            ListModelProvidersHandler = (_, _) =>
+            {
+                catalogRequested.TrySetResult();
+#pragma warning disable VSTHRD003 // The test controls the response to verify late catalog delivery.
+                return catalogResponse.Task;
+#pragma warning restore VSTHRD003
+            },
+            SetDefaultModelProviderHandler = (_, _) => Task.FromResult(ProviderCatalog(defaultProviderId: "azure")),
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "new-thread" }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        Task ready = bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAsync(() => vm.Status.State == WorkerConnectionState.Ready);
+        Task catalogLoad = vm.PopulateModelsAsync();
+        await catalogRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await RunCommandAsync(vm.NewThreadCommand);
+        ThreadSummary createdThread = vm.SelectedThread!;
+        Assert.IsFalse(vm.ShowCurrentModelProviderName);
+
+        catalogResponse.TrySetResult(ProviderCatalog(defaultProviderId: "missing-provider"));
+        await Task.WhenAll(ready, catalogLoad).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(vm.ShowCurrentModelProviderName, "The first catalog without a default leaves the new conversation's provider unresolved.");
+
+        vm.SelectedThread = null;
+        vm.SelectedModelProviderId = "azure";
+        await RunCommandAsync(vm.SetDefaultModelProviderCommand);
+        Assert.IsTrue(vm.ModelProviders.Single(provider => provider.Id == "azure").IsDefault);
+
+        vm.SelectedThread = createdThread;
+        Assert.AreEqual(string.Empty, vm.CurrentModelProviderName, "A later default is not assigned to a conversation whose first catalog had no default.");
+        Assert.IsFalse(vm.ShowCurrentModelProviderName);
     }
 
     [TestMethod]
@@ -428,6 +559,7 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(1, bridge.SetDefaultModelProviderCallCount, "The default action must issue one write with no retry.");
         Assert.AreEqual("azure", bridge.LastSetDefaultModelProviderRequest?.ProviderId);
         Assert.IsTrue(vm.ModelProviders.Single(provider => provider.Id == "azure").IsDefault);
+        Assert.AreEqual("Azure", vm.CurrentModelProviderName, "The header follows the catalog's updated configured default.");
         Assert.IsFalse(vm.CanSetDefaultModelProvider);
         Assert.IsTrue(vm.ShowModelProviderStatus);
     }
@@ -1245,6 +1377,8 @@ public sealed partial class ViewModelTests
 
         Assert.IsNull(vm.SelectedModelProviderId);
         Assert.AreEqual(0, vm.ModelProviders.Count);
+        Assert.AreEqual(string.Empty, vm.CurrentModelProviderName);
+        Assert.IsFalse(vm.ShowCurrentModelProviderName);
     }
 
     [TestMethod]

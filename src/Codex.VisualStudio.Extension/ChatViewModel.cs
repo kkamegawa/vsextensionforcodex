@@ -3614,6 +3614,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         // New conversations omit the provider so the app-server uses its effective Codex configuration.
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        ModelProviderInfo? defaultProvider = ModelProviders.FirstOrDefault(static provider => provider.IsDefault);
+        string? defaultProviderId = defaultProvider?.Id;
+        string? defaultProviderName = defaultProvider?.Name;
         ThreadSummary? thread = null;
         StreamJsonRpc.RemoteInvocationException? providerStartFailure = null;
         bool started = await RunTrackedMutationAsync("New conversation", owner, async () =>
@@ -3663,6 +3666,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 unassignedPlanModeEnabled = false;
             }
 
+            RememberCreatedThreadProviderFallback(thread, defaultProviderId, defaultProviderName);
+
             ResetTranscriptSearchForThreadChange();
             lock (threadHistoryStateGate)
             {
@@ -3674,6 +3679,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             OnGoalThreadChanged(thread.Id);
             IsThreadJoined = true;
             OnPropertyChanged(nameof(SelectedThread));
+            NotifyModelProviderPresentationChanged();
             ThreadReadStateStatusText = string.Empty;
             NotifySelectedThreadReadStateChanged();
             OnPropertyChanged(nameof(IsHistoryOnly));
@@ -7799,6 +7805,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             OnGoalThreadChanged(thread.Id);
             IsThreadJoined = true;
             OnPropertyChanged(nameof(SelectedThread));
+            NotifyModelProviderPresentationChanged();
             ThreadReadStateStatusText = string.Empty;
             NotifySelectedThreadReadStateChanged();
             OnPropertyChanged(nameof(IsHistoryOnly));

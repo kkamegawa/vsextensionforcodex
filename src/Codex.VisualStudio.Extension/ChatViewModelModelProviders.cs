@@ -8,6 +8,10 @@ namespace Codex.VisualStudio.Extension;
 public sealed partial class ChatViewModel
 {
     private readonly object modelProviderCatalogSync = new();
+    private readonly object createdThreadProviderSnapshotsSync = new();
+    private readonly Dictionary<string, CreatedThreadProviderSnapshot> createdThreadProviderSnapshots = new(StringComparer.Ordinal);
+    private CreatedThreadProviderSnapshot? modelProviderCatalogDefaultProviderSnapshot;
+    private bool modelProviderCatalogDefaultProviderResolved;
     private OwnerSnapshot? modelProviderCatalogOwner;
     private bool modelProviderCatalogLoaded;
     private bool isApplyingModelProviderCatalog;
@@ -19,6 +23,8 @@ public sealed partial class ChatViewModel
     private long modelProviderSelectionGeneration;
     private string? selectedModelProviderId;
     private string modelProviderStatusText = string.Empty;
+
+    private sealed record CreatedThreadProviderSnapshot(string? ProviderId, string? ProviderName, bool IsResolved);
     private readonly string modelProviderFixedDefaultText = LocalizedStrings.Get("Provider.FixedDefault");
     private readonly string setDefaultModelProviderText = LocalizedStrings.Get("Provider.SetDefault");
     private readonly string setDefaultModelProviderToolTip = LocalizedStrings.Get("Provider.SetDefaultTooltip");
@@ -57,6 +63,141 @@ public sealed partial class ChatViewModel
         => !string.IsNullOrWhiteSpace(SelectedThread?.ModelProviderId);
 
     [DataMember]
+    public bool ShowCurrentModelProviderName
+        => !string.IsNullOrWhiteSpace(CurrentModelProviderName);
+
+    [DataMember]
+    public string CurrentModelProviderName
+    {
+        get
+        {
+            if (SelectedThread is { } thread)
+            {
+                if (string.IsNullOrWhiteSpace(thread.ModelProviderId))
+                {
+                    return TryGetCreatedThreadProviderName(thread, out string createdThreadProviderName)
+                        ? createdThreadProviderName
+                        : string.Empty;
+                }
+
+                string? name = thread.ModelProviderName;
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    name = ModelProviders.FirstOrDefault(provider =>
+                        string.Equals(provider.Id, thread.ModelProviderId, StringComparison.Ordinal))?.Name;
+                }
+
+                return string.IsNullOrWhiteSpace(name)
+                    ? LocalizedStrings.Get("Provider.Unknown")
+                    : SafeMarkdownService.ToSafeLiteralText(name);
+            }
+
+            return ModelProviders.FirstOrDefault(provider => provider.IsDefault)?.Name ?? string.Empty;
+        }
+    }
+
+    private bool TryGetCreatedThreadProviderName(ThreadSummary thread, out string providerName)
+    {
+        providerName = string.Empty;
+        CreatedThreadProviderSnapshot? snapshot;
+        lock (createdThreadProviderSnapshotsSync)
+        {
+            if (!createdThreadProviderSnapshots.TryGetValue(thread.Id, out snapshot))
+            {
+                return false;
+            }
+        }
+
+        string? name = thread.ModelProviderName;
+        if (string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(snapshot.ProviderId))
+        {
+            name = ModelProviders.FirstOrDefault(provider =>
+                string.Equals(provider.Id, snapshot.ProviderId, StringComparison.Ordinal))?.Name;
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            name = snapshot.ProviderName;
+        }
+
+        if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(snapshot.ProviderId) && !snapshot.IsResolved)
+        {
+            name = ModelProviders.FirstOrDefault(provider => provider.IsDefault)?.Name;
+        }
+
+        if (string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(snapshot.ProviderId))
+        {
+            name = LocalizedStrings.Get("Provider.Unknown");
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        providerName = SafeMarkdownService.ToSafeLiteralText(name);
+        return !string.IsNullOrWhiteSpace(providerName);
+    }
+
+    private void RememberCreatedThreadProviderFallback(ThreadSummary thread, string? providerId, string? providerName)
+    {
+        if (string.IsNullOrWhiteSpace(thread.Id) || !string.IsNullOrWhiteSpace(thread.ModelProviderId))
+        {
+            return;
+        }
+
+        string? resolvedProviderId = string.IsNullOrWhiteSpace(providerId) ? null : providerId;
+        string? resolvedProviderName = string.IsNullOrWhiteSpace(providerName)
+            ? null
+            : SafeMarkdownService.ToSafeLiteralText(providerName);
+        lock (createdThreadProviderSnapshotsSync)
+        {
+            bool isResolved = resolvedProviderId is not null || resolvedProviderName is not null;
+            if (!isResolved && modelProviderCatalogDefaultProviderResolved)
+            {
+                resolvedProviderId = modelProviderCatalogDefaultProviderSnapshot?.ProviderId;
+                resolvedProviderName = modelProviderCatalogDefaultProviderSnapshot?.ProviderName;
+                isResolved = true;
+            }
+
+            createdThreadProviderSnapshots[thread.Id] = new CreatedThreadProviderSnapshot(
+                resolvedProviderId,
+                resolvedProviderName,
+                isResolved);
+        }
+    }
+
+    private void CaptureCreatedThreadProviderDefaultsFromCatalog()
+    {
+        ModelProviderInfo? defaultProvider = ModelProviders.FirstOrDefault(static provider => provider.IsDefault);
+        CreatedThreadProviderSnapshot? defaultProviderSnapshot = defaultProvider is null
+            || string.IsNullOrWhiteSpace(defaultProvider.Id)
+                ? null
+                : new CreatedThreadProviderSnapshot(
+                    defaultProvider.Id,
+                    string.IsNullOrWhiteSpace(defaultProvider.Name)
+                        ? null
+                        : SafeMarkdownService.ToSafeLiteralText(defaultProvider.Name),
+                    IsResolved: true);
+
+        lock (createdThreadProviderSnapshotsSync)
+        {
+            modelProviderCatalogDefaultProviderSnapshot = defaultProviderSnapshot;
+            modelProviderCatalogDefaultProviderResolved = true;
+
+            foreach (string threadId in createdThreadProviderSnapshots.Keys.ToArray())
+            {
+                CreatedThreadProviderSnapshot snapshot = createdThreadProviderSnapshots[threadId];
+                if (!snapshot.IsResolved)
+                {
+                    createdThreadProviderSnapshots[threadId] = defaultProviderSnapshot
+                        ?? new CreatedThreadProviderSnapshot(ProviderId: null, ProviderName: null, IsResolved: true);
+                }
+            }
+        }
+    }
+
+    [DataMember]
     public string SelectedThreadProviderText
     {
         get
@@ -67,19 +208,7 @@ public sealed partial class ChatViewModel
                 return string.Empty;
             }
 
-            string? name = thread.ModelProviderName;
-            bool fallbackIsAlreadySafe = false;
-            if (string.IsNullOrWhiteSpace(name))
-            {
-                name = ModelProviders.FirstOrDefault(provider =>
-                    string.Equals(provider.Id, thread.ModelProviderId, StringComparison.Ordinal))?.Name;
-                fallbackIsAlreadySafe = true;
-            }
-
-            string safeName = string.IsNullOrWhiteSpace(name)
-                ? LocalizedStrings.Get("Provider.Unknown")
-                : fallbackIsAlreadySafe ? name : SafeMarkdownService.ToSafeLiteralText(name);
-            return LocalizedStrings.Format("Provider.SavedConversation", safeName);
+            return LocalizedStrings.Format("Provider.SavedConversation", CurrentModelProviderName);
         }
     }
 
@@ -223,6 +352,12 @@ public sealed partial class ChatViewModel
     {
         Interlocked.Increment(ref modelProviderCatalogGeneration);
         Interlocked.Increment(ref modelProviderSelectionGeneration);
+        lock (createdThreadProviderSnapshotsSync)
+        {
+            createdThreadProviderSnapshots.Clear();
+            modelProviderCatalogDefaultProviderSnapshot = null;
+            modelProviderCatalogDefaultProviderResolved = false;
+        }
         lock (modelProviderCatalogSync)
         {
             modelProviderCatalogOwner = null;
@@ -253,6 +388,8 @@ public sealed partial class ChatViewModel
         OnPropertyChanged(nameof(IsModelProviderSelectorEnabled));
         OnPropertyChanged(nameof(ShowSelectedThreadProvider));
         OnPropertyChanged(nameof(SelectedThreadProviderText));
+        OnPropertyChanged(nameof(ShowCurrentModelProviderName));
+        OnPropertyChanged(nameof(CurrentModelProviderName));
         OnPropertyChanged(nameof(ModelProviderSelectionHelpText));
         OnPropertyChanged(nameof(ShowFixedModelProviderDefaultNotice));
         OnPropertyChanged(nameof(ShowModelProviderStatus));
@@ -446,6 +583,7 @@ public sealed partial class ChatViewModel
             isApplyingModelProviderCatalog = false;
         }
 
+        CaptureCreatedThreadProviderDefaultsFromCatalog();
         modelProviderCanChangeDefault = result.CanChangeDefault;
         lock (modelProviderCatalogSync)
         {

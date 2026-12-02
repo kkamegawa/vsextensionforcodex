@@ -6221,6 +6221,8 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(xaml.Contains("{Binding OpenAccountSecuritySetupCommand}", StringComparison.Ordinal));
         Assert.IsTrue(xaml.Contains("{Binding DismissAccountSecuritySetupCommand}", StringComparison.Ordinal));
         Assert.IsTrue(xaml.Contains("{Binding ShowAccountAction,", StringComparison.Ordinal));
+        Assert.IsNotNull(typeof(ChatViewModel).GetProperty(nameof(ChatViewModel.CurrentModelProviderName))?.GetCustomAttribute<DataMemberAttribute>());
+        Assert.IsNotNull(typeof(ChatViewModel).GetProperty(nameof(ChatViewModel.ShowCurrentModelProviderName))?.GetCustomAttribute<DataMemberAttribute>());
         Assert.IsTrue(xaml.Contains("{Binding StatusDetailText}", StringComparison.Ordinal));
         Assert.IsTrue(xaml.Contains("ItemsSource=\"{Binding ServiceTiers}\"", StringComparison.Ordinal));
         Assert.IsTrue(xaml.Contains("SelectedValue=\"{Binding SelectedServiceTierId, Mode=TwoWay}\"", StringComparison.Ordinal));
@@ -6237,8 +6239,25 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(xaml.Contains("{Binding SelectedModelProviderId", StringComparison.Ordinal), "The composer has no provider selector.");
         Assert.IsFalse(xaml.Contains("{Binding SetDefaultModelProviderCommand}", StringComparison.Ordinal), "The composer cannot write the provider default.");
         Assert.IsFalse(xaml.Contains("{Binding ShowFixedModelProviderDefaultNotice", StringComparison.Ordinal));
-        Assert.IsTrue(xaml.Contains("{Binding SelectedThreadProviderText}", StringComparison.Ordinal), "Saved conversations retain read-only provider information.");
+        Assert.IsFalse(xaml.Contains("{Binding SelectedThreadProviderText}", StringComparison.Ordinal), "Saved conversation provider information is shown in the header.");
+        Assert.IsTrue(xaml.Contains("{Binding CurrentModelProviderName}", StringComparison.Ordinal), "The header shows the active provider name.");
+        Assert.IsTrue(xaml.Contains("{Binding ShowCurrentModelProviderName, Converter={StaticResource BoolToVis}}", StringComparison.Ordinal));
         Assert.IsTrue(xaml.Contains("{Binding ModelProviderStatusText}", StringComparison.Ordinal), "Provider status guidance remains visible.");
+        XElement? accountAction = document.Descendants().SingleOrDefault(element =>
+            element.Name.LocalName == "Button"
+            && element.Attribute("Content")?.Value == "{Binding AccountActionText}");
+        XElement? providerLabel = document.Descendants().SingleOrDefault(element =>
+            element.Name.LocalName == "TextBlock"
+            && element.Attribute("Text")?.Value == "{Binding CurrentModelProviderName}"
+            && element.Attribute("AutomationProperties.Name")?.Value == "{Binding CurrentModelProviderName}");
+        Assert.IsNotNull(accountAction);
+        Assert.IsNotNull(providerLabel);
+        XElement? providerContainer = providerLabel.Parent;
+        Assert.IsNotNull(providerContainer);
+        Assert.AreSame(accountAction.Parent, providerContainer.Parent, "The provider label is adjacent to the account action in the wrapping header toolbar.");
+        Assert.AreEqual("{Binding CurrentModelProviderName}", providerContainer.Attribute("ToolTip")?.Value);
+        Assert.IsFalse(providerContainer.DescendantsAndSelf().Attributes().Any(attribute =>
+            attribute.Name.LocalName is "Command" or "SelectedItem" or "SelectedValue"), "The provider display is read-only.");
         XElement? modelPicker = document.Descendants()
             .SingleOrDefault(element => element.Name.LocalName == "ComboBox"
                 && (string?)element.Attribute("ItemsSource") == "{Binding Models}"
@@ -7626,13 +7645,25 @@ public sealed partial class ViewModelTests
                 {
                     ReviewThreadId = "thread-review",
                     TurnId = "turn-review",
-                    CreatedThread = new ThreadSummary { Id = "thread-review" },
+                    CreatedThread = new ThreadSummary
+                    {
+                        Id = "thread-review",
+                        ModelProviderId = "azure",
+                        ModelProviderName = "Azure",
+                    },
                 });
             },
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "thread-1" });
-        vm.SelectedThread = new ThreadSummary { Id = "thread-1" };
+        vm.SelectedThread = new ThreadSummary
+        {
+            Id = "thread-1",
+            ModelProviderId = "openai",
+            ModelProviderName = "OpenAI",
+        };
+        var providerHeaderNotifications = new List<string?>();
+        vm.PropertyChanged += (_, args) => providerHeaderNotifications.Add(args.PropertyName);
         vm.ComposerText = "/review --new-thread custom check the queued review";
         await RunCommandAsync(vm.JoinThreadCommand);
         await bridge.PublishStateAsync(new WorkerStatus
@@ -7645,6 +7676,7 @@ public sealed partial class ViewModelTests
         await InvokeComposerSendAsync(vm);
         Assert.AreEqual(0, bridge.ReviewCallCount);
         Assert.IsNull(bridge.LastSteerTurnRequest);
+        providerHeaderNotifications.Clear();
 
         await bridge.PublishStateAsync(new WorkerStatus
         {
@@ -7656,6 +7688,9 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(1, bridge.ReviewCallCount);
         Assert.IsTrue(vm.IsThreadJoined);
         Assert.IsTrue(vm.Threads.Any(thread => thread.Id == "thread-review"));
+        Assert.AreEqual("Azure", vm.CurrentModelProviderName);
+        CollectionAssert.Contains(providerHeaderNotifications, nameof(ChatViewModel.CurrentModelProviderName));
+        CollectionAssert.Contains(providerHeaderNotifications, nameof(ChatViewModel.ShowCurrentModelProviderName));
     }
 
     [TestMethod]
