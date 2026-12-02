@@ -158,7 +158,7 @@ Worker はペイロードを JSON 要素として読み取るため、Worker が
 
 **利用条件:** `Baseline`。`thread/search` には `experimentalApi` が必要です。
 
-- **アーカイブ:** 履歴一覧に「アーカイブ」を、アーカイブ済みの表示に「アーカイブ解除」を置き、`thread/archive` と `thread/unarchive` を使います。アーカイブ済みの表示は `archived: true` の `thread/list` を使います。`thread/archived` と `thread/unarchived` の通知で一覧を更新します。
+- **アーカイブ:** 履歴一覧に「アーカイブ」を、アーカイブ済みの表示に「アーカイブ解除」を置き、`thread/archive` と `thread/unarchive` を使います。アーカイブ済みの表示は、各ページで `archived: true` の `thread/list` を使い、`cli`、`vscode`、`appServer`、`unknown` を取得します。`unknown` を含めることで、作成元が分類されていない保存済みの会話も一覧から開けます。未アーカイブの表示では `cli`、`vscode`、`appServer` を取得します。`thread/archived` と `thread/unarchived` の通知で一覧を更新します。
 - **削除:** 「削除」は `thread/delete` で会話を完全に削除します。送信前に `VisualStudioExtensibility.Shell().ShowPromptAsync` を使った Visual Studio 標準のモーダル確認を表示します。会話名、削除を取り消せないこと、ローカルファイルの変更は保持されることを示し、OK／キャンセルを表示して、キャンセルを既定にします。キャンセル、Esc、またはダイアログを閉じた場合は変更要求を送りません。OK の後、所有者、選択中の会話、App Server の Ready 状態、ターン実行中かどうか、リンクされた子会話を再確認してから削除を送ります。操作は `IApprovalPolicyEngine` を通し、`thread/deleted` で一覧から取り除きます。
 - **巻き戻し:** ページング履歴を持つ参加中の会話のターンに「このターンの前まで巻き戻す」を置きます。確認ダイアログで、そのターンと以降のすべてのターンが会話履歴から削除されること、ローカルのファイル変更は元に戻らないことを明記します。操作は `IApprovalPolicyEngine` を通し、`threadId` と `beforeTurnId` を指定して `thread/revert` を送ります。その後、返されたカーソルで `thread/turns/list` と `thread/items/list` からトランスクリプトを読み直します。実行中のターンがある間は使えません。
 - **検索:** `experimentalApi` がある場合、履歴一覧の検索欄は `searchTerm` を指定して `thread/search` を呼び、各結果の会話と `snippet` を表示します。ない場合は、既存の `thread/list.searchTerm` によるタイトルの絞り込みのままです。スニペットは `SafeMarkdownService.ToSafeLiteralText` を通します。
