@@ -246,6 +246,47 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_LateDefaultDoesNotRelabelThreadWhenInitialCatalogHasNoDefault()
+    {
+        var catalogRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var catalogResponse = new TaskCompletionSource<ListModelProvidersResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+            ListModelProvidersHandler = (_, _) =>
+            {
+                catalogRequested.TrySetResult();
+#pragma warning disable VSTHRD003 // The test controls the response to verify late catalog delivery.
+                return catalogResponse.Task;
+#pragma warning restore VSTHRD003
+            },
+            SetDefaultModelProviderHandler = (_, _) => Task.FromResult(ProviderCatalog(defaultProviderId: "azure")),
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "new-thread" }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        Task ready = bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAsync(() => vm.Status.State == WorkerConnectionState.Ready);
+        Task catalogLoad = vm.PopulateModelsAsync();
+        await catalogRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await RunCommandAsync(vm.NewThreadCommand);
+        ThreadSummary createdThread = vm.SelectedThread!;
+        Assert.IsFalse(vm.ShowCurrentModelProviderName);
+
+        catalogResponse.TrySetResult(ProviderCatalog(defaultProviderId: "missing-provider"));
+        await Task.WhenAll(ready, catalogLoad).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(vm.ShowCurrentModelProviderName, "The first catalog without a default leaves the new conversation's provider unresolved.");
+
+        vm.SelectedThread = null;
+        vm.SelectedModelProviderId = "azure";
+        await RunCommandAsync(vm.SetDefaultModelProviderCommand);
+        Assert.IsTrue(vm.ModelProviders.Single(provider => provider.Id == "azure").IsDefault);
+
+        vm.SelectedThread = createdThread;
+        Assert.AreEqual(string.Empty, vm.CurrentModelProviderName, "A later default is not assigned to a conversation whose first catalog had no default.");
+        Assert.IsFalse(vm.ShowCurrentModelProviderName);
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_SavedThreadProviderLoadsModelsAndOAuthWhenCatalogIsNotLoaded()
     {
         var bridge = new FakeWorkerBridge

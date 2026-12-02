@@ -11,6 +11,7 @@ public sealed partial class ChatViewModel
     private readonly object createdThreadProviderSnapshotsSync = new();
     private readonly Dictionary<string, CreatedThreadProviderSnapshot> createdThreadProviderSnapshots = new(StringComparer.Ordinal);
     private CreatedThreadProviderSnapshot? modelProviderCatalogDefaultProviderSnapshot;
+    private bool modelProviderCatalogDefaultProviderResolved;
     private OwnerSnapshot? modelProviderCatalogOwner;
     private bool modelProviderCatalogLoaded;
     private bool isApplyingModelProviderCatalog;
@@ -23,7 +24,7 @@ public sealed partial class ChatViewModel
     private string? selectedModelProviderId;
     private string modelProviderStatusText = string.Empty;
 
-    private sealed record CreatedThreadProviderSnapshot(string? ProviderId, string? ProviderName);
+    private sealed record CreatedThreadProviderSnapshot(string? ProviderId, string? ProviderName, bool IsResolved);
     private readonly string modelProviderFixedDefaultText = LocalizedStrings.Get("Provider.FixedDefault");
     private readonly string setDefaultModelProviderText = LocalizedStrings.Get("Provider.SetDefault");
     private readonly string setDefaultModelProviderToolTip = LocalizedStrings.Get("Provider.SetDefaultTooltip");
@@ -119,7 +120,7 @@ public sealed partial class ChatViewModel
             name = snapshot.ProviderName;
         }
 
-        if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(snapshot.ProviderId))
+        if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(snapshot.ProviderId) && !snapshot.IsResolved)
         {
             name = ModelProviders.FirstOrDefault(provider => provider.IsDefault)?.Name;
         }
@@ -151,15 +152,18 @@ public sealed partial class ChatViewModel
             : SafeMarkdownService.ToSafeLiteralText(providerName);
         lock (createdThreadProviderSnapshotsSync)
         {
-            if (resolvedProviderId is null && resolvedProviderName is null)
+            bool isResolved = resolvedProviderId is not null || resolvedProviderName is not null;
+            if (!isResolved && modelProviderCatalogDefaultProviderResolved)
             {
                 resolvedProviderId = modelProviderCatalogDefaultProviderSnapshot?.ProviderId;
                 resolvedProviderName = modelProviderCatalogDefaultProviderSnapshot?.ProviderName;
+                isResolved = true;
             }
 
             createdThreadProviderSnapshots[thread.Id] = new CreatedThreadProviderSnapshot(
                 resolvedProviderId,
-                resolvedProviderName);
+                resolvedProviderName,
+                isResolved);
         }
     }
 
@@ -171,22 +175,23 @@ public sealed partial class ChatViewModel
                 ? null
                 : new CreatedThreadProviderSnapshot(
                     defaultProvider.Id,
-                    string.IsNullOrWhiteSpace(defaultProvider.Name) ? null : defaultProvider.Name);
+                    string.IsNullOrWhiteSpace(defaultProvider.Name)
+                        ? null
+                        : SafeMarkdownService.ToSafeLiteralText(defaultProvider.Name),
+                    IsResolved: true);
 
         lock (createdThreadProviderSnapshotsSync)
         {
             modelProviderCatalogDefaultProviderSnapshot = defaultProviderSnapshot;
-            if (defaultProviderSnapshot is null)
-            {
-                return;
-            }
+            modelProviderCatalogDefaultProviderResolved = true;
 
             foreach (string threadId in createdThreadProviderSnapshots.Keys.ToArray())
             {
                 CreatedThreadProviderSnapshot snapshot = createdThreadProviderSnapshots[threadId];
-                if (snapshot.ProviderId is null && snapshot.ProviderName is null)
+                if (!snapshot.IsResolved)
                 {
-                    createdThreadProviderSnapshots[threadId] = defaultProviderSnapshot;
+                    createdThreadProviderSnapshots[threadId] = defaultProviderSnapshot
+                        ?? new CreatedThreadProviderSnapshot(ProviderId: null, ProviderName: null, IsResolved: true);
                 }
             }
         }
@@ -351,6 +356,7 @@ public sealed partial class ChatViewModel
         {
             createdThreadProviderSnapshots.Clear();
             modelProviderCatalogDefaultProviderSnapshot = null;
+            modelProviderCatalogDefaultProviderResolved = false;
         }
         lock (modelProviderCatalogSync)
         {
