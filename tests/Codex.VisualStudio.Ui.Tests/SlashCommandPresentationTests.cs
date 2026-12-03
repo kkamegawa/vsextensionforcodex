@@ -9,6 +9,8 @@ public sealed class SlashCommandPresentationTests
 {
     private const string ResourceName = "Codex.VisualStudio.Extension.ToolWindows.ChatToolWindowContent.xaml";
     private static readonly XNamespace Presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+    private static readonly XNamespace VisualStudioExtensibility = "http://schemas.microsoft.com/visualstudio/extensibility/2022/xaml";
+    private static readonly XNamespace Xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
     private static readonly string[] SelectedChipCommands =
     [
         "{Binding RemoveCommand}",
@@ -312,10 +314,19 @@ public sealed class SlashCommandPresentationTests
         Assert.AreEqual("120", headerScrollViewer.Attribute("MaxHeight")?.Value,
             "History filters and status must scroll within a bounded header on short tool-window viewports.");
 
-        XElement historySearch = historyPanel.Descendants(Presentation + "TextBox")
-            .Single(element => element.Attribute(xaml + "Name")?.Value == "HistorySearchInput");
+        XElement historySearch = historyPanel.Descendants()
+            .Single(element => element.Name.LocalName == "SearchBox"
+                && element.Attribute(Xaml + "Name")?.Value == "HistorySearchInput");
         Assert.AreEqual("{Binding HistorySearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}",
             historySearch.Attribute("Text")?.Value);
+        Assert.AreEqual("True", historySearch.Attribute("ShowSearchButton")?.Value);
+        Assert.AreEqual("False", historySearch.Attribute("AllowRecentItems")?.Value,
+            "History search terms must not be retained by the Visual Studio search history.");
+        XElement historySearchHandler = historySearch.Descendants(VisualStudioExtensibility + "EventHandler")
+            .Single(element => element.Attribute("Event")?.Value == "Searching");
+        Assert.AreEqual("{Binding SearchHistoryCommand}", historySearchHandler.Attribute("Command")?.Value);
+        Assert.AreEqual("{Binding Text, ElementName=HistorySearchInput}",
+            historySearchHandler.Attribute("CommandParameter")?.Value);
         Assert.IsTrue(document.Root!
             .Descendants(Presentation + "DataTrigger")
             .Any(trigger => trigger.Attribute("Binding")?.Value == "{Binding IsHistoryOpen}"

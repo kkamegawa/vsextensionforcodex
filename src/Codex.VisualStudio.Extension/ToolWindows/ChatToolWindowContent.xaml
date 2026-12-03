@@ -1,5 +1,7 @@
 ﻿<DataTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
               xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+              xmlns:vs="http://schemas.microsoft.com/visualstudio/extensibility/2022/xaml"
+              xmlns:vscontrols="clr-namespace:Microsoft.VisualStudio.Shell.Controls;assembly=Microsoft.VisualStudio.Shell.Styles"
               xmlns:styles="clr-namespace:Microsoft.VisualStudio.Shell;assembly=Microsoft.VisualStudio.Shell.15.0"
               xmlns:colors="clr-namespace:Microsoft.VisualStudio.PlatformUI;assembly=Microsoft.VisualStudio.Shell.15.0">
   <!-- Root grid inherits VS tool window theming. VS Shell resources resolve at runtime inside
@@ -1698,21 +1700,22 @@
               <Button Margin="8,0,0,0" Content="Close" Command="{Binding CloseTranscriptSearchCommand}"
                       Style="{StaticResource SmallRoundButtonStyle}" AutomationProperties.Name="Close conversation search" />
             </WrapPanel>
-            <Grid Grid.Row="1" Margin="0,6,0,0">
-              <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-              </Grid.ColumnDefinitions>
-              <TextBox x:Name="TranscriptSearchInput" Grid.Column="0" MinWidth="60" Text="{Binding TranscriptSearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                       AutomationProperties.Name="Search conversation text">
-                <TextBox.InputBindings>
-                  <KeyBinding Key="Return" Command="{Binding SearchTranscriptCommand}" />
+            <vscontrols:SearchBox Grid.Row="1" x:Name="TranscriptSearchInput" Margin="0,6,0,0" MinWidth="60"
+                                  Text="{Binding TranscriptSearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                  ShowSearchButton="True" AllowRecentItems="False"
+                                  ToolTip="Find conversation matches"
+                                  AutomationProperties.Name="Search conversation text"
+                                  AutomationProperties.HelpText="Find conversation matches">
+                <vscontrols:SearchBox.InputBindings>
                   <KeyBinding Key="Escape" Command="{Binding CloseTranscriptSearchCommand}" />
-                </TextBox.InputBindings>
-              </TextBox>
-              <Button Grid.Column="1" Margin="6,0,0,0" Content="Search" Command="{Binding SearchTranscriptCommand}"
-                      Style="{StaticResource SmallRoundButtonStyle}" AutomationProperties.Name="Find conversation matches" />
-            </Grid>
+                </vscontrols:SearchBox.InputBindings>
+                <vs:ExtensibilityUICommands.EventHandlers>
+                  <vs:EventHandlerCollection>
+                    <vs:EventHandler Event="Searching" Command="{Binding SearchTranscriptCommand}"
+                                     CommandParameter="{Binding Text, ElementName=TranscriptSearchInput}" />
+                  </vs:EventHandlerCollection>
+                </vs:ExtensibilityUICommands.EventHandlers>
+            </vscontrols:SearchBox>
             <WrapPanel Grid.Row="2" Margin="0,4,0,0">
               <TextBlock Text="{Binding TranscriptSearchStatusText}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
               <Button Margin="6,0,0,0" Content="Cancel" Command="{Binding CancelTranscriptSearchCommand}"
@@ -2059,16 +2062,18 @@
                             ToolTip="{Binding SectionFilterToolTipText}"
                             AutomationProperties.Name="{Binding ThreadSectionsAutomationName}" />
                 </Grid>
-                <DockPanel Margin="0,0,0,4">
-                  <Button DockPanel.Dock="Right" Margin="4,0,0,0" Content="{Binding HistorySearchButtonText}"
-                          Command="{Binding SearchHistoryCommand}"
-                          Style="{StaticResource SmallRoundButtonStyle}"
-                          AutomationProperties.Name="{Binding HistorySearchButtonAutomationName}" />
-                  <TextBox x:Name="HistorySearchInput"
-                           Text="{Binding HistorySearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                           ToolTip="{Binding HistorySearchToolTipText}"
-                           AutomationProperties.Name="{Binding HistorySearchAutomationName}" />
-                </DockPanel>
+                <vscontrols:SearchBox x:Name="HistorySearchInput"
+                                      Text="{Binding HistorySearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                      ShowSearchButton="True" AllowRecentItems="False"
+                                      ToolTip="{Binding HistorySearchToolTipText}"
+                                      AutomationProperties.Name="{Binding HistorySearchAutomationName}">
+                  <vs:ExtensibilityUICommands.EventHandlers>
+                    <vs:EventHandlerCollection>
+                      <vs:EventHandler Event="Searching" Command="{Binding SearchHistoryCommand}"
+                                       CommandParameter="{Binding Text, ElementName=HistorySearchInput}" />
+                    </vs:EventHandlerCollection>
+                  </vs:ExtensibilityUICommands.EventHandlers>
+                </vscontrols:SearchBox>
                 <TextBlock Margin="2,2" Text="{Binding HistoryStatusText}" TextWrapping="Wrap"
                            Visibility="{Binding HasHistoryStatusText, Converter={StaticResource BoolToVis}}"
                            AutomationProperties.LiveSetting="Polite" />

@@ -6641,6 +6641,21 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task AsyncCommand_ICommandExecute_ForwardsParameter()
+    {
+        var completed = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var command = new AsyncCommand(parameter =>
+        {
+            completed.TrySetResult(parameter);
+            return Task.CompletedTask;
+        });
+
+        ((ICommand)command).Execute("search query");
+
+        Assert.AreEqual("search query", await completed.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [TestMethod]
     public void AsyncCommand_RaiseCanExecuteChanged_RaisesPropertyChangedForCanExecute()
     {
         bool gate = false;
@@ -11727,8 +11742,8 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(ConnectionOperationRejectionReason.LocalProcessRequired, ChatViewModel.ParseRejection(messageOnly));
     }
 
-    private static Task RunCommandAsync(AsyncCommand command)
-        => ((IAsyncCommand)command).ExecuteAsync(null, null!, CancellationToken.None);
+    private static Task RunCommandAsync(AsyncCommand command, object? parameter = null)
+        => ((IAsyncCommand)command).ExecuteAsync(parameter, null!, CancellationToken.None);
 
     private static void SetWorkingDirectory(ChatViewModel viewModel, string path)
     {

@@ -153,7 +153,6 @@ public sealed partial class ChatViewModel
     [DataMember] public string HistoryHeaderText => IsJapaneseUi ? "会話履歴" : "Conversation history";
     [DataMember] public string HistoryCloseButtonText => IsJapaneseUi ? "閉じる" : "Close history";
     [DataMember] public string HistoryListAutomationName => IsJapaneseUi ? "会話履歴一覧" : "Conversation history list";
-    [DataMember] public string HistorySearchButtonText => IsJapaneseUi ? "検索" : "Search";
     [DataMember] public string HistoryViewResetButtonText => IsJapaneseUi ? "初期状態に戻す" : "Reset";
     [DataMember] public string HistoryViewResetAutomationName => IsJapaneseUi ? "会話履歴を初期状態に戻す" : "Reset conversation history view";
     [DataMember] public string HistoryViewResetHelpText => IsJapaneseUi
@@ -170,7 +169,6 @@ public sealed partial class ChatViewModel
     [DataMember] public string ArchivedToggleAutomationName => ArchivedToggleText;
     [DataMember] public string ThreadSectionsAutomationName => IsJapaneseUi ? "会話のセクションで絞り込む" : "Filter conversations by section";
     [DataMember] public string HistorySearchAutomationName => IsJapaneseUi ? "会話履歴を検索" : "Search conversation history";
-    [DataMember] public string HistorySearchButtonAutomationName => IsJapaneseUi ? "会話履歴を検索" : "Search conversation history";
     [DataMember] public string ThreadDeleteAutomationName => IsJapaneseUi ? "選択した会話を削除" : "Delete selected conversation";
     [DataMember] public string ThreadMutationConfirmAutomationName => pendingThreadMutation == "delete" ? (IsJapaneseUi ? "削除を確定" : "Confirm deletion") : (IsJapaneseUi ? "戻す操作を確定" : "Confirm revert");
     [DataMember] public string ThreadMutationCancelAutomationName => IsJapaneseUi ? "操作をキャンセル" : "Cancel conversation change";
@@ -295,7 +293,13 @@ public sealed partial class ChatViewModel
     private AsyncCommand? confirmThreadMutationCommand;
     private AsyncCommand? cancelThreadMutationCommand;
 
-    [DataMember] public AsyncCommand SearchHistoryCommand => searchHistoryCommand ??= new AsyncCommand(SearchHistoryAsync, () => !string.IsNullOrWhiteSpace(HistorySearchText));
+    [DataMember] public AsyncCommand SearchHistoryCommand => searchHistoryCommand ??= new AsyncCommand(parameter =>
+    {
+        string searchText = parameter as string ?? HistorySearchText;
+        HistorySearchText = searchText;
+
+        return string.IsNullOrWhiteSpace(searchText) ? Task.CompletedTask : SearchHistoryAsync();
+    });
     [DataMember] public AsyncCommand ResetHistoryViewCommand => resetHistoryViewCommand ??= new AsyncCommand(ResetHistoryViewAsync);
     [DataMember] public AsyncCommand ArchiveThreadCommand => archiveThreadCommand ??= new AsyncCommand(ArchiveSelectedThreadAsync, () => SelectedThread is { } t && !IsThreadRunning(t.Id) && Status.State == WorkerConnectionState.Ready);
     [DataMember] public AsyncCommand DeleteThreadCommand => deleteThreadCommand ??= new AsyncCommand(RequestDeleteSelectedThreadAsync, () => CanDeleteSelectedThread && pendingThreadMutation is null);
