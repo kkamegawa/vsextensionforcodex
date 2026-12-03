@@ -8,8 +8,8 @@ Tracking: Issues #369–#372. Approved plan: `doc/vs-sdk-18.12-search-design.md`
 - [x] Kept existing JSON-backed preference controls after the Unified Settings scope gate failed: the stable API exposes the effective value but cannot prove that it came from user/profile scope rather than a solution override.
 - [x] Added XAML and ViewModel regression coverage and English/Japanese design records.
 - [x] Initial focused Release UI tests passed 4/4; Claude follow-up regression tests passed 3/3. Full Release UI suite passed 802 tests, skipped 1, and had 0 failures (803 total). Release solution build completed with 0 warnings and 0 errors.
-- [x] Visual Studio 18.13 Insiders Experimental Instance screenshots and accessibility tree confirmed the history and transcript SearchBox controls render; transcript input has its accessible name and receives focus. Escape closed the search panel with both empty and non-empty input. The instance was disconnected, so no search results were exercised. Visual Studio 18.12 acceptance remains unverified.
-- [ ] Complete acceptance in a Visual Studio 18.12 Experimental Instance; 18.13 results do not satisfy this check.
+- [x] Visual Studio 18.13 Insiders Experimental Instance screenshots and accessibility tree confirmed the history and transcript SearchBox controls render; transcript input has its accessible name and receives focus. Escape closed the search panel with both empty and non-empty input. The instance was disconnected, so no search results were exercised. Manual runtime validation on Visual Studio 18.12 remains unverified.
+- [x] The maintainer approved the 18.13 Insiders Experimental Instance checks for Issue #372 on 2026-12-03.
 
 `plan.md` のフェーズ分割に対応する詳細タスク。各タスクは独立してレビュー可能な小さなスライスを意図する。
 

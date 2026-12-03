@@ -49,5 +49,6 @@ SDK API can prove or enforce the required user/profile scope.
 Automated UI tests must cover both SearchBox declarations, their `Searching` command routes and
 text parameters, disabled recent-item support, transcript Escape behavior, and the command's
 synchronous view-model query update. Release UI tests and a Release solution build must pass with
-warnings treated as errors. Manual UI acceptance is required in Visual Studio 2026 18.12; a run in
-18.13 is useful additional evidence but does not satisfy the 18.12 acceptance requirement.
+warnings treated as errors. On 2026-12-03, the maintainer accepted the manual UI checks in the
+Visual Studio 18.13 Insiders Experimental Instance for Issue #372. Manual runtime validation on
+Visual Studio 18.12 remains unverified.

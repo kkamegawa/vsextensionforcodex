@@ -8,8 +8,8 @@
 - [x] Unified Settingsのscope判定を通過しなかったため、既存のJSON設定と画面内コントロールを維持。stable APIは有効値を返すが、ユーザー／プロファイル設定かsolution上書きかを判別できない。
 - [x] XAMLとViewModelの回帰テスト、および英語・日本語の設計記録を追加。
 - [x] Release UI重点テスト4/4成功。Claudeレビュー後の重点回帰テストは3/3成功。Release UI全体は802件成功、1件スキップ、失敗0件（計803件）。Releaseソリューションビルドは警告0・エラー0。
-- [x] Visual Studio 18.13 Insiders Experimental Instanceの画面とアクセシビリティツリーで、履歴とtranscriptのSearchBox表示を確認。transcript欄にはアクセシブル名があり、フォーカスも移動する。空・非空の両方でEscapeにより検索欄が閉じることも確認。インスタンスは未接続のため検索結果は未確認。Visual Studio 18.12の受け入れ確認は未実施。
-- [ ] Visual Studio 18.12 Experimental Instanceで受け入れ確認を完了する。18.13での確認はこの条件を満たさない。
+- [x] Visual Studio 18.13 Insiders Experimental Instanceの画面とアクセシビリティツリーで、履歴とtranscriptのSearchBox表示を確認。transcript欄にはアクセシブル名があり、フォーカスも移動する。空・非空の両方でEscapeにより検索欄が閉じることも確認。インスタンスは未接続のため検索結果は未確認。Visual Studio 18.12での実機検証は未実施。
+- [x] 2026-12-03 に、メンテナーは 18.13 Insiders Experimental Instance での確認を Issue #372 の受け入れ結果として承認。
 
 以下は[英語の作業記録](task.md#2026-12-01-configured-default-provider-for-new-conversations-issue-350)に追加したIssue #350の日本語版です。
 

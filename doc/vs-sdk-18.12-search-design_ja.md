@@ -46,5 +46,5 @@ Visual Studio の設定にはユーザー単位と solution 単位の両方が�
 自動 UI テストで両方の SearchBox 宣言、`Searching` のコマンド接続とテキスト引数、最近の検索語を
 無効にする設定、トランスクリプト検索の Escape 動作、ViewModel 検索語の同期を確認する。
 Release UI テストと Release ソリューションビルドは警告をエラーとして成功する必要がある。
-手動 UI 受け入れは Visual Studio 2026 18.12 で行う。18.13 での実行は追加証跡になるが、18.12
-の受け入れ確認の代わりにはならない。
+2026-12-03 に、メンテナーは Visual Studio 18.13 Insiders Experimental Instance での手動 UI 確認を
+Issue #372 の受け入れ結果として承認した。Visual Studio 18.12 での実機検証は未実施。

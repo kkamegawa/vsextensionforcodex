@@ -561,7 +561,7 @@ The approved [design and plan](app-server-0-162-1-plan.md) ([日本語](app-serv
 
 ## 19. Visual Studio SDK 18.12 search UI
 
-[Visual Studio SDK 18.12 Search UI Design](vs-sdk-18.12-search-design.md) ([日本語](vs-sdk-18.12-search-design_ja.md)) defines the adoption of the Visual Studio `SearchBox` for conversation-history and transcript search, including Remote UI command-parameter synchronization and the decision to retain the existing JSON preferences because Unified Settings does not expose the required user/profile scope. Tracking: Issues #369–#372. Visual Studio 2026 18.12 remains the required manual acceptance version.
+[Visual Studio SDK 18.12 Search UI Design](vs-sdk-18.12-search-design.md) ([日本語](vs-sdk-18.12-search-design_ja.md)) defines the adoption of the Visual Studio `SearchBox` for conversation-history and transcript search, including Remote UI command-parameter synchronization and the decision to retain the existing JSON preferences because Unified Settings does not expose the required user/profile scope. Tracking: Issues #369–#372. The maintainer approved the Visual Studio 18.13 Insiders Experimental Instance checks for Issue #372 on 2026-12-03. Manual runtime validation on Visual Studio 18.12 remains unverified.
 
 ## Historical Codex App Server 0.169 feature phase
 
