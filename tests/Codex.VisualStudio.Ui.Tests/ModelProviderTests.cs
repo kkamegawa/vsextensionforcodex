@@ -151,6 +151,31 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_LoadingDefaultProviderNotifiesRemoteUiHeader()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ModelProvidersResult = ProviderCatalog(defaultProviderId: "openai"),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        var changedProperties = new System.Collections.Concurrent.ConcurrentQueue<string?>();
+        vm.PropertyChanged += (_, args) => changedProperties.Enqueue(args.PropertyName);
+
+        Assert.IsFalse(vm.ShowCurrentModelProviderName);
+
+        await vm.PopulateModelsAsync();
+
+        string?[] notifications = changedProperties.ToArray();
+        CollectionAssert.DoesNotContain(notifications, "SetSelectedModelProviderId",
+            "Remote UI cannot resolve a property-change notification named after a method.");
+        CollectionAssert.Contains(notifications, nameof(ChatViewModel.SelectedModelProviderId));
+        CollectionAssert.Contains(notifications, nameof(ChatViewModel.ShowCurrentModelProviderName));
+        CollectionAssert.Contains(notifications, nameof(ChatViewModel.CurrentModelProviderName));
+        Assert.IsTrue(vm.ShowCurrentModelProviderName);
+        Assert.AreEqual("OpenAI", vm.CurrentModelProviderName);
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_NewThreadDoesNotForwardLegacyProviderSelection()
     {
         var bridge = new FakeWorkerBridge

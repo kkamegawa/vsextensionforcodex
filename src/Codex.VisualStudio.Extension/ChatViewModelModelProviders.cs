@@ -287,7 +287,7 @@ public sealed partial class ChatViewModel
         }
 
         string? previousActiveProviderId = CurrentModelProviderId;
-        if (!SetProperty(ref selectedModelProviderId, value))
+        if (!SetProperty(ref selectedModelProviderId, value, nameof(SelectedModelProviderId)))
         {
             return;
         }
