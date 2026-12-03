@@ -1317,3 +1317,12 @@ Tracking: Issues #364–#367. Approved plan: provider-header-display (English an
 - [x] Release UI test project built successfully. Focused review regression tests passed (2/2); the full UI suite passed 799 tests, skipped 1 environment-dependent symbolic-link test, and had 0 failures.
 - [x] Applied the Claude follow-up: safely sanitized provider names stored from the catalog and treated an initial catalog without a default as a resolved state. A later default change no longer assigns a provider to that earlier conversation; the focused regression tests passed (3/3).
 - [x] After the Claude follow-up, the final Release UI suite passed 800 tests, skipped 1 environment-dependent symbolic-link test, and had 0 failures.
+
+### 2026-12-03: Archived conversation history (Issue #376)
+
+Tracking: [Issue #376](https://github.com/kkamegawa/vsextensionforcodex/issues/376).
+
+- [x] Include `unknown` in the source filter for every archived history page. The unarchived view continues to request `cli`, `vscode`, and `appServer`.
+- [x] The archived request regression failed before the fix and passed after it. The Release Core suite passed 867 tests, with 5 environment-dependent symbolic-link tests skipped and 0 failures.
+- [x] Codex CLI 0.173.0 archived two synthetic conversations in an isolated store. The old filter returned only the `vscode` conversation. The expanded filter also returned the `unknown` conversation. Claude found no actionable issues in the code diff.
+- [ ] Verify the reported conversation in Visual Studio. Its stored source has not been confirmed.

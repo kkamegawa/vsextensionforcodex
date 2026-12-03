@@ -373,6 +373,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }.ToFrozenDictionary(StringComparer.Ordinal);
 
     private static readonly string[] ThreadSourceKinds = ["cli", "vscode", "appServer"];
+    private static readonly string[] ArchivedThreadSourceKinds = [.. ThreadSourceKinds, "unknown"];
     private const int PermissionProfilePageSize = 100;
     private const int MaxPermissionProfilePages = 10;
     private const int MaxPermissionProfiles = 500;
@@ -2440,7 +2441,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             ["cursor"] = cursor,
             ["limit"] = 25,
-            ["sourceKinds"] = ThreadSourceKinds,
+            ["sourceKinds"] = archived ? ArchivedThreadSourceKinds : ThreadSourceKinds,
             ["archived"] = archived,
         };
         if (!string.IsNullOrWhiteSpace(searchTerm)) parameters["searchTerm"] = searchTerm.Trim();

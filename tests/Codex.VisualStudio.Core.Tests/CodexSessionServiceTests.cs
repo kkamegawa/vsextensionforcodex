@@ -337,7 +337,9 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
-    public async Task ThreadListUsesPagingAndAllSupportedSources()
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ThreadListUsesPagingAndSourceKindsForArchiveFilter(bool archived)
     {
         var connection = new RecordingConnection
         {
@@ -352,7 +354,8 @@ public sealed partial class CodexSessionServiceTests
         await using var service = CreateService();
         await service.InitializeAsync(connection, Options(), CancellationToken.None);
 
-        ThreadPage page = await service.ListThreadsAsync("cursor", CancellationToken.None);
+        ThreadPage page = await service.ListThreadsAsync(
+            "cursor", workingDirectories: null, archived, searchTerm: null, sectionId: null, CancellationToken.None);
 
         var matching = connection.Requests.Where(item => item.Method == "thread/list").ToList();
         Assert.AreEqual(1, matching.Count);
@@ -360,8 +363,12 @@ public sealed partial class CodexSessionServiceTests
         JsonElement parameters = JsonSerializer.SerializeToElement(request.Parameters);
         Assert.AreEqual(25, parameters.GetProperty("limit").GetInt32());
         Assert.AreEqual("cursor", parameters.GetProperty("cursor").GetString());
+        Assert.AreEqual(archived, parameters.GetProperty("archived").GetBoolean());
+        string[] expectedSourceKinds = archived
+            ? ["cli", "vscode", "appServer", "unknown"]
+            : ["cli", "vscode", "appServer"];
         CollectionAssert.AreEqual(
-            new[] { "cli", "vscode", "appServer" },
+            expectedSourceKinds,
             parameters.GetProperty("sourceKinds").EnumerateArray().Select(item => item.GetString()).ToArray());
         Assert.AreEqual("next", page.NextCursor);
     }
