@@ -12894,11 +12894,16 @@ public sealed class AsyncCommand : ICommand, VSUI.IAsyncCommand, INotifyProperty
     private static readonly PropertyChangedEventArgs CanExecuteChangedArgs = new(nameof(CanExecute));
     private static readonly AsyncLocal<Microsoft.VisualStudio.Extensibility.IClientContext?> ActiveClientContext = new();
 
-    private readonly Func<Task> execute;
+    private readonly Func<object?, Task> execute;
     private readonly Func<bool>? canExecute;
     private int running;
 
     public AsyncCommand(Func<Task> execute, Func<bool>? canExecute = null)
+        : this(_ => execute(), canExecute)
+    {
+    }
+
+    public AsyncCommand(Func<object?, Task> execute, Func<bool>? canExecute = null)
     {
         this.execute = execute;
         this.canExecute = canExecute;
@@ -12930,7 +12935,7 @@ public sealed class AsyncCommand : ICommand, VSUI.IAsyncCommand, INotifyProperty
         RaiseCanExecuteChanged();
         try
         {
-            await execute().ConfigureAwait(true);
+            await execute(parameter).ConfigureAwait(true);
         }
         catch (Exception ex)
         {
@@ -12955,7 +12960,7 @@ public sealed class AsyncCommand : ICommand, VSUI.IAsyncCommand, INotifyProperty
         ActiveClientContext.Value = clientContext;
         try
         {
-            await execute().ConfigureAwait(false);
+            await execute(parameter).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

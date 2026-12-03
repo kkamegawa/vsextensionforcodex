@@ -1,5 +1,16 @@
 ﻿# task_ja.md — 日本語作業記録
 
+## 2026-12-02: Visual Studio SDK 18.12 SearchBox統合（Issue #369–#372）
+
+関連Issue: #369–#372。承認済み計画: `doc/vs-sdk-18.12-search-design_ja.md`。
+
+- [x] 会話履歴とtranscriptの検索欄をVisual Studio `SearchBox`に置き換え、Remote UIの非同期バインディング同期完了前でも入力中の値が使われるよう、検索文字列をコマンド引数で渡す。最近使った検索語の保存は無効化。
+- [x] Unified Settingsのscope判定を通過しなかったため、既存のJSON設定と画面内コントロールを維持。stable APIは有効値を返すが、ユーザー／プロファイル設定かsolution上書きかを判別できない。
+- [x] XAMLとViewModelの回帰テスト、および英語・日本語の設計記録を追加。
+- [x] Release UI重点テスト4/4成功。Claudeレビュー後の重点回帰テストは3/3成功。Release UI全体は802件成功、1件スキップ、失敗0件（計803件）。Releaseソリューションビルドは警告0・エラー0。
+- [x] Visual Studio 18.13 Insiders Experimental Instanceの画面とアクセシビリティツリーで、履歴とtranscriptのSearchBox表示を確認。transcript欄にはアクセシブル名があり、フォーカスも移動する。空・非空の両方でEscapeにより検索欄が閉じることも確認。インスタンスは未接続のため検索結果は未確認。Visual Studio 18.12での実機検証は未実施。
+- [x] 2026-12-03 に、メンテナーは 18.13 Insiders Experimental Instance での確認を Issue #372 の受け入れ結果として承認。
+
 以下は[英語の作業記録](task.md#2026-12-01-configured-default-provider-for-new-conversations-issue-350)に追加したIssue #350の日本語版です。
 
 ## 2026-12-01: 新規会話での設定済みproviderの使用（Issue #350）
@@ -27,3 +38,12 @@
 - [x] Release UIテストプロジェクトのビルド成功。レビュー回帰テストは2件成功。UIテスト全体は799件成功、環境依存のsymlinkテスト1件をスキップ、失敗0件。
 - [x] Claudeの追加指摘を反映: カタログからsnapshotに保存するprovider名を安全化し、初回カタログに既定providerがない状態も解決済みとして保持。後から既定providerを設定しても以前の会話には割り当てず、重点回帰テスト3件が成功。
 - [x] Claude追加対応後の最終Release UIテストは800件成功、環境依存のsymlinkテスト1件をスキップ、失敗0件。
+
+## 2026-12-03: アーカイブ済み会話の履歴（Issue #376）
+
+追跡先は [Issue #376](https://github.com/kkamegawa/vsextensionforcodex/issues/376) です。
+
+- [x] アーカイブ済み履歴の各ページで、作成元フィルターに `unknown` を含めます。未アーカイブの表示では `cli`、`vscode`、`appServer` を取得します。
+- [x] アーカイブ一覧の回帰テストは修正前に失敗し、修正後に成功しました。Release の Core テストは867件成功、環境依存のシンボリックリンクのテスト5件をスキップ、失敗0件でした。
+- [x] Codex CLI 0.173.0 で、隔離した保存領域の合成会話2件をアーカイブしました。旧条件で取得できたのは作成元が `vscode` の会話だけで、新条件では `unknown` の会話も取得できました。Claude レビューでは対応が必要な指摘はありませんでした。
+- [ ] 報告された会話を Visual Studio で確認します。その会話に記録された作成元は未確認です。

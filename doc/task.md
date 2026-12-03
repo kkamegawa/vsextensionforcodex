@@ -1,5 +1,16 @@
 ﻿# task.md — 実装タスク（フェーズ別チェックリスト）
 
+## 2026-12-02: Visual Studio SDK 18.12 SearchBox integration (Issues #369–#372)
+
+Tracking: Issues #369–#372. Approved plan: `doc/vs-sdk-18.12-search-design.md`.
+
+- [x] Replaced history and transcript search inputs with the Visual Studio `SearchBox`; routed searches through Remote UI command parameters so the current input is used before asynchronous binding synchronization completes. Recent-item persistence is disabled.
+- [x] Kept existing JSON-backed preference controls after the Unified Settings scope gate failed: the stable API exposes the effective value but cannot prove that it came from user/profile scope rather than a solution override.
+- [x] Added XAML and ViewModel regression coverage and English/Japanese design records.
+- [x] Initial focused Release UI tests passed 4/4; Claude follow-up regression tests passed 3/3. Full Release UI suite passed 802 tests, skipped 1, and had 0 failures (803 total). Release solution build completed with 0 warnings and 0 errors.
+- [x] Visual Studio 18.13 Insiders Experimental Instance screenshots and accessibility tree confirmed the history and transcript SearchBox controls render; transcript input has its accessible name and receives focus. Escape closed the search panel with both empty and non-empty input. The instance was disconnected, so no search results were exercised. Manual runtime validation on Visual Studio 18.12 remains unverified.
+- [x] The maintainer approved the 18.13 Insiders Experimental Instance checks for Issue #372 on 2026-12-03.
+
 `plan.md` のフェーズ分割に対応する詳細タスク。各タスクは独立してレビュー可能な小さなスライスを意図する。
 
 
@@ -1317,3 +1328,12 @@ Tracking: Issues #364–#367. Approved plan: provider-header-display (English an
 - [x] Release UI test project built successfully. Focused review regression tests passed (2/2); the full UI suite passed 799 tests, skipped 1 environment-dependent symbolic-link test, and had 0 failures.
 - [x] Applied the Claude follow-up: safely sanitized provider names stored from the catalog and treated an initial catalog without a default as a resolved state. A later default change no longer assigns a provider to that earlier conversation; the focused regression tests passed (3/3).
 - [x] After the Claude follow-up, the final Release UI suite passed 800 tests, skipped 1 environment-dependent symbolic-link test, and had 0 failures.
+
+### 2026-12-03: Archived conversation history (Issue #376)
+
+Tracking: [Issue #376](https://github.com/kkamegawa/vsextensionforcodex/issues/376).
+
+- [x] Include `unknown` in the source filter for every archived history page. The unarchived view continues to request `cli`, `vscode`, and `appServer`.
+- [x] The archived request regression failed before the fix and passed after it. The Release Core suite passed 867 tests, with 5 environment-dependent symbolic-link tests skipped and 0 failures.
+- [x] Codex CLI 0.173.0 archived two synthetic conversations in an isolated store. The old filter returned only the `vscode` conversation. The expanded filter also returned the `unknown` conversation. Claude found no actionable issues in the code diff.
+- [ ] Verify the reported conversation in Visual Studio. Its stored source has not been confirmed.

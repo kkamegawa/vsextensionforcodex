@@ -290,8 +290,7 @@ public sealed partial class ViewModelTests
         await RunCommandAsync(vm.ToggleHistoryCommand);
         await WaitForAsync(() => vm.ThreadListScopes.Any(scope => scope.Id == ChatViewModel.CurrentFolderScopeId));
 
-        vm.HistorySearchText = "needle";
-        await RunCommandAsync(vm.SearchHistoryCommand);
+        await RunCommandAsync(vm.SearchHistoryCommand, "needle");
         await WaitForAsync(() => vm.ThreadRows.Any(row => row.Id == "folder-match"));
         Assert.AreEqual(1, bridge.SearchThreadsCallCount);
 
