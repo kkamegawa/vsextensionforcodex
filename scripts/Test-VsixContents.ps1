@@ -47,13 +47,32 @@ try {
         throw "VSIX .NET target must be 'net10.0', found '$actualDotnetTarget'."
     }
     $coreEditorPrerequisites = @($vsixManifest.SelectNodes('/v:PackageManifest/v:Prerequisites/v:Prerequisite[@Id="Microsoft.VisualStudio.Component.CoreEditor"]', $namespaces))
-    $invalidCoreEditorPrerequisites = @($coreEditorPrerequisites | Where-Object { $_.GetAttribute('Version') -cne '[18.12,)' })
+    $invalidCoreEditorPrerequisites = @($coreEditorPrerequisites | Where-Object { $_.GetAttribute('Version') -cne '[18.0,)' })
     if ($coreEditorPrerequisites.Count -eq 0 -or $invalidCoreEditorPrerequisites.Count -gt 0) {
-        throw 'VSIX Core Editor prerequisite must use version range [18.12,).'
+        throw 'VSIX Core Editor prerequisite must use version range [18.0,).'
+    }
+    $packageManifestEntry = $entries['manifest.json']
+    if ($null -eq $packageManifestEntry) { throw 'VSIX does not contain manifest.json.' }
+    $packageManifestReader = [IO.StreamReader]::new($packageManifestEntry.Open())
+    try { $packageManifest = ConvertFrom-Json -InputObject $packageManifestReader.ReadToEnd() -ErrorAction Stop }
+    finally { $packageManifestReader.Dispose() }
+    if ($packageManifest.sdk -cne '18.12') {
+        $actualSdk = if ([string]::IsNullOrWhiteSpace([string]$packageManifest.sdk)) { '<missing>' } else { [string]$packageManifest.sdk }
+        throw "VSIX manifest SDK must remain '18.12', found '$actualSdk'."
+    }
+    if ($packageManifest.dependencies.'Microsoft.VisualStudio.Component.CoreEditor' -cne '18.0') {
+        $actualCoreEditor = if ([string]::IsNullOrWhiteSpace([string]$packageManifest.dependencies.'Microsoft.VisualStudio.Component.CoreEditor')) {
+            '<missing>'
+        }
+        else {
+            [string]$packageManifest.dependencies.'Microsoft.VisualStudio.Component.CoreEditor'
+        }
+        throw "VSIX Core Editor package dependency must use version '18.0', found '$actualCoreEditor'."
     }
     $checks.Add([ordered]@{ installationTargetVersion = '[18.12,)'; architectures = $targetArchitectures; count = $installationTargets.Count; status = 'passed' })
     $checks.Add([ordered]@{ dotnetTargetVersions = 'net10.0'; status = 'passed' })
-    $checks.Add([ordered]@{ prerequisite = 'Microsoft.VisualStudio.Component.CoreEditor'; version = '[18.12,)'; status = 'passed' })
+    $checks.Add([ordered]@{ prerequisite = 'Microsoft.VisualStudio.Component.CoreEditor'; version = '[18.0,)'; status = 'passed' })
+    $checks.Add([ordered]@{ packageManifestSdk = [string]$packageManifest.sdk; coreEditorDependency = [string]$packageManifest.dependencies.'Microsoft.VisualStudio.Component.CoreEditor'; status = 'passed' })
     $identity = $vsixManifest.SelectSingleNode('//v:PackageManifest/v:Metadata/v:Identity', $namespaces)
     if ($null -eq $identity) { throw 'VSIX identity is missing.' }
     $identitySource = Get-Content -LiteralPath (Join-Path $root 'src/Codex.VisualStudio.Extension/CodexExtension.cs') -Raw

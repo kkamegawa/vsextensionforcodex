@@ -58,6 +58,17 @@
       <LogicalName>Codex.VisualStudio.Extension.ToolWindows.ChatToolWindowContent.xaml</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
+  <!-- Core Editor is versioned independently of the IDE. Visual Studio 18.12.1 Stable ships
+       Core Editor 18.11, so the generated IDE minimum must not be used for this prerequisite.
+       Update the merged manifest before the SDK validates it and generates the package metadata. -->
+  <Target Name="SetCoreEditorPrerequisiteVersion"
+          AfterTargets="MergeVsixManifestFile"
+          Condition="'$(DesignTimeBuild)' != 'true'">
+    <XmlPoke XmlInputPath="$(IntermediateMergedVsixManifest)"
+             Namespaces="&lt;Namespace Prefix='vsix' Uri='http://schemas.microsoft.com/developer/vsx-schema/2011' /&gt;"
+             Query="/vsix:PackageManifest/vsix:Prerequisites/vsix:Prerequisite[@Id='Microsoft.VisualStudio.Component.CoreEditor']/@Version"
+             Value="[18.0,)" />
+  </Target>
   <!-- Ship the assets referenced by the generated manifest: the MIT license text and the extension
        icon. Both are renamed on the way in (the repository license file has no extension and
        Content/Link does not rename inside the VSIX), so they are staged first. Bundled documents
