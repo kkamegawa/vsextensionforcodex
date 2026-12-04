@@ -1,5 +1,16 @@
 ﻿# task.md — 実装タスク（フェーズ別チェックリスト）
 
+## 2026-12-04 Visual Studio 18.12 Stable VSIX installation
+
+Related platform support work is tracked in [Issue #269](https://github.com/kkamegawa/vsextensionforcodex/issues/269).
+
+- [x] Compared the v0.6.0 release asset with the Visual Studio 18.12.1 Stable catalog. The IDE build `18.12.12412.261` met the VSIX target. Core Editor `18.11.12301.404` fell below the v0.6.0 component requirement of `18.12`.
+- [x] Set the Core Editor prerequisite to `[18.0,)` during the VSIX build. The IDE target remains `[18.12,)` for amd64 and arm64, with .NET 10 as the extension runtime.
+- [x] The updated package inspection rejected the previous prerequisite. Release built the local `0.6.0.1` VSIX with zero build warnings or errors. The new VSIX passed XML and JSON manifest inspection, and both version requirements matched the Stable catalog.
+- [x] Release Core tests passed 867 with 5 filesystem-link skips. Release UI tests passed 803 with 1 filesystem-link skip.
+- [x] The packaged Worker returned contract version 30 from `worker/status` on Visual Studio 18.13.12412.241 Insiders using its bundled .NET 10.0.15 runtime.
+- [ ] Direct installation on a Visual Studio 18.12 Stable instance remains unverified.
+
 ## 2026-12-02: Visual Studio SDK 18.12 SearchBox integration (Issues #369–#372)
 
 Tracking: Issues #369–#372. Approved plan: `doc/vs-sdk-18.12-search-design.md`.

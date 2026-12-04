@@ -168,8 +168,8 @@ VSIX マニフェストは Extensibility SDK がビルド時に生成する。�
 
 - `InstallationTarget` は amd64・arm64 の両アーキテクチャで、バージョン範囲は `[18.12,)` とする。上限は開放し、将来の VS をブロックしない。
 - `DotnetTargetVersions` は `net10.0` とする。
-- `Prerequisite` の `Microsoft.VisualStudio.Component.CoreEditor` も `[18.12,)` とする。
-- これらの値は Extensibility SDK パッケージのバージョンとターゲットフレームワークから決まる。生成されたマニフェストが上記と一致しない場合に限り、プロジェクトで明示的に指定する。`scripts/Test-VsixContents.ps1` で生成結果を検査する。
+- `Prerequisite` の `Microsoft.VisualStudio.Component.CoreEditor` は `[18.0,)` とする。Visual Studio 18.12.1 Stable に含まれる Core Editor は 18.11 系であり、コンポーネントと IDE 本体にはそれぞれのバージョン条件を適用する。
+- IDE と .NET の対象は Extensibility SDK とターゲットフレームワークから生成する。Core Editor の条件はパッケージ作成前に指定し、`scripts/Test-VsixContents.ps1` で VSIX 内の XML と JSON の両方を検査する。
 - Preview 段階は `<Preview>true</Preview>` を追加する。
 
 ### 3.4 Development and release version precedence
