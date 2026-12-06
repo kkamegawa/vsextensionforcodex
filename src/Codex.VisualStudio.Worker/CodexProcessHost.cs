@@ -106,6 +106,7 @@ public sealed class CodexProcessHost : ICodexProcessHost
 
     private readonly ISecretRedactor redactor;
     private readonly WorkerNetworking? networking;
+    private readonly EventDiagnosticsWriter? eventDiagnostics;
     private readonly BearerTokenFileReader tokenReader;
     private readonly RemoteStartupLimits limits;
     private Process? process;
@@ -122,10 +123,12 @@ public sealed class CodexProcessHost : ICodexProcessHost
         ISecretRedactor redactor,
         WorkerNetworking? networking = null,
         BearerTokenFileReader? tokenReader = null,
-        RemoteStartupLimits? limits = null)
+        RemoteStartupLimits? limits = null,
+        EventDiagnosticsWriter? eventDiagnostics = null)
     {
         this.redactor = redactor;
         this.networking = networking;
+        this.eventDiagnostics = eventDiagnostics;
         this.tokenReader = tokenReader ?? new BearerTokenFileReader();
         this.limits = limits ?? RemoteStartupLimits.Default;
     }
@@ -169,12 +172,17 @@ public sealed class CodexProcessHost : ICodexProcessHost
 
         process = startedProcess;
         processId = startedProcess.Id;
+        eventDiagnostics?.Write("appserver/connection", "local_process_started", "outbound");
         startedProcess.EnableRaisingEvents = true;
         startedProcess.Exited += OnExited;
         WorkerDiagnostics.Write($"codex app-server process started pid={processId}");
         _ = Task.Run(() => ReadStandardErrorAsync(startedProcess, cancellationToken), CancellationToken.None);
-        Connection = new JsonLineRpcConnection(startedProcess.StandardOutput.BaseStream, startedProcess.StandardInput.BaseStream);
+        Connection = new JsonLineRpcConnection(
+            startedProcess.StandardOutput.BaseStream,
+            startedProcess.StandardInput.BaseStream,
+            eventDiagnostics: eventDiagnostics);
         await Connection.StartAsync(cancellationToken).ConfigureAwait(false);
+        eventDiagnostics?.Write("appserver/connection", "local_transport_started", "local");
     }
 
     public async Task StartRemoteAsync(RemoteConnectionRequest request, CancellationToken cancellationToken)
@@ -198,7 +206,12 @@ public sealed class CodexProcessHost : ICodexProcessHost
         WebSocketJsonRpcConnection? connection = null;
         try
         {
-            connection = new WebSocketJsonRpcConnection(endpoint.Endpoint, token, invoker);
+            connection = new WebSocketJsonRpcConnection(
+                endpoint.Endpoint,
+                token,
+                invoker,
+                JsonLineRpcConnection.DefaultMaxLineBytes,
+                eventDiagnostics);
             WebSocketJsonRpcConnection candidate = connection;
             await RunStageAsync(
                 async stage =>
@@ -212,6 +225,7 @@ public sealed class CodexProcessHost : ICodexProcessHost
         catch (Exception ex)
         {
             CredentialFingerprint = null;
+            eventDiagnostics?.Write("appserver/connection", "remote_handshake_failed", "local", outcome: "failed");
             RemoteConnectionFailure failure = ex switch
             {
                 RemoteConnectionException remote => remote.Failure,
@@ -241,6 +255,7 @@ public sealed class CodexProcessHost : ICodexProcessHost
         }
 
         Connection = connection;
+        eventDiagnostics?.Write("appserver/connection", "remote_connected", "local", outcome: "success");
         remoteSecretLease = lease;
         ownedRemoteInvoker = ownsInvoker ? invoker : null;
     }
@@ -300,8 +315,10 @@ public sealed class CodexProcessHost : ICodexProcessHost
     {
         if (Connection is not null)
         {
+            eventDiagnostics?.Write("appserver/connection", "close_requested", "local");
             await Connection.DisposeAsync().ConfigureAwait(false);
             Connection = null;
+            eventDiagnostics?.Write("appserver/connection", "closed", "local", outcome: "success");
         }
 
         // A remote stop closes only the Worker-owned socket; the external server keeps running.

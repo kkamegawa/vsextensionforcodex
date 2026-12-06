@@ -120,6 +120,19 @@ Set the environment variable and restart Visual Studio so it inherits the change
 `%TEMP%\Kkamegawa.CodexForVisualStudio\diagnostics.log`. Extension and worker entries share the file and are tagged `[EXTENSION]` and `[WORKER]`. URLs and credential-shaped values are redacted before
 they are written.
 
+**How can I capture diagnostic events?**
+Set `CODEX_VS_DIAGNOSTICS` for your Windows user and restart Visual Studio so the Extension and Worker inherit it. Use `1` to capture every registered event; unregistered and malformed RPC method names are also captured under the fixed event names `rpc/unknown` and `rpc/invalid-method`. Or list exact event names and trailing-asterisk prefixes separated by commas. Known StreamJsonRpc built-ins such as `$/cancelRequest` and `$/progress` are registered. Registered Worker methods can be filtered by their `worker/...` wire name or by the canonical App Server name when one exists; shared names are written in canonical form. For example, `thread/delete` captures delete events and `thread/*` matches registered `thread/...` events; `worker/thread/*` matches all registered Worker thread methods, including ones written under their canonical `thread/...` name. Names are matched without case sensitivity. An unset, empty, or `0` value disables event capture.
+
+```powershell
+[Environment]::SetEnvironmentVariable('CODEX_VS_DIAGNOSTICS', 'thread/delete', 'User')
+# To capture every registered event instead:
+[Environment]::SetEnvironmentVariable('CODEX_VS_DIAGNOSTICS', '1', 'User')
+# To disable event capture:
+[Environment]::SetEnvironmentVariable('CODEX_VS_DIAGNOSTICS', $null, 'User')
+```
+
+Event records are metadata-only JSONL files in `%TEMP%\Kkamegawa.CodexForVisualStudio`, named `events-<component>-<pid>-<UTC>.jsonl` (`component` is `extension` or `worker`). Each process writes its own file. The `correlationId` is an HMAC value shared by the Extension and Worker for matching the same RPC; wire request IDs are never written. Files rotate at 5 MiB and keep up to three backups. On startup, each component retains the three most recent closed sessions; logs for running processes are preserved. The existing `diagnostics.log` remains available for the general Extension and Worker log.
+
 **I pressed Stop, but the turn seemed to run to the end.**
 The stop request is sent to Codex, but a running command or model response can keep producing output briefly while Codex winds it down. `diagnostics.log` shows what actually happened. Pressing Stop records:
 
@@ -217,7 +230,7 @@ See [doc/implementation.md](doc/implementation.md) for the implemented boundarie
 
 ## Debug in Visual Studio
 
-F5 uses the SDK-managed Experimental Instance deployment. The development version defaults to `0.2.1`, newer than the published `0.2.0` release with the same extension identity. Release builds pass an explicit `-p:Version` from the tag, so the development default does not affect release packages.
+F5 uses the SDK-managed Experimental Instance deployment. The development version defaults to `0.6.2`, newer than the published `0.6.0` release with the same extension identity. Release builds pass an explicit `-p:Version` from the tag, so the development default does not affect release packages.
 
 1. Open `CodexForVisualStudio.slnx` in Visual Studio.
 2. Set `Codex.VisualStudio.Extension` as the startup project.

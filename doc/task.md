@@ -1347,4 +1347,22 @@ Tracking: [Issue #376](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 - [x] Include `unknown` in the source filter for every archived history page. The unarchived view continues to request `cli`, `vscode`, and `appServer`.
 - [x] The archived request regression failed before the fix and passed after it. The Release Core suite passed 867 tests, with 5 environment-dependent symbolic-link tests skipped and 0 failures.
 - [x] Codex CLI 0.173.0 archived two synthetic conversations in an isolated store. The old filter returned only the `vscode` conversation. The expanded filter also returned the `unknown` conversation. Claude found no actionable issues in the code diff.
-- [ ] Verify the reported conversation in Visual Studio. Its stored source has not been confirmed.
+- [x] User accepted in the Visual Studio 2026 Experimental Instance running v0.6.2.0 that archived-only conversations display and archive actions work. The originally reported conversation source remains unconfirmed.
+
+### 2026-12-05: Generic Visual Studio event diagnostics (Issue #379)
+
+Tracking: Issue #379. Approved plan: `vs-event-diagnostics` (English and Japanese GitHub Wiki pages).
+
+- [x] Added opt-in `CODEX_VS_DIAGNOSTICS` capture for all registered events, exact filters, and trailing-asterisk prefix filters. Registered names load from the Worker contracts and App Server manifest before capture starts; unknown and invalid RPC names use fixed event names.
+- [x] Added metadata-only event records for Extension↔Worker StreamJsonRpc, Worker↔App Server JSONL/WebSocket requests, and history list/delete UI checkpoints. Payloads, conversation IDs, paths, credentials, and raw error messages are not written.
+- [x] Added cross-process HMAC correlation for Extension↔Worker requests without persisting wire request IDs. Worker receives a random per-start key and clears it before starting child processes. App Server trackers use per-connection keys to distinguish reconnects.
+- [x] Kept diagnostics bounded and failure-isolated: 2,048-record asynchronous queue; failed records are dropped and counted, and later events reopen the stream; 5 MiB rotation with three backups; and retention of the three most recent closed sessions per component. Session cleanup compares the PID and process start time.
+- [x] Updated the English and Japanese README with configuration, filter, event-name, correlation, rotation, and retention behavior.
+- [x] Claude reviewed the implementation diff before PR; the documentation findings were corrected. No dedicated regression test was added or run for the OAuth readiness guard. `git diff --check` and UTF-8 BOM/CRLF checks passed.
+- [x] Release solution build with .NET SDK 10.0.404 completed with 0 warnings and 0 errors. Tests were not run.
+- [x] Confirmed the archive regression from the supplied logs and source history: commit cb5a63c (included in v0.6.0) added provider-scoped Gateway OAuth reads and made EnsureCredentialReady reject operations whenever GatewayOAuthRequestProviderId was set. A successful response with required=false still left that ID set, so MutateThreadAsync rejected thread/archive before dispatching it to App Server.
+- [x] Fixed the readiness guard to require a successful OAuth status read and to block only when OAuth is required but not ready. The provider ID remains available to scope login to its provider.
+- [x] Rebuilt the complete Release solution after the fix with .NET SDK 10.0.404: 0 warnings and 0 errors. Tests were not run.
+- [x] User accepted archive-only conversation display and archive actions in the Visual Studio 2026 Experimental Instance running v0.6.2.0.
+- [x] User accepted runtime diagnostics capture from the debug VSIX: Extension and Worker logs recorded filtered thread/list and thread/archive events with no dropped events.
+- [ ] Runtime verification of all-event capture with no filters remains pending.

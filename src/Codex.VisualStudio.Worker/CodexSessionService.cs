@@ -6639,9 +6639,10 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             return;
         }
 
-        if (context.GatewayOAuthRequestProviderId is not null
-            || !context.GatewayOAuthReadSucceeded
-            || !context.GatewayOAuthReady)
+        // A successful status read is required, and readiness gates only when the app-server requires OAuth.
+        // The provider ID scopes login to a model provider; it does not gate unrelated operations.
+        if (!context.GatewayOAuthReadSucceeded
+            || (context.GatewayOAuthRequired && !context.GatewayOAuthReady))
         {
             throw new InvalidOperationException(
                 context.GatewayOAuthReadSucceeded
