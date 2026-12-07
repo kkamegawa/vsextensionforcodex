@@ -90,3 +90,9 @@
 - [x] Releaseソリューションをビルドし、警告0件・エラー0件。テストは実行していません。
 - [x] 承認済みの日英計画をWikiに公開し、両Home索引を更新。英語ページ(https://github.com/kkamegawa/vsextensionforcodex/wiki/mcp-authentication-diagnostics)と日本語ページ(https://github.com/kkamegawa/vsextensionforcodex/wiki/mcp-authentication-diagnostics_ja)の公開を確認。
 - [x] PowerShellで公開ルート、両Homeの表、言語ペア、計画日付を手動検証。Pythonが未導入で取得もネットワーク制限により失敗したため、skillのPython validatorは実行できませんでした。
+
+### 2026-12-07: MCP環境変数の回帰テスト追加
+
+- [x] MCP設定候補の検出、環境変数参照の抽出、不完全な読み取り、config由来の転送、評価用上書き、安全でない名前の拒否を検証する決定的なCoreテストを追加。
+- [x] `McpEnvironmentVariableConfigReaderTests` と `CodexProcessHostTests` のRelease対象テストを実行。成功24件、失敗0件、スキップ0件。
+- [x] Claudeが最終的なテスト用seamとテストをレビューし、対応が必要な指摘はありませんでした。

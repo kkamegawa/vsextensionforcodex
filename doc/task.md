@@ -1391,3 +1391,9 @@ Tracking: [Issue #381](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 - [x] The Release solution build completed with 0 warnings and 0 errors. Tests were not run.
 - [x] Published the approved bilingual plan and updated both Wiki Home indexes. [English page](https://github.com/kkamegawa/vsextensionforcodex/wiki/mcp-authentication-diagnostics) and [Japanese page](https://github.com/kkamegawa/vsextensionforcodex/wiki/mcp-authentication-diagnostics_ja) are live.
 - [x] Manually validated public routes, both Home tables, paired dates, and plan dates in PowerShell. The skill's Python validator could not run because Python was unavailable and interpreter download was blocked.
+
+### 2026-12-07: MCP environment regression-test follow-up
+
+- [x] Added deterministic Core tests for MCP config candidate discovery, environment-reference extraction, incomplete reads, config-derived forwarding, evaluation overrides, and unsafe-name rejection.
+- [x] Ran targeted Release Core tests for `McpEnvironmentVariableConfigReaderTests` and `CodexProcessHostTests`: 24 passed, 0 failed, 0 skipped.
+- [x] Claude reviewed the final testability seam and tests; no actionable findings remained.

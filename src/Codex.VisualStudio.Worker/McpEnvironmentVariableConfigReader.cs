@@ -23,11 +23,29 @@ internal static class McpEnvironmentVariableConfigReader
         string workingDirectory,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(codexPath);
+        ArgumentNullException.ThrowIfNull(workingDirectory);
+        return await ReadAsync(
+            workingDirectory,
+            GetConfigPaths,
+            (serverName, token) => QueryServerAsync(codexPath, workingDirectory, serverName, token),
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static async Task<McpEnvironmentVariableConfigSnapshot> ReadAsync(
+        string workingDirectory,
+        Func<string, IEnumerable<string>> getConfigPaths,
+        Func<string, CancellationToken, Task<McpServerConfigQueryResult>> queryServerAsync,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(workingDirectory);
+        ArgumentNullException.ThrowIfNull(getConfigPaths);
+        ArgumentNullException.ThrowIfNull(queryServerAsync);
         var candidateNames = new HashSet<string>(StringComparer.Ordinal);
         bool complete = true;
         try
         {
-            foreach (string configPath in GetConfigPaths(workingDirectory))
+            foreach (string configPath in getConfigPaths(workingDirectory))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 try
@@ -137,7 +155,7 @@ internal static class McpEnvironmentVariableConfigReader
                 await concurrency.WaitAsync(overallTimeout.Token).ConfigureAwait(false);
                 try
                 {
-                    return await QueryServerAsync(codexPath, workingDirectory, name, overallTimeout.Token).ConfigureAwait(false);
+                    return await queryServerAsync(name, overallTimeout.Token).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -633,7 +651,7 @@ internal static class McpEnvironmentVariableConfigReader
         }
     }
 
-    private static bool TryReadEnvironmentVariableNames(string json, out IReadOnlyList<string> names)
+    internal static bool TryReadEnvironmentVariableNames(string json, out IReadOnlyList<string> names)
     {
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         names = [];
@@ -729,7 +747,7 @@ internal static class McpEnvironmentVariableConfigReader
         }
     }
 
-    private sealed record McpServerConfigQueryResult(bool Succeeded, IReadOnlyList<string> EnvironmentVariableNames)
+    internal sealed record McpServerConfigQueryResult(bool Succeeded, IReadOnlyList<string> EnvironmentVariableNames)
     {
         internal static McpServerConfigQueryResult Failed { get; } = new(false, []);
     }
