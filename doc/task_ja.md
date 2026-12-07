@@ -65,3 +65,10 @@
 - [x] 2026-12-06: Visual Studio 2026 Experimental Instance v0.6.2.0 で、アーカイブ済み会話のみの表示とアーカイブ操作をユーザーが受け入れ。
 - [x] 2026-12-06: ユーザーがデバッグ用VSIXでの診断記録を受け入れ。フィルター適用時にExtensionとWorkerのログへthread/listとthread/archiveを記録し、イベント欠落はありませんでした。
 - [x] 2026-12-07: ユーザーがVisual Studioでフィルターあり・なしのイベント記録と、アーカイブ済み会話の削除操作を実行して受け入れ。
+
+### 2026-12-07: Copilotレビューのフォローアップ
+
+- [x] イベントwriterの完全一致・前方一致フィルター、イベント名の正規化、未知・不正なmethod名、共有キーを使うExtension/Worker間の相関（wire request IDを記録しないこと）、キュー満杯時の欠落数、ファイルのローテーション、終了済みセッションの保持を重点テストで確認。
+- [x] OAuth readinessの回帰テストを追加。provider別の`required=false`を正常に読み取ると`thread/delete`を送信でき、状態の読み取りに失敗するとmutationの送信前に拒否されることを確認。
+- [x] Release Coreテスト全体は876件成功、環境依存のシンボリックリンクテスト5件をスキップ、失敗0件。
+- [x] Releaseソリューションビルドは警告0件・エラー0件。

@@ -455,6 +455,63 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task ThreadDeleteIsAllowedAfterProviderScopedGatewayOAuthReadSaysNotRequired()
+    {
+        var connection = new RecordingConnection();
+        connection.GatewayOAuthReadHandler = (_, _) => Task.FromResult(JsonSerializer.SerializeToElement(new
+        {
+            providerId = "test-provider",
+            providerName = "Test provider",
+            required = false,
+            status = (string?)null,
+        }));
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        _ = await service.ReadGatewayOAuthAsync("test-provider", CancellationToken.None);
+        ThreadMutationResult deletion = await service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-provider-delete", UserConfirmed = true },
+            CancellationToken.None);
+
+        Assert.IsTrue(deletion.Succeeded);
+        Assert.AreEqual(1, connection.Requests.Count(static request => request.Method == "thread/delete"),
+            "A successful provider-scoped read with required=false must allow the delete request to reach the app server.");
+    }
+
+    [TestMethod]
+    public async Task ThreadDeleteIsBlockedWhenProviderScopedGatewayOAuthReadFails()
+    {
+        var connection = new RecordingConnection();
+        connection.GatewayOAuthReadHandler = (parameters, _) =>
+        {
+            JsonElement request = JsonSerializer.SerializeToElement(parameters);
+            bool isSelectedProvider = request.ValueKind == JsonValueKind.Object
+                && request.TryGetProperty("modelProvider", out JsonElement provider)
+                && provider.GetString() == "test-provider";
+            return isSelectedProvider
+                ? Task.FromException<JsonElement>(new JsonRpcRemoteException(-32000, "status read failed"))
+                : Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    providerId = "default-provider",
+                    providerName = "Default provider",
+                    required = false,
+                    status = (string?)null,
+                }));
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        InteractionAuthStatus status = await service.ReadGatewayOAuthAsync("test-provider", CancellationToken.None);
+        Assert.AreEqual(InteractionAuthState.Unavailable, status.State);
+        await Assert.ThrowsExactlyAsync<ThreadMutationPreDispatchRejectedException>(() => service.DeleteThreadAsync(
+            new ThreadMutationRequest { ThreadId = "thread-provider-delete", UserConfirmed = true },
+            CancellationToken.None));
+
+        Assert.IsFalse(connection.Requests.Any(static request => request.Method == "thread/delete"),
+            "A failed OAuth status read must keep the mutation from reaching the app server.");
+    }
+
+    [TestMethod]
     public async Task ThreadMutationBecomingStaleAfterDispatchReturnsUnknownOutcome()
     {
         var replacement = new RecordingConnection();

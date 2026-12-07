@@ -34,6 +34,9 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
     private readonly string[] exactFilters;
     private readonly string[] prefixFilters;
     private readonly bool captureAll;
+    private readonly long maximumFileBytes;
+    private readonly int maximumRotatedFiles;
+    private readonly int maximumRetainedClosedSessions;
     private readonly Channel<EventRecord> queue;
     private readonly Task writerTask;
     private readonly object writeGate = new();
@@ -80,26 +83,47 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
         }
     }
 
-    private EventDiagnosticsWriter(
+    internal EventDiagnosticsWriter(
         string component,
         string[] exactFilters,
         string[] prefixFilters,
         bool captureAll,
         Func<string, string> redact,
-        byte[] correlationKey)
+        byte[] correlationKey,
+        string? outputDirectory = null,
+        int queueCapacity = QueueCapacity,
+        long maximumFileBytes = MaximumFileBytes,
+        int maximumRotatedFiles = MaximumRotatedFiles,
+        int maximumRetainedClosedSessions = MaximumRetainedClosedSessions)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(component);
+        ArgumentNullException.ThrowIfNull(exactFilters);
+        ArgumentNullException.ThrowIfNull(prefixFilters);
+        ArgumentNullException.ThrowIfNull(redact);
+        ArgumentNullException.ThrowIfNull(correlationKey);
+        if (!IsSafeComponent(component))
+        {
+            throw new ArgumentException("The diagnostics component name is invalid.", nameof(component));
+        }
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(queueCapacity);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumFileBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumRotatedFiles);
+        ArgumentOutOfRangeException.ThrowIfNegative(maximumRetainedClosedSessions);
+
         this.component = component;
         this.exactFilters = exactFilters;
         this.prefixFilters = prefixFilters;
         this.captureAll = captureAll;
+        this.maximumFileBytes = maximumFileBytes;
+        this.maximumRotatedFiles = maximumRotatedFiles;
+        this.maximumRetainedClosedSessions = maximumRetainedClosedSessions;
         this.redact = redact;
         this.correlationKey = correlationKey;
         string timestamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'", System.Globalization.CultureInfo.InvariantCulture);
         filePath = Path.Combine(
-            Path.GetTempPath(),
-            "Kkamegawa.CodexForVisualStudio",
+            outputDirectory ?? Path.Combine(Path.GetTempPath(), "Kkamegawa.CodexForVisualStudio"),
             $"events-{component}-{Environment.ProcessId}-{timestamp}.jsonl");
-        queue = Channel.CreateBounded<EventRecord>(new BoundedChannelOptions(QueueCapacity)
+        queue = Channel.CreateBounded<EventRecord>(new BoundedChannelOptions(queueCapacity)
         {
             FullMode = BoundedChannelFullMode.Wait,
             SingleReader = true,
@@ -113,6 +137,13 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
         string component,
         Func<string, string> redact,
         string? correlationKey = null)
+        => CreateFromEnvironment(component, redact, correlationKey, outputDirectory: null);
+
+    internal static EventDiagnosticsWriter? CreateFromEnvironment(
+        string component,
+        Func<string, string> redact,
+        string? correlationKey,
+        string? outputDirectory)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(component);
         ArgumentNullException.ThrowIfNull(redact);
@@ -130,7 +161,7 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
         try
         {
             byte[] decodedCorrelationKey = DecodeCorrelationKey(correlationKey) ?? RandomNumberGenerator.GetBytes(32);
-            return new EventDiagnosticsWriter(component, exactFilters, prefixFilters, captureAll, redact, decodedCorrelationKey);
+            return new EventDiagnosticsWriter(component, exactFilters, prefixFilters, captureAll, redact, decodedCorrelationKey, outputDirectory);
         }
         catch
         {
@@ -393,7 +424,7 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
                     stream ??= OpenCurrentFile();
                     EventRecord withDropCount = record with { DroppedEventCount = priorDropCount };
                     byte[] bytes = SerializeRecord(withDropCount);
-                    if (stream.Length > 0 && stream.Length + bytes.Length > MaximumFileBytes)
+                    if (stream.Length > 0 && stream.Length + bytes.Length > maximumFileBytes)
                     {
                         await stream.DisposeAsync().ConfigureAwait(false);
                         stream = null;
@@ -430,7 +461,7 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
                         null,
                         remainingDrops);
                     byte[] bytes = SerializeRecord(summary);
-                    if (stream.Length > 0 && stream.Length + bytes.Length > MaximumFileBytes)
+                    if (stream.Length > 0 && stream.Length + bytes.Length > maximumFileBytes)
                     {
                         await stream.DisposeAsync().ConfigureAwait(false);
                         stream = null;
@@ -486,7 +517,7 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
 
     private void RotateFiles()
     {
-        for (int index = MaximumRotatedFiles; index >= 1; index--)
+        for (int index = maximumRotatedFiles; index >= 1; index--)
         {
             string source = index == 1 ? filePath : $"{filePath}.{index - 1}";
             string destination = $"{filePath}.{index}";
@@ -551,7 +582,7 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
             }
         }
 
-        foreach ((string sessionPath, _) in closedSessions.OrderByDescending(session => session.LastWriteTimeUtc).Skip(MaximumRetainedClosedSessions))
+        foreach ((string sessionPath, _) in closedSessions.OrderByDescending(session => session.LastWriteTimeUtc).Skip(maximumRetainedClosedSessions))
         {
             foreach (string path in Directory.EnumerateFiles(directory, Path.GetFileName(sessionPath) + ".jsonl*"))
             {

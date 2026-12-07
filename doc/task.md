@@ -1366,3 +1366,10 @@ Tracking: Issue #379. Approved plan: `vs-event-diagnostics` (English and Japanes
 - [x] User accepted archive-only conversation display and archive actions in the Visual Studio 2026 Experimental Instance running v0.6.2.0.
 - [x] User accepted runtime diagnostics capture from the debug VSIX: Extension and Worker logs recorded filtered thread/list and thread/archive events with no dropped events.
 - [x] User completed and accepted Visual Studio runtime verification of filtered and unfiltered event capture and the archived-conversation delete operation.
+
+### 2026-12-07: Copilot review follow-up
+
+- [x] Added focused event-writer tests for exact and prefix filters, canonical event-name normalization, unknown and invalid method handling, shared-key Extension/Worker correlation without raw request IDs, bounded-queue drop reporting, file rotation, and closed-session retention.
+- [x] Added OAuth readiness regressions: a successful provider-scoped `required=false` read allows `thread/delete`; a failed status read blocks the mutation before dispatch.
+- [x] The Release Core test suite passed: 876 passed, 5 environment-dependent symbolic-link tests skipped, 0 failures.
+- [x] The Release solution build completed with 0 warnings and 0 errors.
