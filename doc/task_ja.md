@@ -46,4 +46,29 @@
 - [x] アーカイブ済み履歴の各ページで、作成元フィルターに `unknown` を含めます。未アーカイブの表示では `cli`、`vscode`、`appServer` を取得します。
 - [x] アーカイブ一覧の回帰テストは修正前に失敗し、修正後に成功しました。Release の Core テストは867件成功、環境依存のシンボリックリンクのテスト5件をスキップ、失敗0件でした。
 - [x] Codex CLI 0.173.0 で、隔離した保存領域の合成会話2件をアーカイブしました。旧条件で取得できたのは作成元が `vscode` の会話だけで、新条件では `unknown` の会話も取得できました。Claude レビューでは対応が必要な指摘はありませんでした。
-- [ ] 報告された会話を Visual Studio で確認します。その会話に記録された作成元は未確認です。
+- [x] 2026-12-06: ユーザーが Visual Studio 2026 Experimental Instance v0.6.2.0 で、アーカイブ済み会話のみの表示とアーカイブ操作を受け入れ。報告された会話の作成元は未確認のままです。
+
+## 2026-12-05: Visual Studioイベント診断とアーカイブ回帰修正（Issue #379）
+
+追跡先は [Issue #379](https://github.com/kkamegawa/vsextensionforcodex/issues/379) です。承認済み計画: vs-event-diagnostics（英語・日本語のGitHub Wiki）。
+
+- [x] CODEX_VS_DIAGNOSTICS による全イベントのオプトイン記録、イベント名の完全一致フィルターと末尾アスタリスクの前方一致フィルターを追加。記録開始前にWorker契約とApp Serverマニフェストからイベント名を読み込み、未知または不正なRPC名には固定イベント名を使います。
+- [x] Extension↔WorkerのStreamJsonRpc、Worker↔App ServerのJSONL/WebSocket要求、履歴の一覧・削除UIチェックポイントについて、メタデータのみを記録。ペイロード、会話ID、パス、資格情報、生のエラーメッセージは記録しません。
+- [x] Extension↔Worker要求の相関には、通信上の要求IDを保存しないプロセス間HMACを追加。Workerには起動ごとのランダムキーを渡し、子プロセス起動前に消去。App Serverは接続ごとのキーで再接続を区別します。
+- [x] 診断記録を障害から分離し、キューを2,048件に制限。書き込みに失敗したイベントは破棄して欠落数に加算し、後続イベントでストリームを再オープン。5 MiBでローテーションしてバックアップを3個保持。終了済みセッションは各コンポーネントで最新3件を保持し、クリーンアップ時にはPIDとプロセス開始時刻を照合します。
+- [x] 設定、フィルター、イベント名、相関、ローテーション、保持期間の説明を英語・日本語READMEに追加。
+- [x] PR前にClaudeが実装差分をレビューし、文書の指摘を修正。OAuth readiness guardの専用回帰テストは追加・実行していません。git diff --check とUTF-8 BOM/CRLFを確認。
+- [x] .NET SDK 10.0.404でReleaseソリューションをビルドし、警告0・エラー0。テストは実行していません。
+- [x] 提供されたログとソース履歴から、アーカイブ回帰の原因を特定。v0.6.0に含まれるcb5a63cでprovider別Gateway OAuth状態の取得が追加され、GatewayOAuthRequestProviderIdが設定されているだけでEnsureCredentialReadyが操作を拒否していました。required=falseの成功応答後もprovider IDは残るため、MutateThreadAsyncがApp Serverへ送る前にthread/archiveを拒否していました。
+- [x] readiness guardはOAuth状態の読み取り成功を必須とし、App ServerがOAuthを要求する場合のみ未準備を拒否するよう修正。provider IDはログイン先providerの指定に保持します。
+- [x] 修正後に.NET SDK 10.0.404でReleaseソリューション全体をビルドし、警告0・エラー0。テストは実行していません。
+- [x] 2026-12-06: Visual Studio 2026 Experimental Instance v0.6.2.0 で、アーカイブ済み会話のみの表示とアーカイブ操作をユーザーが受け入れ。
+- [x] 2026-12-06: ユーザーがデバッグ用VSIXでの診断記録を受け入れ。フィルター適用時にExtensionとWorkerのログへthread/listとthread/archiveを記録し、イベント欠落はありませんでした。
+- [x] 2026-12-07: ユーザーがVisual Studioでフィルターあり・なしのイベント記録と、アーカイブ済み会話の削除操作を実行して受け入れ。
+
+### 2026-12-07: Copilotレビューのフォローアップ
+
+- [x] イベントwriterの完全一致・前方一致フィルター、イベント名の正規化、未知・不正なmethod名、共有キーを使うExtension/Worker間の相関（wire request IDを記録しないこと）、キュー満杯時の欠落数、ファイルのローテーション、終了済みセッションの保持を重点テストで確認。
+- [x] OAuth readinessの回帰テストを追加。provider別の`required=false`を正常に読み取ると`thread/delete`を送信でき、状態の読み取りに失敗するとmutationの送信前に拒否されることを確認。
+- [x] Release Coreテスト全体は876件成功、環境依存のシンボリックリンクテスト5件をスキップ、失敗0件。
+- [x] Releaseソリューションビルドは警告0件・エラー0件。

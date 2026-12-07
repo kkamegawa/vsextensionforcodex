@@ -68,6 +68,27 @@
              Namespaces="&lt;Namespace Prefix='vsix' Uri='http://schemas.microsoft.com/developer/vsx-schema/2011' /&gt;"
              Query="/vsix:PackageManifest/vsix:Prerequisites/vsix:Prerequisite[@Id='Microsoft.VisualStudio.Component.CoreEditor']/@Version"
              Value="[18.0,)" />
+    <!-- F5 must load this checkout's package in the Experimental Instance even when an older
+         all-users build of the same extension is installed in the main Visual Studio instance. -->
+    <XmlPoke XmlInputPath="$(IntermediateMergedVsixManifest)"
+             Namespaces="&lt;Namespace Prefix='vsix' Uri='http://schemas.microsoft.com/developer/vsx-schema/2011' /&gt;"
+             Query="/vsix:PackageManifest/vsix:Installation/@AllUsers"
+             Value="false"
+             Condition="'$(Configuration)' == 'Debug'" />
+    <!-- The SDK omits Experimental when generating the manifest. Mark Debug explicitly so its
+         hot-load deployment wins over an older machine-wide install with the same extension ID. -->
+    <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+      <_DebugExperimentalManifest>$(IntermediateMergedVsixManifest).experimental</_DebugExperimentalManifest>
+    </PropertyGroup>
+    <XslTransformation XslInputPath="$(MSBuildProjectDirectory)\DebugExperimentalManifest.xsl"
+                       XmlInputPaths="$(IntermediateMergedVsixManifest)"
+                       OutputPaths="$(_DebugExperimentalManifest)"
+                       Condition="'$(Configuration)' == 'Debug'" />
+    <Copy SourceFiles="$(_DebugExperimentalManifest)"
+          DestinationFiles="$(IntermediateMergedVsixManifest)"
+          Condition="'$(Configuration)' == 'Debug'" />
+    <Delete Files="$(_DebugExperimentalManifest)"
+            Condition="'$(Configuration)' == 'Debug'" />
   </Target>
   <!-- Ship the assets referenced by the generated manifest: the MIT license text and the extension
        icon. Both are renamed on the way in (the repository license file has no extension and

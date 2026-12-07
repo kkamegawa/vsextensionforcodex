@@ -542,6 +542,7 @@ public sealed partial class ChatViewModel
 
     private async Task RefreshManagedThreadListAsync()
     {
+        ExtensionDiagnostics.WriteEvent("thread/list", "history_refresh_started", "local");
         CancelHistorySearchAndAdvanceGeneration();
         SelectedRevertTurnId = null;
         long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
@@ -585,6 +586,7 @@ public sealed partial class ChatViewModel
             owner,
             IsJapaneseUi ? "会話一覧を更新しました。" : "Conversation list refreshed.",
             lifetime.Token).ConfigureAwait(false);
+        ExtensionDiagnostics.WriteEvent("thread/list", "history_refresh_returned", "local");
     }
 
     private async Task ResetHistoryViewAsync()
@@ -1345,6 +1347,7 @@ public sealed partial class ChatViewModel
     {
         if (!CanDeleteSelectedThread || SelectedThread is not { } thread)
         {
+            ExtensionDiagnostics.WriteEvent("thread/delete", "confirmation_rejected", "local", outcome: "failed");
             return;
         }
 
@@ -1357,6 +1360,7 @@ public sealed partial class ChatViewModel
         Guid promptId = Guid.NewGuid();
         pendingDeletePromptId = promptId;
         NotifyThreadMutationConfirmationChanged();
+        ExtensionDiagnostics.WriteEvent("thread/delete", "confirmation_prompt_opened", "local");
 
         string message = IsJapaneseUi
             ? $"「{threadTitle}」を完全に削除します。この操作は取り消せません。ローカルファイルの変更は保持されます。"
@@ -1390,10 +1394,12 @@ public sealed partial class ChatViewModel
 
         if (!confirmed)
         {
+            ExtensionDiagnostics.WriteEvent("thread/delete", "confirmation_cancelled", "local", outcome: "cancelled");
             await ClearDeletePromptIfCurrentAsync(promptId).ConfigureAwait(false);
             return;
         }
 
+        ExtensionDiagnostics.WriteEvent("thread/delete", "confirmation_accepted", "local", outcome: "success");
         await ConfirmThreadMutationAsync(promptId).ConfigureAwait(false);
     }
 
@@ -1478,6 +1484,7 @@ public sealed partial class ChatViewModel
     {
         if (expectedDeletePromptId is Guid expectedPromptId && pendingDeletePromptId != expectedPromptId)
         {
+            ExtensionDiagnostics.WriteEvent("thread/delete", "confirmation_became_stale", "local", outcome: "failed");
             await OnUiAsync(() =>
             {
                 historyManagementStatusText = IsJapaneseUi
@@ -1493,6 +1500,11 @@ public sealed partial class ChatViewModel
         string? threadId = pendingMutationThreadId;
         string? beforeTurnId = pendingMutationBeforeTurnId;
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        if (mutation == "delete")
+        {
+            ExtensionDiagnostics.WriteEvent("thread/delete", "ui_validation_started", "local");
+        }
+
         if (pendingMutationOwner is not OwnerSnapshot confirmationOwner
             || confirmationOwner != owner
             || mutation is null
@@ -1501,6 +1513,11 @@ public sealed partial class ChatViewModel
             || (mutation == "delete" && !CanDeleteSelectedThread)
             || (mutation == "revert" && (!CanRevertSelectedThread || beforeTurnId != SelectedRevertTurnId)))
         {
+            if (mutation == "delete")
+            {
+                ExtensionDiagnostics.WriteEvent("thread/delete", "ui_validation_rejected", "local", outcome: "failed");
+            }
+
             if (expectedDeletePromptId is Guid expectedId)
             {
                 await ClearDeletePromptIfCurrentAsync(expectedId).ConfigureAwait(false);
@@ -1519,6 +1536,7 @@ public sealed partial class ChatViewModel
                 .ConfigureAwait(false);
             if (lifetime.IsCancellationRequested)
             {
+                ExtensionDiagnostics.WriteEvent("thread/delete", "fork_check_cancelled", "local", outcome: "cancelled");
                 return;
             }
 
@@ -1526,6 +1544,7 @@ public sealed partial class ChatViewModel
             await OnUiAsync(() => selectionStillMatches = SelectedThread?.Id == threadId).ConfigureAwait(false);
             if (!IsCurrentOwner(owner) || !selectionStillMatches)
             {
+                ExtensionDiagnostics.WriteEvent("thread/delete", "selection_changed_before_dispatch", "local", outcome: "failed");
                 if (expectedDeletePromptId is Guid expectedId)
                 {
                     await ClearDeletePromptIfCurrentAsync(expectedId).ConfigureAwait(false);
@@ -1626,12 +1645,14 @@ public sealed partial class ChatViewModel
                     {
                         // Start the RPC before releasing the relationship lock so a child
                         // discovered locally cannot slip between this check and dispatch.
+                        ExtensionDiagnostics.WriteEvent("thread/delete", "ui_dispatch_started", "outbound");
                         deleteTask = bridge.DeleteThreadAsync(request, lifetime.Token);
                     }
                 }
 
                 if (deleteTask is null)
                 {
+                    ExtensionDiagnostics.WriteEvent("thread/delete", "ui_dispatch_blocked", "local", outcome: "failed");
                     if (!selectedStillCurrentAtDispatch || !IsCurrentOwner(owner))
                     {
                         return;
@@ -1674,6 +1695,11 @@ public sealed partial class ChatViewModel
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
+            if (mutation == "delete")
+            {
+                ExtensionDiagnostics.WriteEvent("thread/delete", "worker_request_cancelled", "local", outcome: "cancelled");
+            }
+
             return;
         }
         catch (WorkerRpcUnavailableException exception)
@@ -1687,6 +1713,15 @@ public sealed partial class ChatViewModel
         catch (Exception)
         {
             result = new ThreadMutationResult { OutcomeUnknown = true };
+        }
+
+        if (mutation == "delete")
+        {
+            ExtensionDiagnostics.WriteEvent(
+                "thread/delete",
+                "ui_result_received",
+                "local",
+                outcome: result.OutcomeUnknown ? "unknown" : result.Succeeded ? "success" : "failed");
         }
 
         bool refresh = false;
@@ -1721,7 +1756,17 @@ public sealed partial class ChatViewModel
 
         if (refresh && IsCurrentOwner(owner))
         {
+            if (mutation == "delete")
+            {
+                ExtensionDiagnostics.WriteEvent("thread/delete", "history_refresh_started", "local");
+            }
+
             await RefreshManagedThreadListAsync().ConfigureAwait(false);
+            if (mutation == "delete")
+            {
+                ExtensionDiagnostics.WriteEvent("thread/delete", "history_refresh_returned", "local");
+            }
+
             if (reloadTranscript && SelectedThread is { } selected && selected.Id == threadId && IsCurrentOwner(owner))
             {
                 await ReadSelectedThreadHistoryAsync(selected, replaceTranscript: true, ownerFence: owner).ConfigureAwait(false);

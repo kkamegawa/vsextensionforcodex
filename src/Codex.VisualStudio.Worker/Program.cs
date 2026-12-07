@@ -22,6 +22,12 @@ if (args.Length != 2 || !string.Equals(args[0], "--pipe", StringComparison.Ordin
 }
 
 string pipeName = args[1];
+var redactor = new SecretRedactor();
+WorkerDiagnostics.Configure(redactor);
+string? correlationKey = Environment.GetEnvironmentVariable(EventDiagnosticsWriter.CorrelationKeyEnvironmentVariableName);
+Environment.SetEnvironmentVariable(EventDiagnosticsWriter.CorrelationKeyEnvironmentVariableName, null);
+await using var eventDiagnostics = EventDiagnosticsWriter.CreateFromEnvironment("worker", WorkerDiagnostics.Redact, correlationKey);
+eventDiagnostics?.Write("worker/connection", "pipe_wait_started", "local");
 using var pipe = new NamedPipeServerStream(
     pipeName,
     PipeDirection.InOut,
@@ -29,17 +35,18 @@ using var pipe = new NamedPipeServerStream(
     PipeTransmissionMode.Byte,
     PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
 await pipe.WaitForConnectionAsync().ConfigureAwait(false);
+eventDiagnostics?.Write("worker/connection", "pipe_connected", "local", outcome: "success");
 
-var redactor = new SecretRedactor();
-WorkerDiagnostics.Configure(redactor);
 using var networking = new WorkerNetworking();
 var pathPolicy = new PathAccessPolicy();
 var approvalPolicy = new ApprovalPolicyEngine(pathPolicy);
-await using var host = new CodexProcessHost(redactor, networking);
+await using var host = new CodexProcessHost(redactor, networking, eventDiagnostics: eventDiagnostics);
 await using var session = new CodexSessionService(approvalPolicy, redactor);
 await using var service = new WorkerRpcService(redactor, host, session, new RemoteConnectionDiagnostics(networking));
 
-using var rpc = new JsonRpc(pipe);
+using JsonRpc rpc = eventDiagnostics is null
+    ? new JsonRpc(pipe)
+    : new JsonRpc(EventDiagnosticsJsonRpcMessageHandler.CreateForStream(pipe, eventDiagnostics, localPeerRole: "worker"));
 rpc.AddLocalRpcTarget<ICodexWorkerClient>(service, null);
 service.AttachClient(rpc);
 rpc.StartListening();
