@@ -12,6 +12,159 @@ namespace Codex.VisualStudio.Core.Tests;
 public sealed class WorkerRpcServiceTests
 {
     [TestMethod]
+    public async Task LocalConnectWaitsForExplicitManagedStartupSignInBeforeStartingAppServer()
+    {
+        var connection = new StubConnection
+        {
+            Handler = method => method == "initialize"
+                ? JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" })
+                : JsonSerializer.SerializeToElement(new { }),
+        };
+        var host = new FakeProcessHost(connection);
+        int prepareCalls = 0;
+        host.OnPrepareManagedStartup = (_, _, _, _) => Task.FromResult(Interlocked.Increment(ref prepareCalls) == 1);
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), host, session);
+
+        WorkerStatus waiting = await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        Assert.AreEqual(WorkerConnectionState.ManagedStartupSignInRequired, waiting.State);
+        Assert.IsTrue(waiting.RequiresManagedStartupSignIn);
+        Assert.IsTrue(waiting.CanStartManagedStartupSignIn);
+        Assert.AreEqual(0, host.ManagedStartupLoginCount);
+        Assert.AreEqual(0, host.LocalSandboxBackends.Count);
+        Assert.IsFalse(connection.Methods.Contains("initialize"));
+
+        WorkerStatus connected = await worker.StartManagedStartupLoginAsync(CreateManagedStartupRequest(waiting), CancellationToken.None);
+
+        Assert.AreEqual(WorkerConnectionState.Ready, connected.State);
+        Assert.AreEqual(1, host.ManagedStartupLoginCount);
+        Assert.AreEqual(1, host.ManagedStartupPrepareCount,
+            "The successful sign-in validates requirements for this connection only; it must not set a process-wide skip flag.");
+        Assert.IsTrue(connection.Methods.Contains("initialize"));
+
+        WorkerStatus reconnected = await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        Assert.AreEqual(WorkerConnectionState.Ready, reconnected.State);
+        Assert.AreEqual(2, host.ManagedStartupPrepareCount,
+            "A later connection must run its own managed-startup preflight.");
+    }
+
+    [TestMethod]
+    public async Task CancelManagedStartupSignInDoesNotInitializeTheAppServer()
+    {
+        var connection = new StubConnection();
+        var host = new FakeProcessHost(connection)
+        {
+            OnPrepareManagedStartup = (_, _, _, _) => Task.FromResult(true),
+        };
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), host, session);
+        WorkerStatus waiting = await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        WorkerStatus canceled = await worker.CancelManagedStartupLoginAsync(CreateManagedStartupRequest(waiting), CancellationToken.None);
+
+        Assert.AreEqual(WorkerConnectionState.Degraded, canceled.State);
+        Assert.AreEqual(WorkerRecoveryFailureKind.Cancelled, canceled.RecoveryFailureKind);
+        Assert.AreEqual(1, host.ManagedStartupCancelCount);
+        Assert.IsFalse(connection.Methods.Contains("initialize"));
+    }
+
+    [TestMethod]
+    public async Task ManagedStartupRejectsStaleOwnerTokensBeforeUsingHelper()
+    {
+        var host = new FakeProcessHost(new StubConnection())
+        {
+            OnPrepareManagedStartup = (_, _, _, _) => Task.FromResult(true),
+        };
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), host, session);
+        WorkerStatus waiting = await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        Assert.IsFalse(string.IsNullOrWhiteSpace(waiting.Target?.StatePartitionFingerprint),
+            "The provisional local target must carry a partition fingerprint before the owner partition is finalized.");
+        ManagedStartupRequest valid = CreateManagedStartupRequest(waiting);
+        ManagedStartupRequest[] staleRequests =
+        [
+            new()
+            {
+                StatePartitionFingerprint = "stale-partition",
+                OwnerGeneration = valid.OwnerGeneration,
+                ConnectionGeneration = valid.ConnectionGeneration,
+            },
+            new()
+            {
+                StatePartitionFingerprint = valid.StatePartitionFingerprint,
+                OwnerGeneration = valid.OwnerGeneration + 1,
+                ConnectionGeneration = valid.ConnectionGeneration,
+            },
+            new()
+            {
+                StatePartitionFingerprint = valid.StatePartitionFingerprint,
+                OwnerGeneration = valid.OwnerGeneration,
+                ConnectionGeneration = valid.ConnectionGeneration + 1,
+            },
+            new()
+            {
+                StatePartitionFingerprint = string.Empty,
+                OwnerGeneration = valid.OwnerGeneration,
+                ConnectionGeneration = valid.ConnectionGeneration,
+            },
+        ];
+
+        foreach (ManagedStartupRequest stale in staleRequests)
+        {
+            LocalRpcException startException = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+                () => worker.StartManagedStartupLoginAsync(stale, CancellationToken.None));
+            LocalRpcException cancelException = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+                () => worker.CancelManagedStartupLoginAsync(stale, CancellationToken.None));
+
+            Assert.AreEqual(WorkerErrorCodes.ConnectionOperationRejected, startException.ErrorCode);
+            Assert.AreEqual(nameof(ConnectionOperationRejectionReason.StaleGeneration), startException.ErrorData);
+            Assert.AreEqual(WorkerErrorCodes.ConnectionOperationRejected, cancelException.ErrorCode);
+            Assert.AreEqual(nameof(ConnectionOperationRejectionReason.StaleGeneration), cancelException.ErrorData);
+        }
+
+        Assert.AreEqual(0, host.ManagedStartupLoginCount);
+        Assert.AreEqual(0, host.ManagedStartupCancelCount);
+        Assert.AreEqual(WorkerConnectionState.ManagedStartupSignInRequired, (await worker.GetStatusAsync(CancellationToken.None)).State);
+    }
+
+    [TestMethod]
+    public async Task CallerCancellationLeavesManagedStartupOutOfSigningInState()
+    {
+        var loginStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var host = new FakeProcessHost(new StubConnection())
+        {
+            OnPrepareManagedStartup = (_, _, _, _) => Task.FromResult(true),
+            OnManagedStartupLogin = async cancellationToken =>
+            {
+                loginStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            },
+        };
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), host, session);
+        WorkerStatus waiting = await worker.ConnectAsync(Options(), CancellationToken.None);
+        using var cancellation = new CancellationTokenSource();
+
+        Task<WorkerStatus> login = worker.StartManagedStartupLoginAsync(
+            CreateManagedStartupRequest(waiting),
+            cancellation.Token);
+        await loginStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await login);
+        WorkerStatus canceled = await worker.GetStatusAsync(CancellationToken.None);
+
+        Assert.AreEqual(WorkerConnectionState.Degraded, canceled.State);
+        Assert.AreEqual(WorkerRecoveryFailureKind.Cancelled, canceled.RecoveryFailureKind);
+        Assert.AreEqual(0, host.ManagedStartupCancelCount,
+            "The canceled sign-in operation owns cleanup; a second unscoped host cancellation could affect a replacement helper.");
+        Assert.IsFalse(canceled.IsManagedStartupSignInInProgress);
+    }
+
+    [TestMethod]
     public async Task StartTurn_PublishesBusyStatusCarryingTheTurnId()
     {
         // The interrupt button binds to IsTurnActive (Status.TurnId is not null). The worker must
@@ -68,13 +221,13 @@ public sealed class WorkerRpcServiceTests
     }
 
     [TestMethod]
-    [DataRow("0.169.0", CodexFeatureTier.Baseline, false)]
-    [DataRow("0.169.1", CodexFeatureTier.Baseline, false)]
     [DataRow("0.170.0", CodexFeatureTier.Tier170, false)]
     [DataRow("0.170.1", CodexFeatureTier.Tier170, false)]
     [DataRow("0.171.0", CodexFeatureTier.Tier171, false)]
-    [DataRow("0.171.1", CodexFeatureTier.Tier171, true)]
-    [DataRow("0.172.0", CodexFeatureTier.Tier171, true)]
+    [DataRow("0.171.1", CodexFeatureTier.Tier171, false)]
+    [DataRow("0.172.0", CodexFeatureTier.Tier172, false)]
+    [DataRow("0.173.0", CodexFeatureTier.Tier173, false)]
+    [DataRow("0.174.0", CodexFeatureTier.Tier174, false)]
     public async Task LocalConnectPublishesTheFeatureTierWhenReady(string version, CodexFeatureTier expectedTier, bool newer)
     {
         var connection = new StubConnection
@@ -119,6 +272,7 @@ public sealed class WorkerRpcServiceTests
         Assert.AreEqual(CodexFeatureTier.Unsupported, status.FeatureTier);
         Assert.IsNull(status.CodexVersion);
         Assert.IsTrue(host.Stops > 0);
+        Assert.AreEqual(0, host.ManagedStartupPrepareCount, "Remote endpoints own their startup and must not launch the local helper.");
         CollectionAssert.AreEqual(new[] { "initialize" }, connection.Methods.ToArray());
     }
 
@@ -182,7 +336,7 @@ public sealed class WorkerRpcServiceTests
         {
             Handler = method => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.170.0" }),
                 "modelProvider/list" => JsonSerializer.SerializeToElement(new
                 {
                     defaultProviderId = "openai",
@@ -222,7 +376,7 @@ public sealed class WorkerRpcServiceTests
         {
             Handler = method => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "modelProvider/list" => JsonSerializer.SerializeToElement(new
                 {
                     defaultProviderId = "openai",
@@ -255,7 +409,7 @@ public sealed class WorkerRpcServiceTests
         {
             Handler = method => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "modelProvider/list" => throw new JsonRpcRemoteException(
                     -32000,
                     $"Provider discovery failed: Bearer {secret}\nendpoint_HTTPS://user:credential@example.invalid/v1?api_key={secret}\nwebsocket=wss://user:credential@socket.example.invalid/v2\nunix=unix:///var/run/codex.sock\nrelative=//gateway.example.invalid/v1\nhost=api.example.invalid/v1\nhostOnly=alt.corp.example.com\nterminalDot=alt.corp.example.com.\nupper=API.EXAMPLE.COM\ntwoLabel=example.com\nlocalName=myhost.local:4312\nlocal=localhost:4312\nipv4=203.0.113.7\nipv4Terminal=203.0.113.7.\nipv6=[::1]:4312\nipv6Bare=[2001:db8::1]\nipv6Unbracketed=2001:db8::1",
@@ -289,7 +443,7 @@ public sealed class WorkerRpcServiceTests
         {
             Handler = method => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "modelProvider/list" => throw new JsonRpcRemoteException(
                     -32000,
                     message,
@@ -320,7 +474,7 @@ public sealed class WorkerRpcServiceTests
         {
             Handler = method => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "modelProvider/list" => throw new JsonRpcRemoteException(
                     -32000,
                     message,
@@ -351,7 +505,7 @@ public sealed class WorkerRpcServiceTests
         {
             Handler = method => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "modelProvider/list" => throw new JsonRpcRemoteException(
                     -32000,
                     message,
@@ -382,7 +536,7 @@ public sealed class WorkerRpcServiceTests
         {
             Handler = method => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "modelProvider/list" => throw new JsonRpcRemoteException(
                     -32000,
                     message,
@@ -413,7 +567,7 @@ public sealed class WorkerRpcServiceTests
         {
             Handler = method => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "modelProvider/list" => throw new JsonRpcRemoteException(
                     -32000,
                     message,
@@ -444,7 +598,7 @@ public sealed class WorkerRpcServiceTests
         {
             Handler = method => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "modelProvider/list" => throw new JsonRpcRemoteException(
                     -32000,
                     message,
@@ -473,7 +627,7 @@ public sealed class WorkerRpcServiceTests
         {
             Handler = method => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "modelProvider/list" => throw new JsonRpcRemoteException(-32000, $"Bearer {secret}"),
                 _ => JsonSerializer.SerializeToElement(new { }),
             },
@@ -1571,13 +1725,14 @@ public sealed class WorkerRpcServiceTests
     }
 
     [TestMethod]
-    [DataRow("0.169.0", CodexFeatureTier.Baseline, false)]
-    [DataRow("0.169.1", CodexFeatureTier.Baseline, false)]
     [DataRow("0.170.0", CodexFeatureTier.Tier170, false)]
     [DataRow("0.170.1", CodexFeatureTier.Tier170, false)]
     [DataRow("0.171.0", CodexFeatureTier.Tier171, false)]
-    [DataRow("0.171.1", CodexFeatureTier.Tier171, true)]
-    [DataRow("0.172.0", CodexFeatureTier.Tier171, true)]
+    [DataRow("0.171.1", CodexFeatureTier.Tier171, false)]
+    [DataRow("0.172.0", CodexFeatureTier.Tier172, false)]
+    [DataRow("0.173.0", CodexFeatureTier.Tier173, false)]
+    [DataRow("0.174.0", CodexFeatureTier.Tier174, false)]
+    [DataRow("0.175.0", CodexFeatureTier.Tier174, true)]
     public async Task RemoteConnectWithBothRootsIsAccepted(string version, CodexFeatureTier expectedTier, bool newer)
     {
         var connection = new StubConnection
@@ -2373,6 +2528,18 @@ public sealed class WorkerRpcServiceTests
         ExtensionVersion = "test",
     };
 
+    private static ManagedStartupRequest CreateManagedStartupRequest(WorkerStatus status)
+    {
+        ConnectionTargetSnapshot target = status.Target
+            ?? throw new InvalidOperationException("The connection target is missing.");
+        return new ManagedStartupRequest
+        {
+            StatePartitionFingerprint = target.StatePartitionFingerprint,
+            OwnerGeneration = target.OwnerGeneration,
+            ConnectionGeneration = target.Generation,
+        };
+    }
+
     private static TRequest Scoped<TRequest>(WorkerRpcService worker, TRequest request)
         where TRequest : OwnerScopedRequest
     {
@@ -2628,6 +2795,16 @@ public sealed class WorkerRpcServiceTests
 
         public int Stops { get; private set; }
 
+        public int ManagedStartupLoginCount { get; private set; }
+
+        public int ManagedStartupCancelCount { get; private set; }
+
+        public int ManagedStartupPrepareCount { get; private set; }
+
+        public Func<string, string, WindowsSandboxBackendPreference, CancellationToken, Task<bool>>? OnPrepareManagedStartup { get; set; }
+
+        public Func<CancellationToken, Task>? OnManagedStartupLogin { get; set; }
+
         public Action? OnStop { get; init; }
 
         public void EmitStandardError(string text) => standardErrorReceived?.Invoke(this, text);
@@ -2637,6 +2814,29 @@ public sealed class WorkerRpcServiceTests
         public RemoteConnectionRequest? LastRemoteRequest { get; private set; }
 
         public Func<CancellationToken, Task>? OnStartLocal { get; set; }
+
+        public Task<bool> PrepareManagedStartupAsync(
+            string codexPath,
+            string workingDirectory,
+            WindowsSandboxBackendPreference sandboxBackend,
+            CancellationToken cancellationToken)
+        {
+            ManagedStartupPrepareCount++;
+            return OnPrepareManagedStartup?.Invoke(codexPath, workingDirectory, sandboxBackend, cancellationToken)
+                ?? Task.FromResult(false);
+        }
+
+        public Task CompleteManagedStartupLoginAsync(CancellationToken cancellationToken)
+        {
+            ManagedStartupLoginCount++;
+            return OnManagedStartupLogin?.Invoke(cancellationToken) ?? Task.CompletedTask;
+        }
+
+        public Task CancelManagedStartupLoginAsync(CancellationToken cancellationToken)
+        {
+            ManagedStartupCancelCount++;
+            return Task.CompletedTask;
+        }
 
         public List<WindowsSandboxBackendPreference> LocalSandboxBackends { get; } = [];
 

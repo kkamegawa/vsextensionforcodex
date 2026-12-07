@@ -11,7 +11,8 @@
         throw 'The Codex contract manifest minimumBoundary must define a version.'
     }
 
-    return @($boundaryVersion) + @($Manifest.releases.PSObject.Properties.Name | Where-Object { $_ -ne $boundaryVersion })
+    $versions = @($boundaryVersion) + @($Manifest.compatibilityVersions) + @($Manifest.regressionVersions) + @([string]$Manifest.targetVersion)
+    return @($versions | Select-Object -Unique)
 }
 
 function Get-CodexReleaseDefinition {
@@ -39,10 +40,6 @@ function Get-CodexMethodVersion {
         [Parameter(Mandatory)][object]$Manifest,
         [Parameter(Mandatory)][string]$Version
     )
-
-    if ($null -ne $Manifest.minimumBoundary -and $Version -eq [string]$Manifest.minimumBoundary.version) {
-        return [string]$Manifest.minimumBoundary.schemaEquivalentVersion
-    }
 
     return $Version
 }

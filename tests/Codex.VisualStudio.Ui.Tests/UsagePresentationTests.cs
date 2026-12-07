@@ -51,14 +51,17 @@ public sealed class UsagePresentationTests
     }
 
     [TestMethod]
-    public void Update_FormatsUpdatedTextWithInvariantCulture()
+    [DataRow("ja-JP")]
+    [DataRow("de-DE")]
+    [DataRow("fr-FR")]
+    public void Update_FormatsUpdatedTextWithInvariantCulture(string cultureName)
     {
         System.Globalization.CultureInfo previousCulture = System.Globalization.CultureInfo.CurrentCulture;
         System.Globalization.CultureInfo previousUiCulture = System.Globalization.CultureInfo.CurrentUICulture;
         try
         {
-            System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo("ja-JP");
-            System.Globalization.CultureInfo.CurrentUICulture = System.Globalization.CultureInfo.GetCultureInfo("ja-JP");
+            System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.GetCultureInfo(cultureName);
+            System.Globalization.CultureInfo.CurrentUICulture = System.Globalization.CultureInfo.GetCultureInfo(cultureName);
             var presentation = new UsagePresentation();
 
             presentation.Update(
@@ -145,6 +148,80 @@ public sealed class UsagePresentationTests
     }
 
     [TestMethod]
+    public void Update_SelectsTheActiveProviderAndIncludesItInRedactedStatusCopy()
+    {
+        var presentation = new UsagePresentation();
+        presentation.Update(new RateLimitsResult
+        {
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["codex"] = new() { LimitId = "codex", Primary = new() { UsedPercent = 10 } },
+                ["azure"] = new() { LimitId = "azure", Primary = new() { UsedPercent = 35 } },
+            },
+        }, DateTimeOffset.UnixEpoch, new SafeMarkdownService(), "azure", "Azure <b>OpenAI</b>");
+
+        Assert.IsTrue(presentation.HasProvider);
+        Assert.AreEqual("Azure OpenAI", presentation.ProviderText);
+        Assert.AreEqual("65% remaining", presentation.ToolbarText);
+        StringAssert.Contains(presentation.StatusText, "Azure OpenAI");
+        StringAssert.Contains(presentation.SlashStatusText, "Provider: Azure OpenAI");
+        StringAssert.Contains(presentation.AutomationHelpText, "Azure OpenAI");
+        Assert.IsFalse(presentation.SlashStatusText.Contains("<b>", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [TestMethod]
+    public void Update_CodexProviderFallsBackToTopLevelLimitsWhenMapDoesNotContainCodex()
+    {
+        var presentation = new UsagePresentation();
+        presentation.Update(Result(new RateLimitInfo { Primary = new() { UsedPercent = 25 } }),
+            DateTimeOffset.UnixEpoch, new SafeMarkdownService(), "codex", "Codex");
+
+        Assert.AreEqual("75% remaining", presentation.ToolbarText);
+    }
+
+    [TestMethod]
+    public void Update_UnknownActiveProviderDoesNotShowAnotherProvidersLimits()
+    {
+        var presentation = new UsagePresentation();
+        presentation.Update(new RateLimitsResult
+        {
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["codex"] = new() { LimitId = "codex", Primary = new() { UsedPercent = 10 } },
+            },
+        }, DateTimeOffset.UnixEpoch, new SafeMarkdownService(), "azure", "Azure");
+
+        Assert.IsFalse(presentation.HasData);
+        Assert.AreEqual("Usage", presentation.ToolbarText);
+        Assert.AreEqual("Usage data is unavailable for Azure.", presentation.StatusText);
+        StringAssert.Contains(presentation.SlashStatusText, "Usage data is unavailable.");
+        Assert.IsFalse(presentation.SlashStatusText.Contains("90% remaining", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [DataRow(0, "0 ms")]
+    [DataRow(999, "999 ms")]
+    [DataRow(1000, "1 s")]
+    [DataRow(1250, "1.25 s")]
+    public void FormatMcpStartupDuration_UsesCompactInvariantUnits(long durationMs, string expected)
+    {
+        Assert.AreEqual(expected, ChatViewModel.FormatMcpStartupDuration(durationMs));
+    }
+
+    [TestMethod]
+    public void FormatMcpServerStatus_IncludesReportedStartupDuration()
+    {
+        string status = ChatViewModel.FormatMcpServerStatus(new McpServerStatusInfo
+        {
+            Name = "docs",
+            AuthStatus = "unknown",
+            StartupDurationMs = 1_250,
+        });
+
+        StringAssert.Contains(status, "startup 1.25 s");
+    }
+
+    [TestMethod]
     public async Task ExternalLinkOpener_UsesOnlyApprovedFixedDestinations()
     {
         var starts = new List<ProcessStartInfo>();
@@ -213,6 +290,31 @@ public sealed class UsagePresentationTests
                 .Where(value => value is not null)
                 .Cast<string>()
                 .ToArray());
+        Assert.IsTrue(border.Descendants(presentation + "TextBlock")
+            .Any(value => value.Attribute("Text")?.Value == "{Binding Usage.ProviderText}"
+                && value.Attribute("Visibility")?.Value == "{Binding Usage.HasProvider, Converter={StaticResource BoolToVis}}"
+                && value.Attribute("AutomationProperties.Name")?.Value == "{Binding Usage.ProviderText}"));
+    }
+
+    [TestMethod]
+    public void ChatToolWindowXaml_ReasoningSummaryHasItsOwnDistinctSelector()
+    {
+        const string resourceName = "Codex.VisualStudio.Extension.ToolWindows.ChatToolWindowContent.xaml";
+        using Stream? stream = typeof(ChatViewModel).Assembly.GetManifestResourceStream(resourceName);
+        Assert.IsNotNull(stream);
+        XDocument document = XDocument.Load(stream);
+        XNamespace presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+
+        XElement summary = document.Descendants(presentation + "ComboBox")
+            .Single(value => value.Attribute("AutomationProperties.Name")?.Value == "Reasoning summary");
+        XElement effort = document.Descendants(presentation + "ComboBox")
+            .Single(value => value.Attribute("AutomationProperties.Name")?.Value == "Reasoning effort");
+        Assert.AreEqual("{Binding ReasoningSummaryModes}", summary.Attribute("ItemsSource")?.Value);
+        Assert.AreEqual("{Binding SelectedReasoningSummaryId, Mode=TwoWay}", summary.Attribute("SelectedValue")?.Value);
+        Assert.AreEqual("{Binding IsReasoningSummaryAvailable, Converter={StaticResource BoolToVis}}", summary.Attribute("Visibility")?.Value);
+        Assert.AreEqual("{Binding IsReasoningSummaryEditable}", summary.Attribute("IsEnabled")?.Value);
+        Assert.AreNotEqual(effort.Attribute("SelectedValue")?.Value, summary.Attribute("SelectedValue")?.Value);
+        Assert.AreEqual("{Binding SelectedReasoningEffortId, Mode=TwoWay}", effort.Attribute("SelectedValue")?.Value);
     }
 
     [TestMethod]

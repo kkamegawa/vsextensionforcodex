@@ -49,7 +49,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly Func<IWorkerBridge> bridgeFactory;
     private readonly Func<Action, Task> trackedMutationUiAsync;
     private readonly OutputChannel? outputChannel;
-    private readonly SafeMarkdownService markdown = new();
+    private readonly SafeMarkdownService markdown;
     private readonly CancellationTokenSource lifetime = new();
     private readonly WorkspaceDirectoryResolver workspaceDirectoryResolver;
     private readonly ProjectScaffolder projectScaffolder;
@@ -241,6 +241,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         this.trackedMutationUiAsync = trackedMutationUiAsync ?? OnUiAsync;
         this.outputChannel = outputChannel;
         this.extensibility = extensibility;
+        markdown = new SafeMarkdownService(CreateMarkdownAction);
         this.deleteThreadConfirmationPrompt = deleteThreadConfirmationPrompt;
         artifactFileActions = new ArtifactFileActions(extensibility);
         ConversationTextDocuments = new ConversationTextDocuments(extensibility);
@@ -848,6 +849,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(StatusAutomationName));
                 OnPropertyChanged(nameof(StatusAutomationHelpText));
                 OnModelProviderStatusChanged();
+                OnUsageProviderStatusChanged(value);
+                OnReasoningSummaryStatusChanged(value);
                 OnPropertyChanged(nameof(EffectiveApprovalModeText));
                 OnPropertyChanged(nameof(IsUsageAvailable));
                 OnPropertyChanged(nameof(IsPlanModeAvailable));
@@ -4084,7 +4087,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string displayText = missingReasoningSummary
             ? MissingReasoningSummaryText
             : GetHistoryDisplayText(historyItem, agentMessageDisplayDecision);
-        SafeMarkdownRenderResult rendered = markdown.ToSafeTextAndBlocks(displayText);
+        SafeMarkdownRenderResult rendered = RenderConversationText(
+            displayText,
+            agentMessageDisplayDecision?.Mode is null or AgentMessageDisplayMode.Show,
+            threadId,
+            ResolveThreadCwd(threadId));
         var item = new ChatItemViewModel(role, rendered.Text, kind)
         {
             ItemId = historyItem.Id,
@@ -4478,10 +4485,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (threadRowsById.TryGetValue(thread.Id, out ThreadHistoryRowViewModel? row))
             {
                 row.UpdateThread(thread);
+                UpdateSearchSnippetActions(row, thread.SearchSnippet);
                 return row;
             }
 
             row = new ThreadHistoryRowViewModel(thread);
+            UpdateSearchSnippetActions(row, thread.SearchSnippet);
             threadRowsById.Add(thread.Id, row);
             return row;
         }
@@ -4630,7 +4639,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string displayText = missingReasoningSummary
             ? MissingReasoningSummaryText
             : GetHistoryDisplayText(historyItem, decision);
-        SafeMarkdownRenderResult rendered = markdown.ToSafeTextAndBlocks(displayText);
+        SafeMarkdownRenderResult rendered = RenderConversationText(
+            displayText,
+            decision?.Mode is null or AgentMessageDisplayMode.Show,
+            item.ThreadId,
+            ResolveThreadCwd(item.ThreadId));
         SetTranscriptText(item, rendered.Text);
         if (item.UsesBlockRendering)
         {
@@ -4733,8 +4746,15 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private void ShowTurnError(ConversationEvent value, WorkerNotification<ConversationEvent> notification)
     {
         string itemId = TurnErrorItemId(value.TurnId);
-        if (Items.Any(item => string.Equals(item.ItemId, itemId, StringComparison.Ordinal)))
+        ChatItemViewModel? existing = Items.LastOrDefault(item =>
+            string.Equals(item.ItemId, itemId, StringComparison.Ordinal)
+            && string.Equals(item.ThreadId, value.ThreadId, StringComparison.Ordinal)
+            && string.Equals(item.StatePartitionFingerprint, notification.StatePartitionFingerprint, StringComparison.Ordinal)
+            && item.OwnerGeneration == notification.OwnerGeneration);
+        if (existing is not null)
         {
+            existing.Text = markdown.ToSafeText(value.Text ?? string.Empty).Trim();
+            existing.IsRetryingTurnError = value.WillRetry == true;
             return;
         }
 
@@ -4746,8 +4766,30 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             StatePartitionFingerprint = notification.StatePartitionFingerprint,
             OwnerGeneration = notification.OwnerGeneration,
             ConnectionGeneration = notification.ConnectionGeneration,
+            IsRetryingTurnError = value.WillRetry == true,
         });
         TrimHistoryWindow();
+    }
+
+    private void ResolveRetriedTurnError(ConversationEvent value, WorkerNotification<ConversationEvent> notification)
+    {
+        if (string.IsNullOrWhiteSpace(value.TurnId))
+        {
+            return;
+        }
+
+        string itemId = TurnErrorItemId(value.TurnId);
+        ChatItemViewModel? existing = Items.LastOrDefault(item =>
+            string.Equals(item.ItemId, itemId, StringComparison.Ordinal)
+            && string.Equals(item.ThreadId, value.ThreadId, StringComparison.Ordinal)
+            && string.Equals(item.StatePartitionFingerprint, notification.StatePartitionFingerprint, StringComparison.Ordinal)
+            && item.OwnerGeneration == notification.OwnerGeneration
+            && item.IsRetryingTurnError);
+        if (existing is not null)
+        {
+            existing.Text = LocalizedStrings.Get("Diagnostics.TurnError.RetrySucceeded");
+            existing.IsRetryingTurnError = false;
+        }
     }
 
     // Attachment refreshes are single-flight. A request that arrives while a scan runs is
@@ -6235,6 +6277,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return;
         }
 
+        if (TryShowSlashArgumentCompletions(text))
+        {
+            return;
+        }
+
         if (string.IsNullOrEmpty(text)
             || text[0] != '/'
             || text.StartsWith("//", StringComparison.Ordinal))
@@ -6263,6 +6310,118 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             _ = EnsureSkillsLoadedAsync();
         }
+    }
+
+    private bool TryShowSlashArgumentCompletions(string text)
+    {
+        int commandEnd = text.IndexOfAny([' ', '\t', '\r', '\n']);
+        if (commandEnd <= 1 || text[0] != '/' || text.StartsWith("//", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string commandName = text.Substring(1, commandEnd - 1);
+        if (!slashCommandCatalog.TryFind(commandName, out SlashCommandDefinition? definition)
+            || definition is null
+            || definition.Id is not (SlashCommandId.Goal
+                or SlashCommandId.Review
+                or SlashCommandId.Model
+                or SlashCommandId.Reasoning
+                or SlashCommandId.Permissions))
+        {
+            return false;
+        }
+
+        int argumentStart = commandEnd + 1;
+        while (argumentStart < text.Length && char.IsWhiteSpace(text[argumentStart]))
+        {
+            argumentStart++;
+        }
+
+        int argumentEnd = text.IndexOfAny([' ', '\t', '\r', '\n'], argumentStart);
+        if (argumentEnd < 0)
+        {
+            argumentEnd = text.Length;
+        }
+
+        string argumentPrefix = text.Substring(argumentStart, argumentEnd - argumentStart);
+        SlashCommandSuggestionDescriptor command = CreateSlashCommandSuggestion(definition);
+        SlashCommandOptionDescriptor[] choices = command.Options?.ToArray() ?? [];
+        if (choices.Any(choice => string.Equals(choice.Value, argumentPrefix, StringComparison.OrdinalIgnoreCase)))
+        {
+            SlashCommands.CloseSuggestions();
+            return true;
+        }
+
+        if (!command.IsAvailable || choices.Length == 0)
+        {
+            SlashCommands.ShowSuggestions(
+            [
+                new SlashCommandSuggestionDescriptor(
+                    command.CommandName,
+                    command.UnavailableReason.Length > 0
+                        ? command.UnavailableReason
+                        : LocalizedStrings.Get("SlashCommand.ArgumentNoMatches"),
+                    IsAvailable: true,
+                    IsSelectable: false),
+            ]);
+            return true;
+        }
+
+        SlashCommandOptionDescriptor[] matches = choices
+            .Where(choice => argumentPrefix.Length == 0
+                || choice.Value.StartsWith(argumentPrefix, StringComparison.OrdinalIgnoreCase)
+                || choice.DisplayText.StartsWith(argumentPrefix, StringComparison.OrdinalIgnoreCase))
+            .Take(9)
+            .ToArray();
+        if (matches.Length == 0)
+        {
+            SlashCommands.ShowSuggestions([]);
+            SlashCommands.ShowStatus(LocalizedStrings.Get("SlashCommand.ArgumentNoMatches"));
+            return true;
+        }
+
+        SlashCommands.ShowSuggestions(matches.Select(choice => new SlashCommandSuggestionDescriptor(
+            choice.Value,
+            choice.Description,
+            IsArgumentCompletion: true,
+            ArgumentValue: choice.Value,
+            CompletionSourceText: text)));
+        return true;
+    }
+
+    private void AcceptSlashArgumentCompletion(SlashCommandSuggestionViewModel suggestion)
+    {
+        if (!string.Equals(ComposerText, suggestion.CompletionSourceText, StringComparison.Ordinal))
+        {
+            UpdateComposerSuggestions(ComposerText);
+            SlashCommands.ShowStatus(LocalizedStrings.Get("SlashCommand.ArgumentChanged"));
+            return;
+        }
+
+        int commandEnd = ComposerText.IndexOfAny([' ', '\t', '\r', '\n']);
+        if (commandEnd <= 1)
+        {
+            return;
+        }
+
+        int argumentStart = commandEnd + 1;
+        while (argumentStart < ComposerText.Length && char.IsWhiteSpace(ComposerText[argumentStart]))
+        {
+            argumentStart++;
+        }
+
+        int argumentEnd = ComposerText.IndexOfAny([' ', '\t', '\r', '\n'], argumentStart);
+        if (argumentEnd < 0)
+        {
+            argumentEnd = ComposerText.Length;
+        }
+
+        SetComposerText(string.Concat(
+            ComposerText.AsSpan(0, argumentStart),
+            suggestion.ArgumentValue,
+            ComposerText.AsSpan(argumentEnd)));
+        SlashCommands.CloseSuggestions();
     }
 
     private UnifiedSlashSuggestionSnapshot BuildUnifiedSlashSuggestions(
@@ -7017,6 +7176,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private Task OnSlashSuggestionAcceptedAsync(SlashCommandSuggestionViewModel suggestion)
     {
+        if (suggestion.IsArgumentCompletion)
+        {
+            AcceptSlashArgumentCompletion(suggestion);
+            return Task.CompletedTask;
+        }
+
         if (suggestion.IsSkill)
         {
             if (!skillSelections.TryGetValue(suggestion.SelectionId, out SkillInfo? skill))
@@ -7625,9 +7790,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         string name = server.DisplayName ?? server.Name;
         string resources = $"{server.ResourceCount} resources, {server.ResourceTemplateCount} templates";
+        string startupDuration = FormatMcpStartupDuration(server.StartupDurationMs);
+        string measuredStartup = startupDuration.Length > 0 ? $"; startup {startupDuration}" : string.Empty;
         if (!server.HasRuntimeDetails)
         {
-            return $"- {name}: {server.AuthStatus}; {server.ToolNames.Count} tools, {resources}";
+            return $"- {name}: {server.AuthStatus}; {server.ToolNames.Count} tools, {resources}{measuredStartup}";
         }
 
         string authentication = server.RuntimeStatus == McpRuntimeStatus.AuthenticationRequired
@@ -7647,7 +7814,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string tools = server.ToolsError is { Length: > 0 } toolsError
             ? $"tool discovery failed: {toolsError}"
             : server.ToolCount == 1 ? "1 tool" : $"{server.ToolCount} tools";
-        return $"- {name}: authentication {authentication}; runtime {runtime}; {tools}; {resources}";
+        return $"- {name}: authentication {authentication}; runtime {runtime}; {tools}; {resources}{measuredStartup}";
     }
 
     private async Task<bool> ExecuteReviewAsync(string threadId, string arguments, long goalStopFence)
@@ -8390,6 +8557,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             $"Collaboration mode: {(GetPlanModeForThread(threadId) ? "plan" : "default")}",
             $"Desired permissions: {DesiredApprovalModeText}",
             $"Effective permissions: {EffectiveApprovalModeText}",
+            FormatServerConfirmedPermissionStatus(threadId),
+            $"Active model provider: {GetStatusProviderDisplayText()}",
             $"Next-turn approval policy: {GetTurnApprovalPolicy() ?? "(config.toml)"}",
             $"Next-turn sandbox: {GetTurnSandboxMode() ?? "(config.toml)"}",
             $"IDE context: {(ideContextEnabled ? "enabled" : "disabled")}",
@@ -9108,7 +9277,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         latestRateLimits = value;
         latestRateLimitsAt = refreshedAt;
         usageFetchedGeneration = generation;
-        Usage.Update(value, refreshedAt, markdown);
+        Usage.Update(value, refreshedAt, markdown, Status.ModelProviderId, Status.ModelProviderName);
     }
 
     private async Task OnConversationEventAsync(WorkerNotification<ConversationEvent> notification)
@@ -9200,6 +9369,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 && !string.IsNullOrWhiteSpace(value.Text))
             {
                 ShowTurnError(value, notification);
+            }
+            else if (isTurnCompleted && value.CompletionStatus == TurnCompletionStatus.Completed)
+            {
+                ResolveRetriedTurnError(value, notification);
             }
 
             if (RequiresBufferedAgentMessageDisplay()
@@ -10856,7 +11029,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         latestRateLimits = result;
                         latestRateLimitsAt = refreshedAt;
                         usageFetchedGeneration = generation;
-                        Usage.Update(result, refreshedAt, markdown);
+                        Usage.Update(result, refreshedAt, markdown, Status.ModelProviderId, Status.ModelProviderName);
                     }).ConfigureAwait(false);
                     await RefreshThreadUsageAsync(generation, usageOwner).ConfigureAwait(false);
                 }
@@ -11063,6 +11236,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void RaiseCommandStates()
     {
+        managedStartupSignInCommand?.RaiseCanExecuteChanged();
+        managedStartupCancelCommand?.RaiseCanExecuteChanged();
         OpenWorkspacePickerCommand?.RaiseCanExecuteChanged();
         RefreshWorkspacesCommand?.RaiseCanExecuteChanged();
         SwitchWorkspaceCommand?.RaiseCanExecuteChanged();
@@ -11469,6 +11644,9 @@ public sealed partial class ChatItemViewModel : ObservableObject
         get => text;
         set => SetProperty(ref text, value);
     }
+
+    [DataMember]
+    public bool IsRetryingTurnError { get; set; }
 
     [DataMember]
     public bool IsDeliveryUnknown
@@ -11931,7 +12109,7 @@ public sealed partial class ChatItemViewModel : ObservableObject
 }
 
 [DataContract]
-public sealed class ChatBlockViewModel : ObservableObject
+public sealed partial class ChatBlockViewModel : ObservableObject
 {
     private string text = string.Empty;
     private string code = string.Empty;
@@ -12099,6 +12277,11 @@ public sealed class ChatBlockViewModel : ObservableObject
         IsH1 = other.IsH1;
         IsH2 = other.IsH2;
         IsH3 = other.IsH3;
+        Actions.Clear();
+        foreach (MarkdownActionViewModel action in other.Actions)
+        {
+            Actions.Add(action);
+        }
     }
 }
 
@@ -12622,7 +12805,7 @@ public sealed class UserInputOptionViewModel : ObservableObject
 }
 
 [DataContract]
-public sealed class ThreadHistoryRowViewModel : ObservableObject
+public sealed partial class ThreadHistoryRowViewModel : ObservableObject
 {
     private readonly SafeMarkdownService markdown = new();
     private ThreadSummary thread;

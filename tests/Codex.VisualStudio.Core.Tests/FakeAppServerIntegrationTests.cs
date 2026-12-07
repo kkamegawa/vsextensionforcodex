@@ -16,7 +16,6 @@ public sealed class FakeAppServerIntegrationTests
     };
 
     [TestMethod]
-    [DataRow("Current01690", "codex-cli/0.169.0")]
     [DataRow("Current01700", "codex-cli/0.170.0")]
     [DataRow("Current01710", "codex-cli/0.171.0")]
     public async Task FakeReportsSupportedVersionScenariosInUserAgent(string scenario, string expectedUserAgent)
@@ -28,7 +27,6 @@ public sealed class FakeAppServerIntegrationTests
     }
 
     [TestMethod]
-    [DataRow("Current01690", "config/value/write")]
     [DataRow("Current01700", "config/value/write")]
     [DataRow("Current01710", "modelProvider/default/set")]
     public async Task ModelProviderRequestsAreScopedAndDefaultMutationIsVersionGated(string scenario, string expectedMutation)
@@ -126,9 +124,117 @@ public sealed class FakeAppServerIntegrationTests
     }
 
     [TestMethod]
+    public async Task ConfiguredBedrockProviderSuppliesModelsAndNewConversationWithoutOverrides()
+    {
+        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01740,Issue362Bedrock");
+        await using JsonLineRpcConnection connection = await server.ConnectAsync();
+        await using var service = new CodexSessionService(
+            new ApprovalPolicyEngine(new PathAccessPolicy()),
+            new SecretRedactor());
+        await service.InitializeAsync(connection, new WorkerOptions
+        {
+            ExperimentalApi = true,
+            WorkingDirectory = Environment.CurrentDirectory,
+            ExtensionVersion = "bedrock-provider-integration-test",
+        }, CancellationToken.None);
+
+        ListModelProvidersResult providers = await service.ListModelProvidersAsync(CancellationToken.None);
+        ModelProviderInfo bedrock = providers.Providers.Single();
+        Assert.AreEqual("bedrock", providers.DefaultProviderId);
+        Assert.AreEqual("bedrock", bedrock.Id);
+        Assert.AreEqual("bedrock", bedrock.Type);
+        Assert.AreEqual(LocalizedStrings.Get("Provider.Type.Bedrock"), bedrock.DisplayType);
+
+        ListModelsResult models = await service.ListModelsAsync(CancellationToken.None);
+        Assert.AreEqual("bedrock-claude", models.DefaultModel);
+        ThreadSummary thread = await service.StartThreadAsync(CancellationToken.None);
+        Assert.AreEqual("bedrock", thread.ModelProviderId);
+        Assert.AreEqual("Amazon Bedrock", thread.ModelProviderName);
+
+        JsonElement state = await connection.SendRequestAsync(
+            "fake/provider/state",
+            new { },
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None);
+        JsonElement[] defaultedRequests = state.GetProperty("requests").EnumerateArray()
+            .Where(static request => request.GetProperty("method").GetString() is "model/list" or "thread/start")
+            .ToArray();
+        Assert.HasCount(2, defaultedRequests);
+        foreach (JsonElement request in defaultedRequests)
+        {
+            Assert.IsFalse(
+                request.GetProperty("parameters").TryGetProperty("modelProvider", out _),
+                "New conversations must use the provider already configured by Codex.");
+        }
+    }
+
+    [TestMethod]
+    public async Task OptionalMcpServerRemainsIdleForStatusAndStartsOnFirstTurnUse()
+    {
+        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01740,Issue362LazyMcp");
+        await using JsonLineRpcConnection connection = await server.ConnectAsync();
+        await using var service = new CodexSessionService(
+            new ApprovalPolicyEngine(new PathAccessPolicy()),
+            new SecretRedactor());
+        var startupObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.InteractionAuthStatusChanged += (status, _) =>
+        {
+            if (status.McpServers.Any(static item => item.ServerName == "docs" && item.State == InteractionAuthState.Authenticated))
+            {
+                startupObserved.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        };
+        await service.InitializeAsync(connection, new WorkerOptions
+        {
+            ExperimentalApi = true,
+            WorkingDirectory = Environment.CurrentDirectory,
+            ExtensionVersion = "lazy-mcp-integration-test",
+        }, CancellationToken.None);
+        ThreadSummary thread = await service.StartThreadAsync(CancellationToken.None);
+
+        McpServerStatusInfo idle = (await service.ListMcpServersAsync(new ListMcpServersRequest
+        {
+            ThreadId = thread.Id,
+        }, CancellationToken.None)).Servers.Single();
+        Assert.AreEqual("docs", idle.Name);
+        Assert.AreEqual(McpRuntimeStatus.NotStarted, idle.RuntimeStatus);
+        Assert.AreEqual(1, idle.ToolCount, "The cached tool catalog is available without starting the optional process.");
+        Assert.IsNull(idle.StartupDurationMs);
+
+        JsonElement beforeFirstUse = await connection.SendRequestAsync(
+            "fake/mcp/state",
+            new { },
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None);
+        Assert.AreEqual(0, beforeFirstUse.GetProperty("startupAttempts").GetInt32());
+
+        _ = await service.StartTurnAsync(new StartTurnRequest
+        {
+            ThreadId = thread.Id,
+            Text = "Search the configured documentation server.",
+        }, CancellationToken.None);
+        await startupObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        McpServerStatusInfo started = (await service.ListMcpServersAsync(new ListMcpServersRequest
+        {
+            ThreadId = thread.Id,
+        }, CancellationToken.None)).Servers.Single();
+        Assert.AreEqual(McpRuntimeStatus.Connected, started.RuntimeStatus);
+        Assert.AreEqual(425L, started.StartupDurationMs);
+        JsonElement afterFirstUse = await connection.SendRequestAsync(
+            "fake/mcp/state",
+            new { },
+            TimeSpan.FromSeconds(5),
+            CancellationToken.None);
+        Assert.AreEqual(1, afterFirstUse.GetProperty("startupAttempts").GetInt32());
+    }
+
+    [TestMethod]
     public async Task FakeSeparateReviewAndUsageMatchTheStableSurface()
     {
-        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01690");
+        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01700");
         await server.SendAsync(new { id = 1, method = "initialize", @params = new { } });
         (await server.ReadAsync()).Dispose();
 
@@ -206,6 +312,81 @@ public sealed class FakeAppServerIntegrationTests
         string[] methods = state.GetProperty("methods").EnumerateArray().Select(value => value.GetString()!).ToArray();
         Assert.IsFalse(methods.Contains("thread/rollback", StringComparer.Ordinal));
         Assert.AreEqual(1, methods.Count(method => method == "turn/start"), "Terminal errors are not automatically retried.");
+    }
+
+    [TestMethod]
+    public async Task FakeSpendLimitsStayDistinctAndRetryStateReconcilesWithHistory()
+    {
+        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01740,Issue359SpendLimits");
+        await using JsonLineRpcConnection connection = await server.ConnectAsync();
+        await using var service = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        var events = new System.Collections.Concurrent.ConcurrentQueue<ConversationEvent>();
+        var completions = Enumerable.Range(1, 5).ToDictionary(
+            static index => $"fake-turn-{index}",
+            static _ => new TaskCompletionSource<ConversationEvent>(TaskCreationOptions.RunContinuationsAsynchronously),
+            StringComparer.Ordinal);
+        service.ConversationEventReceived += (value, _) =>
+        {
+            events.Enqueue(value);
+            if (value.Kind == ConversationEventKind.TurnCompleted
+                && value.TurnId is { } turnId
+                && completions.TryGetValue(turnId, out TaskCompletionSource<ConversationEvent>? completion))
+            {
+                completion.TrySetResult(value);
+            }
+
+            return Task.CompletedTask;
+        };
+        await service.InitializeAsync(connection, new WorkerOptions
+        {
+            ExperimentalApi = true,
+            WorkingDirectory = Environment.CurrentDirectory,
+            ExtensionVersion = "issue-359-integration-test",
+        }, CancellationToken.None);
+        ThreadSummary thread = await service.StartThreadAsync(CancellationToken.None);
+
+        for (int index = 1; index <= 5; index++)
+        {
+            string turnId = await service.StartTurnAsync(new StartTurnRequest
+            {
+                ThreadId = thread.Id,
+                Text = $"exercise spend and retry case {index}",
+                Model = "gpt-5.1-codex-max",
+            }, CancellationToken.None);
+            Assert.AreEqual($"fake-turn-{index}", turnId);
+            ConversationEvent completed = await completions[turnId].Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (index < 5)
+            {
+                Assert.AreEqual(index switch
+                {
+                    1 => "apiKeySpendLimitExceeded",
+                    2 => "projectSpendLimitExceeded",
+                    3 => "organizationSpendLimitExceeded",
+                    _ => "sessionBudgetExceeded",
+                }, completed.ErrorReason);
+            }
+            else
+            {
+                Assert.IsNull(completed.ErrorReason);
+            }
+        }
+
+        ConversationEvent[] errors = events.Where(static value => value.Kind == ConversationEventKind.Error).ToArray();
+        CollectionAssert.AreEqual(
+            new[] { "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "sessionBudgetExceeded", "rateLimitExceeded" },
+            errors.Select(static value => value.ErrorReason).ToArray());
+        Assert.IsFalse(errors[0].Text!.Contains("fake-spend-secret", StringComparison.Ordinal));
+        Assert.IsTrue(errors[4].WillRetry, "The transient error must expose the server's retry state.");
+        Assert.IsTrue(errors[4].Text!.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), StringComparison.Ordinal));
+
+        ThreadTurnsPage history = await service.ListThreadTurnsAsync(thread.Id, cursor: null, limit: 10, CancellationToken.None);
+        CollectionAssert.AreEqual(
+            new[] { "apiKeySpendLimitExceeded", "projectSpendLimitExceeded", "organizationSpendLimitExceeded", "sessionBudgetExceeded", null },
+            history.Turns.Select(static turn => turn.ErrorReason).ToArray());
+
+        JsonElement state = await connection.SendRequestAsync("fake/goal/state", new { }, TimeSpan.FromSeconds(10), CancellationToken.None);
+        string[] methods = state.GetProperty("methods").EnumerateArray().Select(static value => value.GetString()!).ToArray();
+        Assert.AreEqual(5, methods.Count(static method => method == "turn/start"), "Upstream retries do not submit another app-server turn.");
     }
 
     [TestMethod]
@@ -327,8 +508,8 @@ public sealed class FakeAppServerIntegrationTests
     }
 
     [TestMethod]
-    [DataRow("Current01690", true)]
-    [DataRow("Current01690", false)]
+    [DataRow("Current01700", true)]
+    [DataRow("Current01700", false)]
     public async Task FakeExperimentalMemoryHonorsNegotiatedCapability(string scenario, bool experimental)
     {
         await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync(scenario);
@@ -353,7 +534,7 @@ public sealed class FakeAppServerIntegrationTests
     [TestMethod]
     public async Task FakeLinkedForksStayOutOfOrdinaryHistoryAndUseAttachedThreadFilter()
     {
-        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01690");
+        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01700");
         await InitializeFakeAsync(server, 1, experimental: true);
 
         await server.SendAsync(new { id = 2, method = "thread/start", @params = new { } });
@@ -390,7 +571,7 @@ public sealed class FakeAppServerIntegrationTests
     [TestMethod]
     public async Task FakeExperimentalRequestsRequireNegotiationButOrdinaryForkRemainsStable()
     {
-        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01690");
+        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01700");
         await InitializeFakeAsync(server, 1, experimental: false);
 
         await server.SendAsync(new { id = 2, method = "thread/start", @params = new { } });
@@ -418,7 +599,7 @@ public sealed class FakeAppServerIntegrationTests
     [TestMethod]
     public async Task FakeWorkspaceSwitchUsesSameLoginAndDistinguishesWorkspaceIds()
     {
-        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01690,Issue243WorkspaceSwitch");
+        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01700,Issue243WorkspaceSwitch");
         await InitializeFakeAsync(server, 1, experimental: true);
         await server.SendAsync(new { id = 2, method = "account/read", @params = new { } });
         using JsonDocument account = await ReadResponseAsync(server, 2);
@@ -450,7 +631,7 @@ public sealed class FakeAppServerIntegrationTests
     [TestMethod]
     public async Task FakeWorkspaceSwitchCoversSsoCancellationAndUnknownResultLookup()
     {
-        await using FakeAppServerProcess sso = await FakeAppServerProcess.StartAsync("Current01690,Issue243SsoSwitch");
+        await using FakeAppServerProcess sso = await FakeAppServerProcess.StartAsync("Current01700,Issue243SsoSwitch");
         await InitializeFakeAsync(sso, 1, experimental: true);
         await sso.SendAsync(new { id = 2, method = "accountSession/switch", @params = new { sessionId = "fake-account-session", accountId = "fake-team-workspace", allowBrowserLogin = true } });
         using JsonDocument login = await ReadResponseAsync(sso, 2);
@@ -462,7 +643,7 @@ public sealed class FakeAppServerIntegrationTests
         using JsonDocument canceled = await ReadResponseAsync(sso, 3);
         Assert.AreEqual("canceled", canceled.RootElement.GetProperty("result").GetProperty("status").GetString());
 
-        await using FakeAppServerProcess unknown = await FakeAppServerProcess.StartAsync("Current01690,Issue243UnknownSwitch");
+        await using FakeAppServerProcess unknown = await FakeAppServerProcess.StartAsync("Current01700,Issue243UnknownSwitch");
         await InitializeFakeAsync(unknown, 1, experimental: true);
         await unknown.SendAsync(new { id = 2, method = "accountSession/switch", @params = new { sessionId = "fake-account-session", accountId = "fake-team-workspace", allowBrowserLogin = true } });
         await unknown.SendAsync(new { id = 3, method = "accountSession/list", @params = new { refreshWorkspaceMetadata = true } });
@@ -497,7 +678,7 @@ public sealed class FakeAppServerIntegrationTests
     [DataRow("Issue244MissingUsageValues", 0L, true, false)]
     public async Task FakeThreadUsagePreservesNativeZeroAndUnknown(string scenario, long expectedNativeUsdMicros, bool expectMissing, bool expectNull)
     {
-        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync($"Current01690,{scenario}");
+        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync($"Current01700,{scenario}");
         await InitializeFakeAsync(server, 1, experimental: false);
         await server.SendAsync(new { id = 2, method = "account/usage/read", @params = new { threadId = "fake-thread-usage" } });
         using JsonDocument usage = await ReadResponseAsync(server, 2);
@@ -556,7 +737,7 @@ public sealed class FakeAppServerIntegrationTests
             @params = new { capabilities = new { experimentalApi = true } },
         });
         using JsonDocument initialized = await current.ReadAsync();
-        Assert.AreEqual("codex-cli/0.169.0", initialized.RootElement.GetProperty("result").GetProperty("userAgent").GetString());
+        Assert.AreEqual("codex-cli/0.171.0", initialized.RootElement.GetProperty("result").GetProperty("userAgent").GetString());
 
         await current.SendAsync(new { id = 2, method = "thread/start", @params = new { } });
         using JsonDocument started = await current.ReadAsync();
@@ -613,9 +794,12 @@ public sealed class FakeAppServerIntegrationTests
     }
 
     [TestMethod]
-    public async Task FakeServerAt168IsRejectedBeforeInitialized()
+    [DataRow("Unsupported01680", "0.168.0")]
+    [DataRow("Unsupported01690", "0.169.0")]
+    [DataRow("Unsupported01700Alpha", "0.170.0-alpha.1")]
+    public async Task FakeServerBelowMinimumIsRejectedBeforeInitialized(string scenario, string unsupportedVersion)
     {
-        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Unsupported01680");
+        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync(scenario);
         await using var connection = new RecordingJsonRpcConnection(await server.ConnectAsync());
         await using var service = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
 
@@ -626,7 +810,7 @@ public sealed class FakeAppServerIntegrationTests
                 ExtensionVersion = "minimum-version-integration-test",
             }, CancellationToken.None));
 
-        StringAssert.Contains(error.Message, "version 0.168.0");
+        StringAssert.Contains(error.Message, $"version {unsupportedVersion}");
         StringAssert.Contains(error.Message, SupportedCodexVersions.Minimum);
         Assert.IsNull(service.CodexVersion);
         Assert.AreEqual(CodexFeatureTier.Unsupported, service.FeatureTier);
@@ -637,7 +821,7 @@ public sealed class FakeAppServerIntegrationTests
     [TestMethod]
     public async Task FakeThreadListExposesReadStatesOnTheMinimumSupportedVersion()
     {
-        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01690");
+        await using FakeAppServerProcess server = await FakeAppServerProcess.StartAsync("Current01710");
         await server.SendAsync(new
         {
             id = 1,
@@ -645,7 +829,7 @@ public sealed class FakeAppServerIntegrationTests
             @params = new { capabilities = new { experimentalApi = true } },
         });
         using JsonDocument initialized = await server.ReadAsync();
-        Assert.AreEqual("codex-cli/0.169.0", initialized.RootElement.GetProperty("result").GetProperty("userAgent").GetString());
+        Assert.AreEqual("codex-cli/0.171.0", initialized.RootElement.GetProperty("result").GetProperty("userAgent").GetString());
         await server.SendAsync(new { id = 2, method = "thread/list", @params = new { } });
         using JsonDocument listed = await server.ReadAsync();
         Assert.IsTrue(listed.RootElement.TryGetProperty("result", out JsonElement listResult), listed.RootElement.ToString());

@@ -1,6 +1,6 @@
 ﻿param(
     [string]$OutputDirectory = 'schemas',
-    # Defaults to the manifest target; accepts contract pins and the declared minimum boundary.
+    # Defaults to the manifest target; accepts compatibility pins, regression pins and the minimum boundary.
     [string]$Version,
     [ValidateSet('stable', 'experimental')][string]$Surface = 'stable',
     [string]$CodexPath,
