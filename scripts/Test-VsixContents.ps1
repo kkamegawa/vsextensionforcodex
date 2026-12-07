@@ -169,7 +169,7 @@ try {
     if (-not $contractMatch.Success) { throw 'Worker contract version declaration was not found.' }
     $sourceContractVersion = [int]$contractMatch.Groups['version'].Value
     # Update this gate in the same change as ContractVersions.Current.
-    $expectedSourceContractVersion = 30
+    $expectedSourceContractVersion = 31
     if ($sourceContractVersion -ne $expectedSourceContractVersion) {
         throw "Source Worker contract v$sourceContractVersion does not match required v$expectedSourceContractVersion."
     }
