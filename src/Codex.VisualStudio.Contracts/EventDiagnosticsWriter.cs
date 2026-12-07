@@ -49,6 +49,7 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
         [
             "appserver/connection",
             "diagnostics/events-dropped",
+            "mcpServer/environment",
             "rpc/invalid-method",
             "rpc/unknown",
             "thread/delete",

@@ -1,0 +1,79 @@
+﻿name: Bug report
+description: Report a problem with the Visual Studio extension
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Include the versions and environment below so the issue can be reproduced.
+        Optional: put the generated metadata-only event diagnostic JSONL files in a ZIP file and attach the ZIP to this issue after submitting it.
+        See the [diagnostic event manual](https://github.com/kkamegawa/vsextensionforcodex/blob/main/README.md#capture-diagnostic-events) for instructions, including MCP-only capture.
+        Do not include tokens, environment-variable names or values, prompts, server names, or private URLs.
+  - type: input
+    id: operating_system
+    attributes:
+      label: Operating system and version
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: input
+    id: visual_studio_version
+    attributes:
+      label: Visual Studio version
+      placeholder: Visual Studio 2026 18.12.1
+    validations:
+      required: true
+  - type: input
+    id: extension_version
+    attributes:
+      label: Extension version
+      placeholder: 0.6.0
+    validations:
+      required: true
+  - type: input
+    id: codex_cli_version
+    attributes:
+      label: Codex CLI version
+      placeholder: 0.171.0
+    validations:
+      required: true
+  - type: input
+    id: mcp_configuration
+    attributes:
+      label: MCP transport and authentication (optional)
+      description: Describe the transport and authentication type only. Do not include server names, endpoint URLs, environment-variable names, or credential values.
+      placeholder: HTTP with an environment-backed bearer token
+    validations:
+      required: false
+  - type: textarea
+    id: steps_to_reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Provide the smallest sequence that shows the problem.
+      placeholder: |
+        1. Open a conversation
+        2. Send a message
+        3. Observe the failure
+    validations:
+      required: true
+  - type: textarea
+    id: expected_behavior
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual_behavior
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: additional_context
+    attributes:
+      label: Additional information (optional)
+      description: Add any other safe details here. To attach diagnostic logs, submit the issue first, then add a comment and attach the ZIP file there.
+    validations:
+      required: false

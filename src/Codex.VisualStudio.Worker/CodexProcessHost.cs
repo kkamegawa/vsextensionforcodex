@@ -59,6 +59,102 @@ public sealed record RemoteStartupLimits(
 
 public sealed class CodexProcessHost : ICodexProcessHost
 {
+    // This explicit opt-in keeps MCP auth variables separate from arbitrary inherited secrets.
+    internal const string McpEnvironmentVariableAllowListName = "CODEX_VS_MCP_ENV_ALLOWLIST";
+
+    private const int MaximumMcpEnvironmentVariableAllowListLength = 2048;
+    private const int MaximumMcpEnvironmentVariableCount = 32;
+    private const int MaximumMcpEnvironmentVariableNameLength = 128;
+    // These names can inject code or change the runtime used by App Server or its children.
+    private static readonly HashSet<string> BlockedMcpEnvironmentVariableNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "BASH_ENV",
+        "COMSPEC",
+        "CODEX_HOME",
+        "CODEX_VS_DIAGNOSTICS",
+        "CODEX_VS_MCP_ENV_ALLOWLIST",
+        "DOTNET_ADDITIONAL_DEPS",
+        "DOTNET_ROOT",
+        "DOTNET_SHARED_STORE",
+        "DOTNET_STARTUP_HOOKS",
+        "CORECLR_ENABLE_PROFILING",
+        "CORECLR_PROFILER",
+        "CORECLR_PROFILER_PATH",
+        "COR_ENABLE_PROFILING",
+        "COR_PROFILER",
+        "COR_PROFILER_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_FALLBACK_FRAMEWORK_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "ENV",
+        "EDITOR",
+        "CARGO_HOME",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CURL_CA_BUNDLE",
+        "GOFLAGS",
+        "GOPATH",
+        "GOROOT",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_ASKPASS",
+        "GIT_EXEC_PATH",
+        "GIT_PROXY_COMMAND",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_TEMPLATE_DIR",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GRADLE_OPTS",
+        "MAVEN_OPTS",
+        "OPENSSL_CONF",
+        "OPENSSL_MODULES",
+        "PHPRC",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "LD_AUDIT",
+        "LD_DEBUG",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "NPM_CONFIG_SCRIPT_SHELL",
+        "NPM_CONFIG_PREFIX",
+        "PATHEXT",
+        "PAGER",
+        "PERL5OPT",
+        "PSModulePath",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "RUBYLIB",
+        "RUBYOPT",
+        "RUSTC_BOOTSTRAP",
+        "RUSTC_WRAPPER",
+        "RUSTFLAGS",
+        "SSLKEYLOGFILE",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "SSH_ASKPASS",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "_JAVA_OPTIONS",
+    };
+    private static readonly string[] BlockedMcpEnvironmentVariablePrefixes =
+    [
+        "GIT_CONFIG_KEY_",
+        "GIT_CONFIG_VALUE_",
+        "LD_",
+        "DYLD_FALLBACK_",
+    ];
+
     private static readonly string[] EnvironmentAllowList =
     [
         "PATH",
@@ -152,7 +248,18 @@ public sealed class CodexProcessHost : ICodexProcessHost
         string resolvedCodexPath = CodexExecutableResolver.Resolve(codexPath);
 
         ProcessStartInfo startInfo = CreateStartInfo(resolvedCodexPath, workingDirectory, sandboxBackend);
-        PopulateChildEnvironment(startInfo.Environment);
+        string? evaluationOverride = Environment.GetEnvironmentVariable(McpEnvironmentVariableAllowListName);
+        McpEnvironmentVariableConfigSnapshot configSnapshot = evaluationOverride is null
+            ? await McpEnvironmentVariableConfigReader.ReadAsync(
+                resolvedCodexPath,
+                startInfo.WorkingDirectory,
+                cancellationToken).ConfigureAwait(false)
+            : new McpEnvironmentVariableConfigSnapshot([], IsComplete: true);
+        McpEnvironmentVariableForwardingStatus forwardingStatus = PopulateChildEnvironment(
+            startInfo.Environment,
+            evaluationOverride,
+            configSnapshot);
+        eventDiagnostics?.Write("mcpServer/environment", GetMcpEnvironmentDiagnosticStage(forwardingStatus), "local");
 
         var startedProcess = new Process { StartInfo = startInfo };
         WorkerDiagnostics.Write($"codex app-server process start requested sandboxBackend={sandboxBackend}");
@@ -361,8 +468,12 @@ public sealed class CodexProcessHost : ICodexProcessHost
     // Rebuilds the child environment from a curated allow-list rather than
     // inheriting the full parent environment, so secrets are not leaked into
     // codex while still forwarding the proxy, TLS, and system variables it needs.
-    internal static void PopulateChildEnvironment(IDictionary<string, string?> target)
+    internal static McpEnvironmentVariableForwardingStatus PopulateChildEnvironment(
+        IDictionary<string, string?> target,
+        string? evaluationOverride = null,
+        McpEnvironmentVariableConfigSnapshot? configSnapshot = null)
     {
+        ArgumentNullException.ThrowIfNull(target);
         target.Clear();
         foreach (string name in EnvironmentAllowList)
         {
@@ -372,7 +483,164 @@ public sealed class CodexProcessHost : ICodexProcessHost
                 target[name] = value;
             }
         }
+
+        bool hasEvaluationOverride = evaluationOverride is not null;
+        if (hasEvaluationOverride && evaluationOverride!.Length > MaximumMcpEnvironmentVariableAllowListLength)
+        {
+            return McpEnvironmentVariableForwardingStatus.InvalidAllowList;
+        }
+
+        string[] requestedNames = hasEvaluationOverride
+            ? evaluationOverride!.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : configSnapshot?.EnvironmentVariableNames.ToArray() ?? [];
+        bool configReadIncomplete = !hasEvaluationOverride && configSnapshot is { IsComplete: false };
+        if (requestedNames.Length == 0)
+        {
+            if (hasEvaluationOverride)
+            {
+                return McpEnvironmentVariableForwardingStatus.EmptyEvaluationOverride;
+            }
+
+            return configReadIncomplete
+                ? McpEnvironmentVariableForwardingStatus.ConfigReadIncomplete
+                : McpEnvironmentVariableForwardingStatus.NoConfigReferences;
+        }
+
+        var customNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int rejectedNames = 0;
+        foreach (string name in requestedNames)
+        {
+            if (EnvironmentAllowList.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!IsSafeMcpEnvironmentVariableName(name))
+            {
+                rejectedNames++;
+                continue;
+            }
+
+            customNames.Add(name);
+            if (customNames.Count > MaximumMcpEnvironmentVariableCount)
+            {
+                customNames.Remove(name);
+                rejectedNames++;
+            }
+        }
+
+        if (customNames.Count == 0)
+        {
+            if (configReadIncomplete)
+            {
+                return McpEnvironmentVariableForwardingStatus.ConfigReadIncomplete;
+            }
+
+            return rejectedNames > 0
+                ? McpEnvironmentVariableForwardingStatus.SomeNamesRejected
+                : McpEnvironmentVariableForwardingStatus.NoCustomVariables;
+        }
+
+        int availableValues = 0;
+        foreach (string name in customNames)
+        {
+            string? value = Environment.GetEnvironmentVariable(name);
+            if (string.IsNullOrEmpty(value))
+            {
+                continue;
+            }
+
+            target[name] = value;
+            availableValues++;
+        }
+
+        if (configReadIncomplete)
+        {
+            return McpEnvironmentVariableForwardingStatus.ConfigReadIncomplete;
+        }
+
+        return (rejectedNames > 0, availableValues) switch
+        {
+            (true, 0) => McpEnvironmentVariableForwardingStatus.SomeNamesRejectedValuesUnavailable,
+            (true, var count) when count == customNames.Count => McpEnvironmentVariableForwardingStatus.SomeNamesRejectedAllValuesForwarded,
+            (true, _) => McpEnvironmentVariableForwardingStatus.SomeNamesRejectedSomeValuesForwarded,
+            (false, 0) => McpEnvironmentVariableForwardingStatus.ValuesUnavailable,
+            (false, var count) when count == customNames.Count => McpEnvironmentVariableForwardingStatus.AllValuesForwarded,
+            _ => McpEnvironmentVariableForwardingStatus.SomeValuesForwarded,
+        };
     }
+
+    internal static void PopulateMcpConfigReaderEnvironment(IDictionary<string, string?> target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        target.Clear();
+        string[] allowedNames =
+        [
+            "PATH",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "CODEX_HOME",
+            "CODEX_PATH",
+            "SystemRoot",
+            "windir",
+            "SystemDrive",
+            "ComSpec",
+            "PATHEXT",
+            "PROCESSOR_ARCHITECTURE",
+            "NUMBER_OF_PROCESSORS",
+        ];
+
+        foreach (string name in allowedNames)
+        {
+            string? value = Environment.GetEnvironmentVariable(name);
+            if (!string.IsNullOrEmpty(value))
+            {
+                target[name] = value;
+            }
+        }
+    }
+
+    private static bool IsSafeMcpEnvironmentVariableName(string name)
+    {
+        if (name.Length is 0 or > MaximumMcpEnvironmentVariableNameLength
+            || BlockedMcpEnvironmentVariableNames.Contains(name)
+            || BlockedMcpEnvironmentVariablePrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        if (!(name[0] is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or '_'))
+        {
+            return false;
+        }
+
+        return name.Skip(1).All(static character => character is >= 'a' and <= 'z'
+            or >= 'A' and <= 'Z'
+            or >= '0' and <= '9'
+            or '_');
+    }
+
+    private static string GetMcpEnvironmentDiagnosticStage(McpEnvironmentVariableForwardingStatus status)
+        => status switch
+        {
+            McpEnvironmentVariableForwardingStatus.NoConfigReferences => "child_environment_config_no_references",
+            McpEnvironmentVariableForwardingStatus.ConfigReadIncomplete => "child_environment_config_read_incomplete",
+            McpEnvironmentVariableForwardingStatus.EmptyEvaluationOverride => "child_environment_evaluation_override_empty",
+            McpEnvironmentVariableForwardingStatus.InvalidAllowList => "child_environment_evaluation_override_invalid",
+            McpEnvironmentVariableForwardingStatus.NoCustomVariables => "child_environment_config_no_custom_variables",
+            McpEnvironmentVariableForwardingStatus.SomeNamesRejected => "child_environment_some_names_rejected",
+            McpEnvironmentVariableForwardingStatus.SomeNamesRejectedValuesUnavailable => "child_environment_some_names_rejected_values_missing",
+            McpEnvironmentVariableForwardingStatus.SomeNamesRejectedSomeValuesForwarded => "child_environment_some_names_rejected_values_partial",
+            McpEnvironmentVariableForwardingStatus.SomeNamesRejectedAllValuesForwarded => "child_environment_some_names_rejected_values_forwarded",
+            McpEnvironmentVariableForwardingStatus.ValuesUnavailable => "child_environment_values_missing",
+            McpEnvironmentVariableForwardingStatus.SomeValuesForwarded => "child_environment_values_partial",
+            McpEnvironmentVariableForwardingStatus.AllValuesForwarded => "child_environment_values_forwarded",
+            _ => "child_environment_unknown",
+        };
 
     // Fixed, allow-listed config overrides. Bare values parse as TOML strings, so no quoting is
     // needed on either the direct or the cmd.exe launch path.
@@ -483,4 +751,20 @@ public sealed class CodexProcessHost : ICodexProcessHost
             Exited?.Invoke(this, exitCode);
         }
     }
+}
+
+internal enum McpEnvironmentVariableForwardingStatus
+{
+    NoConfigReferences,
+    ConfigReadIncomplete,
+    EmptyEvaluationOverride,
+    InvalidAllowList,
+    NoCustomVariables,
+    SomeNamesRejected,
+    SomeNamesRejectedValuesUnavailable,
+    SomeNamesRejectedSomeValuesForwarded,
+    SomeNamesRejectedAllValuesForwarded,
+    ValuesUnavailable,
+    SomeValuesForwarded,
+    AllValuesForwarded,
 }

@@ -329,3 +329,7 @@ The platform decision is [ADR-022](adr/ADR-022-visual-studio-2026-dotnet-10.md) 
 - Historical policy approved on 2026-11-16: minimum 0.167.0, target 0.169.0, regression pins 0.167.2 and 0.168.0, with `Baseline`, `Tier168`, and `Tier169`. ADR-024 supersedes that policy for current support. The 0.169 feature scope remains tracked by #272 and #302–#305.
 - Add model provider switching, approval UI improvements, thread management, and diagnostics and status display.
 - Work order: design documents (#268), platform (#269), contract (#270), .NET 10 and C# 14 adoption (#271), features (#272). Each phase is a separate pull request.
+
+## 14. Issue #381 — MCP authentication diagnostics and config-derived environment
+
+The approved implementation plan is available in [English](plan-issue381-mcp-environment.md) and [Japanese](plan-issue381-mcp-environment_ja.md). The architecture decision is [ADR-025](adr/ADR-025-mcp-environment-references.md) ([日本語](adr/ADR-025-mcp-environment-references_ja.md)).
