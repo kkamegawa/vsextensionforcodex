@@ -94,5 +94,5 @@
 ### 2026-12-07: MCP環境変数の回帰テスト追加
 
 - [x] MCP設定候補の検出、環境変数参照の抽出、不完全な読み取り、config由来の転送、評価用上書き、安全でない名前の拒否を検証する決定的なCoreテストを追加。
-- [x] `McpEnvironmentVariableConfigReaderTests` と `CodexProcessHostTests` のRelease対象テストを実行。成功24件、失敗0件、スキップ0件。
-- [x] Claudeが最終的なテスト用seamとテストをレビューし、対応が必要な指摘はありませんでした。
+- [x] `McpEnvironmentVariableConfigReaderTests` と `CodexProcessHostTests` のRelease対象テストを実行。成功27件、失敗0件、スキップ0件。Releaseソリューションビルドは警告0件・エラー0件。
+- [x] ClaudeのPR全体レビューでローダー変数の拒否範囲と複数行設定の走査に関する軽微な問題を確認。拒否対象を限定し、複数行値の状態を追跡して回帰テストを追加。Claudeの最終レビューで対応が必要な指摘はなく、コメント内の `=` の扱いも `FindUnquotedEquals` で確認しました。

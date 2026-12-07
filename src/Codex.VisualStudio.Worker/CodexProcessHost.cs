@@ -151,7 +151,6 @@ public sealed class CodexProcessHost : ICodexProcessHost
     [
         "GIT_CONFIG_KEY_",
         "GIT_CONFIG_VALUE_",
-        "LD_",
         "DYLD_FALLBACK_",
     ];
 

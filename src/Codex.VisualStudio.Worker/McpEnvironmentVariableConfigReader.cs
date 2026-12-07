@@ -64,8 +64,20 @@ internal static class McpEnvironmentVariableConfigReader
 
                     using var reader = new StreamReader(configPath, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
                     bool isMcpServerRootTable = false;
+                    TomlValueContinuation valueContinuation = default;
                     while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
                     {
+                        if (valueContinuation.IsActive)
+                        {
+                            if (!TryConsumeTomlValueLine(line.AsSpan(), ref valueContinuation))
+                            {
+                                complete = false;
+                                valueContinuation = default;
+                            }
+
+                            continue;
+                        }
+
                         if (TryGetMcpServerNameFromTableHeader(line, out string name, out bool isRootTable))
                         {
                             isMcpServerRootTable = isRootTable;
@@ -76,11 +88,11 @@ internal static class McpEnvironmentVariableConfigReader
                         }
                         else if (IsTableHeaderLine(line))
                         {
-                            if (isMcpServerRootTable && !LooksLikeMcpTableHeader(line))
+                            if (isMcpServerRootTable && !IsValidTomlTableHeaderLine(line))
                             {
-                                // A multiline array or string can begin with '[' and look
-                                // like a table header to this bounded scanner. Preserve an
-                                // incomplete result instead of claiming all refs were found.
+                                // Multiline arrays or strings can contain bracket-prefixed lines
+                                // that are not valid table headers. Preserve an incomplete result
+                                // instead of claiming all MCP references were found.
                                 complete = false;
                             }
 
@@ -103,11 +115,24 @@ internal static class McpEnvironmentVariableConfigReader
                             complete = false;
                         }
 
+                        int assignmentIndex = FindUnquotedEquals(line.AsSpan());
+                        if (assignmentIndex >= 0
+                            && !TryConsumeTomlValueLine(line.AsSpan()[(assignmentIndex + 1)..], ref valueContinuation))
+                        {
+                            complete = false;
+                            valueContinuation = default;
+                        }
+
                         if (candidateNames.Count > MaximumCandidateServerCount)
                         {
                             complete = false;
                             break;
                         }
+                    }
+
+                    if (valueContinuation.IsActive)
+                    {
+                        complete = false;
                     }
 
                     if (candidateNames.Count > MaximumCandidateServerCount)
@@ -419,6 +444,193 @@ internal static class McpEnvironmentVariableConfigReader
     {
         ReadOnlySpan<char> text = line.AsSpan().TrimStart();
         return text.Length > 0 && text[0] == '[';
+    }
+
+    private static bool IsValidTomlTableHeaderLine(string line)
+    {
+        ReadOnlySpan<char> header = line.AsSpan().Trim();
+        int commentIndex = FindUnquotedComment(header);
+        if (commentIndex >= 0)
+        {
+            header = header[..commentIndex].TrimEnd();
+        }
+
+        if (header.Length < 3 || header[0] != '[')
+        {
+            return false;
+        }
+
+        bool isArrayOfTables = header.Length > 1 && header[1] == '[';
+        ReadOnlySpan<char> keyPath;
+        if (isArrayOfTables)
+        {
+            if (header.Length < 5 || header[^2] != ']' || header[^1] != ']')
+            {
+                return false;
+            }
+
+            keyPath = header[2..^2];
+        }
+        else
+        {
+            if (header[^1] != ']')
+            {
+                return false;
+            }
+
+            keyPath = header[1..^1];
+        }
+
+        var keys = new List<string>(capacity: 3);
+        return TryParseKeyPath(keyPath, keys) && keys.Count > 0;
+    }
+
+    private static bool TryConsumeTomlValueLine(ReadOnlySpan<char> text, ref TomlValueContinuation continuation)
+    {
+        char quote = '\0';
+        bool escaped = false;
+        for (int index = 0; index < text.Length; index++)
+        {
+            char character = text[index];
+            if (continuation.MultilineStringDelimiter != '\0')
+            {
+                char delimiter = continuation.MultilineStringDelimiter;
+                if (delimiter == '"' && escaped)
+                {
+                    escaped = false;
+                    continue;
+                }
+
+                if (delimiter == '"' && character == '\\')
+                {
+                    escaped = true;
+                    continue;
+                }
+
+                if (character == delimiter
+                    && index + 2 < text.Length
+                    && text[index + 1] == delimiter
+                    && text[index + 2] == delimiter)
+                {
+                    continuation.MultilineStringDelimiter = '\0';
+                    index += 2;
+                }
+
+                continue;
+            }
+
+            if (quote != '\0')
+            {
+                if (quote == '"' && escaped)
+                {
+                    escaped = false;
+                    continue;
+                }
+
+                if (quote == '"' && character == '\\')
+                {
+                    escaped = true;
+                    continue;
+                }
+
+                if (character == quote)
+                {
+                    quote = '\0';
+                }
+
+                continue;
+            }
+
+            if (character == '#')
+            {
+                break;
+            }
+
+            if (character is '"' or '\'')
+            {
+                if (index + 2 < text.Length && text[index + 1] == character && text[index + 2] == character)
+                {
+                    continuation.MultilineStringDelimiter = character;
+                    index += 2;
+                }
+                else
+                {
+                    quote = character;
+                }
+
+                continue;
+            }
+
+            switch (character)
+            {
+                case '[':
+                    continuation.ArrayDepth++;
+                    break;
+                case ']':
+                    if (continuation.ArrayDepth == 0)
+                    {
+                        return false;
+                    }
+
+                    continuation.ArrayDepth--;
+                    break;
+                case '{':
+                    continuation.InlineTableDepth++;
+                    break;
+                case '}':
+                    if (continuation.InlineTableDepth == 0)
+                    {
+                        return false;
+                    }
+
+                    continuation.InlineTableDepth--;
+                    break;
+            }
+        }
+
+        return quote == '\0';
+    }
+
+    private static int FindUnquotedComment(ReadOnlySpan<char> text)
+    {
+        char quote = '\0';
+        bool escaped = false;
+        for (int index = 0; index < text.Length; index++)
+        {
+            char character = text[index];
+            if (quote == '"' && escaped)
+            {
+                escaped = false;
+                continue;
+            }
+
+            if (quote == '"' && character == '\\')
+            {
+                escaped = true;
+                continue;
+            }
+
+            if (quote != '\0')
+            {
+                if (character == quote)
+                {
+                    quote = '\0';
+                }
+
+                continue;
+            }
+
+            if (character is '"' or '\'')
+            {
+                quote = character;
+            }
+            else if (character == '#')
+            {
+                return index;
+            }
+        }
+
+        return -1;
     }
 
     private static bool LooksLikeMcpTableHeader(string line)
@@ -750,6 +962,17 @@ internal static class McpEnvironmentVariableConfigReader
     internal sealed record McpServerConfigQueryResult(bool Succeeded, IReadOnlyList<string> EnvironmentVariableNames)
     {
         internal static McpServerConfigQueryResult Failed { get; } = new(false, []);
+    }
+
+    private struct TomlValueContinuation
+    {
+        internal int ArrayDepth;
+
+        internal int InlineTableDepth;
+
+        internal char MultilineStringDelimiter;
+
+        internal readonly bool IsActive => ArrayDepth > 0 || InlineTableDepth > 0 || MultilineStringDelimiter != '\0';
     }
 
     private sealed record BoundedOutput(string Text, bool ExceededLimit);

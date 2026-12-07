@@ -1395,5 +1395,5 @@ Tracking: [Issue #381](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 ### 2026-12-07: MCP environment regression-test follow-up
 
 - [x] Added deterministic Core tests for MCP config candidate discovery, environment-reference extraction, incomplete reads, config-derived forwarding, evaluation overrides, and unsafe-name rejection.
-- [x] Ran targeted Release Core tests for `McpEnvironmentVariableConfigReaderTests` and `CodexProcessHostTests`: 24 passed, 0 failed, 0 skipped.
-- [x] Claude reviewed the final testability seam and tests; no actionable findings remained.
+- [x] Ran targeted Release Core tests for `McpEnvironmentVariableConfigReaderTests` and `CodexProcessHostTests`: 27 passed, 0 failed, 0 skipped. The Release solution build completed with 0 warnings and 0 errors.
+- [x] Full Claude review found two low-severity issues with loader-name filtering and multiline config scanning. Narrowed the loader exclusions, tracked multiline values, and added regression coverage. Claude's final review found no actionable findings; its conditional comment-parsing note was verified against `FindUnquotedEquals`.

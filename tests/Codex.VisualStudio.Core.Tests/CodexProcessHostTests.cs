@@ -138,6 +138,34 @@ public sealed class CodexProcessHostTests
     }
 
     [TestMethod]
+    public void PopulateChildEnvironmentAllowsLdSdkKeyButRejectsLoaderInjectionName()
+    {
+        const string allowedName = "LD_SDK_KEY";
+        const string unsafeName = "LD_PRELOAD";
+        string? originalAllowedValue = Environment.GetEnvironmentVariable(allowedName);
+        string? originalUnsafeValue = Environment.GetEnvironmentVariable(unsafeName);
+        try
+        {
+            Environment.SetEnvironmentVariable(allowedName, "launchdarkly-test-key");
+            Environment.SetEnvironmentVariable(unsafeName, "loader-test-value");
+            var target = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+            McpEnvironmentVariableForwardingStatus status = CodexProcessHost.PopulateChildEnvironment(
+                target,
+                configSnapshot: new McpEnvironmentVariableConfigSnapshot([allowedName, unsafeName], IsComplete: true));
+
+            Assert.AreEqual(McpEnvironmentVariableForwardingStatus.SomeNamesRejectedAllValuesForwarded, status);
+            Assert.AreEqual("launchdarkly-test-key", target[allowedName]);
+            Assert.IsFalse(target.ContainsKey(unsafeName), "Loader injection variables must remain blocked.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(allowedName, originalAllowedValue);
+            Environment.SetEnvironmentVariable(unsafeName, originalUnsafeValue);
+        }
+    }
+
+    [TestMethod]
     public void PopulateChildEnvironmentReportsIncompleteConfigAfterForwardingKnownReferences()
     {
         const string configuredName = "MCP_UNIT_TEST_KNOWN_TOKEN_FROM_INCOMPLETE_CONFIG";

@@ -54,7 +54,8 @@ public sealed class McpEnvironmentVariableConfigReaderTests
             "[mcp_servers.user_server]\nurl = \"https://user.example.invalid/mcp\"\n");
         WriteConfig(
             projectConfigPath,
-            "[mcp_servers]\nproject_server = { url = \"https://project.example.invalid/mcp\" }\n\n");
+            "[mcp_servers]\nproject_server = { url = \"https://project.example.invalid/mcp\" }\n\n"
+                + "[features] # regular Codex settings after the MCP table\nweb_search_request = true\n");
         WriteConfig(
             nestedProjectConfigPath,
             "mcp_servers.dotted_server.transport.url = \"https://dotted.example.invalid/mcp\"\n");
@@ -111,6 +112,71 @@ public sealed class McpEnvironmentVariableConfigReaderTests
         Assert.IsFalse(queriedNames.Contains("inline_server", StringComparer.Ordinal));
         Assert.IsFalse(result.IsComplete);
         Assert.AreEqual(0, result.EnvironmentVariableNames.Count);
+    }
+
+    [TestMethod]
+    public async Task ReadAsyncTracksMcpTableAcrossBracketOnlyArrayLines()
+    {
+        WriteConfig(
+            userConfigPath,
+            "[mcp_servers]\narray_server = [\n  [\"entry\"]\n]\n"
+                + "later_server = { url = \"https://later.example.invalid/mcp\" }\n"
+                + "[features]\nweb_search_request = true\n");
+        var queriedNames = new ConcurrentBag<string>();
+
+        McpEnvironmentVariableConfigSnapshot result =
+            await McpEnvironmentVariableConfigReader.ReadAsync(
+                projectDirectory,
+                _ => [userConfigPath],
+                (serverName, _) =>
+                {
+                    queriedNames.Add(serverName);
+                    string[] names = serverName switch
+                    {
+                        "array_server" => ["MCP_ARRAY_SERVER_TOKEN"],
+                        "later_server" => ["MCP_LATER_SERVER_TOKEN"],
+                        _ => [],
+                    };
+
+                    return Task.FromResult(new McpEnvironmentVariableConfigReader.McpServerConfigQueryResult(true, names));
+                },
+                CancellationToken.None);
+
+        string[] namesQueried = queriedNames.ToArray();
+        Assert.IsTrue(namesQueried.Contains("array_server", StringComparer.Ordinal));
+        Assert.IsTrue(namesQueried.Contains("later_server", StringComparer.Ordinal));
+        Assert.IsTrue(result.IsComplete);
+        CollectionAssert.AreEquivalent(
+            new[] { "MCP_ARRAY_SERVER_TOKEN", "MCP_LATER_SERVER_TOKEN" },
+            result.EnvironmentVariableNames.ToArray());
+    }
+
+    [TestMethod]
+    public async Task ReadAsyncIgnoresTableHeaderTextInsideMultilineString()
+    {
+        WriteConfig(
+            userConfigPath,
+            "[mcp_servers.first_server]\ndescription = \"\"\"\n[mcp_servers.fake_server]\n\"\"\"\n"
+                + "[mcp_servers.last_server]\nurl = \"https://last.example.invalid/mcp\"\n");
+        var queriedNames = new ConcurrentBag<string>();
+
+        McpEnvironmentVariableConfigSnapshot result =
+            await McpEnvironmentVariableConfigReader.ReadAsync(
+                projectDirectory,
+                _ => [userConfigPath],
+                (serverName, _) =>
+                {
+                    queriedNames.Add(serverName);
+                    return Task.FromResult(
+                        new McpEnvironmentVariableConfigReader.McpServerConfigQueryResult(true, [$"MCP_{serverName.ToUpperInvariant()}_TOKEN"]));
+                },
+                CancellationToken.None);
+
+        string[] namesQueried = queriedNames.ToArray();
+        Assert.IsTrue(namesQueried.Contains("first_server", StringComparer.Ordinal));
+        Assert.IsTrue(namesQueried.Contains("last_server", StringComparer.Ordinal));
+        Assert.IsFalse(namesQueried.Contains("fake_server", StringComparer.Ordinal));
+        Assert.IsTrue(result.IsComplete);
     }
 
     [TestMethod]
