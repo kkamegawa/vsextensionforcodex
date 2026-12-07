@@ -46,4 +46,53 @@
 - [x] アーカイブ済み履歴の各ページで、作成元フィルターに `unknown` を含めます。未アーカイブの表示では `cli`、`vscode`、`appServer` を取得します。
 - [x] アーカイブ一覧の回帰テストは修正前に失敗し、修正後に成功しました。Release の Core テストは867件成功、環境依存のシンボリックリンクのテスト5件をスキップ、失敗0件でした。
 - [x] Codex CLI 0.173.0 で、隔離した保存領域の合成会話2件をアーカイブしました。旧条件で取得できたのは作成元が `vscode` の会話だけで、新条件では `unknown` の会話も取得できました。Claude レビューでは対応が必要な指摘はありませんでした。
-- [ ] 報告された会話を Visual Studio で確認します。その会話に記録された作成元は未確認です。
+- [x] 2026-12-06: ユーザーが Visual Studio 2026 Experimental Instance v0.6.2.0 で、アーカイブ済み会話のみの表示とアーカイブ操作を受け入れ。報告された会話の作成元は未確認のままです。
+
+## 2026-12-05: Visual Studioイベント診断とアーカイブ回帰修正（Issue #379）
+
+追跡先は [Issue #379](https://github.com/kkamegawa/vsextensionforcodex/issues/379) です。承認済み計画: vs-event-diagnostics（英語・日本語のGitHub Wiki）。
+
+- [x] CODEX_VS_DIAGNOSTICS による全イベントのオプトイン記録、イベント名の完全一致フィルターと末尾アスタリスクの前方一致フィルターを追加。記録開始前にWorker契約とApp Serverマニフェストからイベント名を読み込み、未知または不正なRPC名には固定イベント名を使います。
+- [x] Extension↔WorkerのStreamJsonRpc、Worker↔App ServerのJSONL/WebSocket要求、履歴の一覧・削除UIチェックポイントについて、メタデータのみを記録。ペイロード、会話ID、パス、資格情報、生のエラーメッセージは記録しません。
+- [x] Extension↔Worker要求の相関には、通信上の要求IDを保存しないプロセス間HMACを追加。Workerには起動ごとのランダムキーを渡し、子プロセス起動前に消去。App Serverは接続ごとのキーで再接続を区別します。
+- [x] 診断記録を障害から分離し、キューを2,048件に制限。書き込みに失敗したイベントは破棄して欠落数に加算し、後続イベントでストリームを再オープン。5 MiBでローテーションしてバックアップを3個保持。終了済みセッションは各コンポーネントで最新3件を保持し、クリーンアップ時にはPIDとプロセス開始時刻を照合します。
+- [x] 設定、フィルター、イベント名、相関、ローテーション、保持期間の説明を英語・日本語READMEに追加。
+- [x] PR前にClaudeが実装差分をレビューし、文書の指摘を修正。OAuth readiness guardの専用回帰テストは追加・実行していません。git diff --check とUTF-8 BOM/CRLFを確認。
+- [x] .NET SDK 10.0.404でReleaseソリューションをビルドし、警告0・エラー0。テストは実行していません。
+- [x] 提供されたログとソース履歴から、アーカイブ回帰の原因を特定。v0.6.0に含まれるcb5a63cでprovider別Gateway OAuth状態の取得が追加され、GatewayOAuthRequestProviderIdが設定されているだけでEnsureCredentialReadyが操作を拒否していました。required=falseの成功応答後もprovider IDは残るため、MutateThreadAsyncがApp Serverへ送る前にthread/archiveを拒否していました。
+- [x] readiness guardはOAuth状態の読み取り成功を必須とし、App ServerがOAuthを要求する場合のみ未準備を拒否するよう修正。provider IDはログイン先providerの指定に保持します。
+- [x] 修正後に.NET SDK 10.0.404でReleaseソリューション全体をビルドし、警告0・エラー0。テストは実行していません。
+- [x] 2026-12-06: Visual Studio 2026 Experimental Instance v0.6.2.0 で、アーカイブ済み会話のみの表示とアーカイブ操作をユーザーが受け入れ。
+- [x] 2026-12-06: ユーザーがデバッグ用VSIXでの診断記録を受け入れ。フィルター適用時にExtensionとWorkerのログへthread/listとthread/archiveを記録し、イベント欠落はありませんでした。
+- [x] 2026-12-07: ユーザーがVisual Studioでフィルターあり・なしのイベント記録と、アーカイブ済み会話の削除操作を実行して受け入れ。
+
+### 2026-12-07: Copilotレビューのフォローアップ
+
+- [x] イベントwriterの完全一致・前方一致フィルター、イベント名の正規化、未知・不正なmethod名、共有キーを使うExtension/Worker間の相関（wire request IDを記録しないこと）、キュー満杯時の欠落数、ファイルのローテーション、終了済みセッションの保持を重点テストで確認。
+- [x] OAuth readinessの回帰テストを追加。provider別の`required=false`を正常に読み取ると`thread/delete`を送信でき、状態の読み取りに失敗するとmutationの送信前に拒否されることを確認。
+- [x] Release Coreテスト全体は876件成功、環境依存のシンボリックリンクテスト5件をスキップ、失敗0件。
+- [x] Releaseソリューションビルドは警告0件・エラー0件。
+
+### 2026-12-07: MCP認証診断と環境変数転送（Issue #381）
+
+追跡先は [Issue #381](https://github.com/kkamegawa/vsextensionforcodex/issues/381) です。
+
+- [x] ローカルApp Serverの起動前に、Codexの `config.toml` から有効なMCP設定の環境変数参照を解決。Codexホームとプロジェクト設定から候補名を取得し、同じ実行ファイル・Codexホーム・作業ディレクトリで `codex mcp get --json` を実行して有効設定を解決します。問い合わせの標準出力・標準エラーはログに記録しません。`bearer_token_env_var`、`env_http_headers`、ローカルの `env_vars`、HTTPヘッダーヘルパーが参照する値だけを転送し、リモート専用参照は除外します。
+- [x] `CODEX_VS_MCP_ENV_ALLOWLIST` は評価用の上書きとして維持。設定されている場合はconfig由来の参照を置き換え、空の値ならMCP用の独自環境変数を転送しません。任意の継承環境変数は引き続き除外し、ランタイム注入名と拡張機能制御名を拒否します。
+- [x] MCP起動とOAuthの状態分類、取得できる場合の数値HTTPステータスを、フィルター可能なイベント診断へ追加。サーバー名・ID、リクエスト内容、URL、ヘッダー、環境変数名・値、生のエラー文は記録しません。
+- [x] MCPイベント専用フィルター、config.toml由来の参照、評価用上書き、最小権限の専用トークンを使う方針を英語・日本語READMEに記載。
+- [x] OS、Visual Studio、拡張機能、Codex CLIの各バージョンを記録できる英語のみの不具合報告フォームを追加。診断イベントのマニュアルへリンクし、メタデータのみのイベントログをZIP形式で任意添付するよう案内。
+- [x] 承認済みの [ADR-025](adr/ADR-025-mcp-environment-references_ja.md) と英語・日本語の実装計画を追加。
+- [x] Claudeが実装と英語のみの不具合報告フォームをレビュー。HTTPエラー形式、設定解決、環境制御、ZIP添付案内に関する指摘を反映。
+- [x] Claudeの再レビューで、.cmd の引用符、起動前の最大待ち時間、Semaphoreの破棄、日本語の CODEX_HOME 説明を指摘。cmd.exeの /c 用の生コマンドライン形式を維持し、Semaphoreを破棄、設定参照の最大6秒待ちをREADMEに記載、日本語READMEの説明を修正。
+- [x] Claudeのコード・文書の分割レビューで、ローダー/TLS/Git制御変数、[mcp_servers] 配下のドットキー、.cmd パス中のパーセント記号、FAQ見出し構造、CLIバージョン例の不足を指摘。危険な変数名を追加拒否し、ルートテーブルのドットキーを認識、パーセント記号入りスクリプトパスの設定照会をスキップ、FAQの質問・アンカー形式を復元、テンプレート例をCLI 0.171.0に整合。
+- [x] Claudeの最終分割レビューでは、実装、日英文書、英語のみのIssueフォームに対応が必要な指摘はありませんでした。
+- [x] Releaseソリューションをビルドし、警告0件・エラー0件。テストは実行していません。
+- [x] 承認済みの日英計画をWikiに公開し、両Home索引を更新。英語ページ(https://github.com/kkamegawa/vsextensionforcodex/wiki/mcp-authentication-diagnostics)と日本語ページ(https://github.com/kkamegawa/vsextensionforcodex/wiki/mcp-authentication-diagnostics_ja)の公開を確認。
+- [x] PowerShellで公開ルート、両Homeの表、言語ペア、計画日付を手動検証。Pythonが未導入で取得もネットワーク制限により失敗したため、skillのPython validatorは実行できませんでした。
+
+### 2026-12-07: MCP環境変数の回帰テスト追加
+
+- [x] MCP設定候補の検出、環境変数参照の抽出、不完全な読み取り、config由来の転送、評価用上書き、安全でない名前の拒否を検証する決定的なCoreテストを追加。
+- [x] `McpEnvironmentVariableConfigReaderTests` と `CodexProcessHostTests` のRelease対象テストを実行。成功27件、失敗0件、スキップ0件。Releaseソリューションビルドは警告0件・エラー0件。
+- [x] ClaudeのPR全体レビューでローダー変数の拒否範囲と複数行設定の走査に関する軽微な問題を確認。拒否対象を限定し、複数行値の状態を追跡して回帰テストを追加。Claudeの最終レビューで対応が必要な指摘はなく、コメント内の `=` の扱いも `FindUnquotedEquals` で確認しました。

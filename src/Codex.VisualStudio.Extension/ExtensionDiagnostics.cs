@@ -2,6 +2,7 @@
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using Codex.VisualStudio.Contracts;
 using Microsoft.VisualStudio.Extensibility.Documents;
 
 namespace Codex.VisualStudio.Extension;
@@ -10,6 +11,12 @@ internal static partial class ExtensionDiagnostics
 {
     private static readonly Lock FileLock = new();
     private static readonly AsyncLocal<Action<string>?> CaptureSink = new();
+    public static EventDiagnosticsWriter? EventWriter { get; } = EventDiagnosticsWriter.CreateFromEnvironment("extension", Sanitize);
+
+    static ExtensionDiagnostics()
+    {
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => EventWriter?.DisposeSynchronously(TimeSpan.FromSeconds(2));
+    }
 
     public static string LogPath { get; } = Path.Combine(
         Path.GetTempPath(),
@@ -45,6 +52,15 @@ internal static partial class ExtensionDiagnostics
             // Diagnostics must never alter extension behavior.
         }
     }
+
+    public static void WriteEvent(
+        string eventName,
+        string stage,
+        string direction = "local",
+        long? correlationId = null,
+        string? outcome = null,
+        double? elapsedMilliseconds = null)
+        => EventWriter?.Write(eventName, stage, direction, correlationId, outcome, elapsedMilliseconds);
 
     internal static IDisposable CaptureWrites(Action<string> sink)
     {

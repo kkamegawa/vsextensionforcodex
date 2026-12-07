@@ -3,6 +3,7 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using Codex.VisualStudio.Contracts;
 
 namespace Codex.AppServer.Protocol;
 
@@ -37,6 +38,7 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
     // Notifications and server requests in wire order. Responses bypass it (see ReceivePumpAsync).
     private readonly Channel<JsonRpcMessage> inbound;
     private readonly JsonRpcServerRequestDispatcher dispatcher;
+    private readonly EventDiagnosticsRequestTracker? eventDiagnostics;
     private readonly CancellationTokenSource lifetime = new();
     private Task? receivePump;
     private Task? notificationPump;
@@ -63,7 +65,17 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
         string bearerToken,
         HttpMessageInvoker? invoker,
         int maxMessageBytes = JsonLineRpcConnection.DefaultMaxLineBytes)
-        : this(endpoint, bearerToken, invoker, maxMessageBytes, KeepAliveInterval, KeepAliveTimeout)
+        : this(endpoint, bearerToken, invoker, maxMessageBytes, KeepAliveInterval, KeepAliveTimeout, eventDiagnostics: null)
+    {
+    }
+
+    public WebSocketJsonRpcConnection(
+        Uri endpoint,
+        string bearerToken,
+        HttpMessageInvoker? invoker,
+        int maxMessageBytes,
+        EventDiagnosticsWriter? eventDiagnostics)
+        : this(endpoint, bearerToken, invoker, maxMessageBytes, KeepAliveInterval, KeepAliveTimeout, eventDiagnostics)
     {
     }
 
@@ -78,7 +90,8 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
             invoker: null,
             JsonLineRpcConnection.DefaultMaxLineBytes,
             keepAliveInterval,
-            keepAliveTimeout)
+            keepAliveTimeout,
+            eventDiagnostics: null)
     {
     }
 
@@ -88,8 +101,9 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
         HttpMessageInvoker? invoker,
         int maxMessageBytes,
         TimeSpan keepAliveInterval,
-        TimeSpan keepAliveTimeout)
-        : this(new ClientWebSocket(), maxMessageBytes)
+        TimeSpan keepAliveTimeout,
+        EventDiagnosticsWriter? eventDiagnostics)
+        : this(new ClientWebSocket(), maxMessageBytes, eventDiagnostics)
     {
         if (!string.Equals(endpoint.Scheme, Uri.UriSchemeWs, StringComparison.OrdinalIgnoreCase)
             && !string.Equals(endpoint.Scheme, Uri.UriSchemeWss, StringComparison.OrdinalIgnoreCase))
@@ -116,17 +130,21 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
 
     // Wraps an already connected socket. Contract tests use this with an in-memory server
     // socket so framing, ordering, and close behavior are exercised without a network listener.
-    internal WebSocketJsonRpcConnection(WebSocket connectedSocket, int maxMessageBytes = JsonLineRpcConnection.DefaultMaxLineBytes)
+    internal WebSocketJsonRpcConnection(
+        WebSocket connectedSocket,
+        int maxMessageBytes = JsonLineRpcConnection.DefaultMaxLineBytes,
+        EventDiagnosticsWriter? eventDiagnostics = null)
     {
         socket = connectedSocket;
         this.maxMessageBytes = maxMessageBytes;
+        this.eventDiagnostics = eventDiagnostics?.CreateRequestTracker();
         inbound = Channel.CreateBounded<JsonRpcMessage>(new BoundedChannelOptions(NotificationQueueCapacity)
         {
             FullMode = BoundedChannelFullMode.Wait,
             SingleReader = true,
             SingleWriter = true,
         });
-        dispatcher = new JsonRpcServerRequestDispatcher(SendMessageAsync);
+        dispatcher = new JsonRpcServerRequestDispatcher(SendMessageAsync, this.eventDiagnostics);
     }
 
     public event Func<JsonRpcMessage, CancellationToken, Task>? NotificationReceived;
@@ -212,13 +230,24 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
         using CancellationTokenRegistration registration = linked.Token.Register(
             static state => ((TaskCompletionSource<JsonElement>)state!).TrySetCanceled(),
             completion);
+        EventDiagnosticsCorrelation? diagnosticCorrelation = eventDiagnostics?.BeginRequest(method, id, "outbound", "request_queued");
 
         try
         {
             await SendMessageAsync(
                 new { method, @params = parameters, id = wireId },
+                new OutgoingMessageMetadata(diagnosticCorrelation, null),
                 linked.Token).ConfigureAwait(false);
             return await completion.Task.ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            bool timedOut = exception is OperationCanceledException
+                && timeoutSource.IsCancellationRequested
+                && !cancellationToken.IsCancellationRequested
+                && !lifetime.IsCancellationRequested;
+            eventDiagnostics?.CompleteRequest(id, "outbound", "request_failed", GetDiagnosticOutcome(exception, timedOut));
+            throw;
         }
         finally
         {
@@ -239,17 +268,32 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
             throw new InvalidOperationException($"Duplicate JSON-RPC request id '{requestId}'.");
         }
 
+        CancellationTokenSource? timeoutSource = null;
         try
         {
-            using var timeoutSource = new CancellationTokenSource(timeout);
+            timeoutSource = new CancellationTokenSource(timeout);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token, lifetime.Token);
             using CancellationTokenRegistration registration = linked.Token.Register(
                 static state => ((TaskCompletionSource<JsonElement>)state!).TrySetCanceled(), completion);
-            await SendMessageAsync(new { method, @params = parameters, id = requestId }, linked.Token).ConfigureAwait(false);
+            EventDiagnosticsCorrelation? diagnosticCorrelation = eventDiagnostics?.BeginRequest(method, key, "outbound", "request_queued");
+            await SendMessageAsync(
+                new { method, @params = parameters, id = requestId },
+                new OutgoingMessageMetadata(diagnosticCorrelation, null),
+                linked.Token).ConfigureAwait(false);
             return await completion.Task.ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            bool timedOut = exception is OperationCanceledException
+                && timeoutSource?.IsCancellationRequested == true
+                && !cancellationToken.IsCancellationRequested
+                && !lifetime.IsCancellationRequested;
+            eventDiagnostics?.CompleteRequest(key, "outbound", "request_failed", GetDiagnosticOutcome(exception, timedOut));
+            throw;
         }
         finally
         {
+            timeoutSource?.Dispose();
             pending.TryRemove(key, out _);
         }
     }
@@ -257,7 +301,10 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
     public Task SendNotificationAsync(string method, object? parameters, CancellationToken cancellationToken)
     {
         ThrowIfClosed();
-        return SendMessageAsync(new { method, @params = parameters }, cancellationToken);
+        return SendMessageAsync(
+            new { method, @params = parameters },
+            new OutgoingMessageMetadata(null, method),
+            cancellationToken);
     }
 
     public async ValueTask DisposeAsync()
@@ -286,7 +333,13 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
         lifetime.Dispose();
     }
 
-    private async Task SendMessageAsync(object message, CancellationToken cancellationToken)
+    private Task SendMessageAsync(object message, CancellationToken cancellationToken)
+        => SendMessageAsync(message, metadata: null, cancellationToken);
+
+    private async Task SendMessageAsync(
+        object message,
+        OutgoingMessageMetadata? metadata,
+        CancellationToken cancellationToken)
     {
         string json = JsonSerializer.Serialize(message, SerializerOptions);
         byte[] bytes = Encoding.UTF8.GetBytes(json);
@@ -300,6 +353,15 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
         {
             await socket.SendAsync(bytes, WebSocketMessageType.Text, endOfMessage: true, cancellationToken)
                 .ConfigureAwait(false);
+            if (metadata?.Correlation is EventDiagnosticsCorrelation correlation)
+            {
+                eventDiagnostics?.RecordStage(correlation, "request_sent", "outbound", "success");
+            }
+
+            if (metadata?.NotificationMethod is string method)
+            {
+                eventDiagnostics?.RecordNotification(method, "outbound", "notification_sent");
+            }
         }
         finally
         {
@@ -368,12 +430,25 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
 
                 if (rpcMessage.IsResponse)
                 {
+                    if (rpcMessage.GetIdKey() is string requestId)
+                    {
+                        eventDiagnostics?.CompleteResponse(requestId, "inbound", rpcMessage.Error is not null, "response_received");
+                    }
+
                     // Responses are resolved on the receive loop, never behind a notification
                     // handler, so a handler that awaits a request cannot block its own response.
                     JsonRpcServerRequestDispatcher.ResolveResponse(pending, rpcMessage);
                 }
                 else if (rpcMessage.IsRequest || rpcMessage.IsNotification)
                 {
+                    if (rpcMessage.IsNotification && rpcMessage.Method is string notificationMethod)
+                    {
+                        eventDiagnostics?.RecordNotification(
+                            notificationMethod,
+                            "inbound",
+                            JsonLineRpcConnection.GetNotificationDiagnosticStage(rpcMessage));
+                    }
+
                     await inbound.Writer.WriteAsync(rpcMessage, cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -481,6 +556,7 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
         }
 
         pending.Clear();
+        eventDiagnostics?.CompleteOutstanding("connection_closed", "connection_closed");
         lifetime.Cancel();
         inbound.Writer.TryComplete();
         try
@@ -504,4 +580,19 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
             throw new JsonRpcConnectionClosedException("The app-server WebSocket connection is closed.");
         }
     }
+
+    private static string GetDiagnosticOutcome(Exception exception, bool timedOut)
+        => timedOut
+            ? "timeout"
+            : exception switch
+        {
+            OperationCanceledException => "cancelled",
+            JsonRpcConnectionClosedException => "connection_closed",
+            JsonRpcRemoteException => "remote_error",
+            _ => "failed",
+        };
+
+    private sealed record OutgoingMessageMetadata(
+        EventDiagnosticsCorrelation? Correlation,
+        string? NotificationMethod);
 }

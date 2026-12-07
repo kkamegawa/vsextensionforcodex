@@ -17,6 +17,9 @@ internal static class WorkerDiagnostics
     // stderr or appended to the shared diagnostics.log, including registered token leases.
     public static void Configure(ISecretRedactor value) => Volatile.Write(ref redactor, value);
 
+    public static string Redact(string value)
+        => Volatile.Read(ref redactor)?.Redact(value) ?? value;
+
     public static void Write(string stage, Exception? exception = null)
     {
         string detail = exception switch

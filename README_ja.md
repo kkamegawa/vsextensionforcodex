@@ -124,6 +124,26 @@ Visual Studio 2026 18.12 以降であること、**拡張機能 > 拡張機能�
 **ログはどこにありますか？**
 `%TEMP%\Kkamegawa.CodexForVisualStudio\diagnostics.log` です。拡張とワーカーが同じファイルに書き込み、それぞれ `[EXTENSION]` と `[WORKER]` のタグが付きます。URL や資格情報らしき値は書き込み前にマスクされます。
 
+<a id="capture-diagnostic-events"></a>
+**診断イベントを記録するには？**
+`CODEX_VS_DIAGNOSTICS` を Windows のユーザー環境変数に設定し、Visual Studio を再起動して拡張と Worker に反映させます。`1` は登録済みのすべてのイベントを記録し、登録されていない RPC method 名や形式が不正な method 名も固定イベント名 `rpc/unknown` と `rpc/invalid-method` にまとめて記録します。完全一致するイベント名、または末尾に `*` を付けた前方一致フィルターをカンマ区切りで指定できます。`$/cancelRequest` や `$/progress` など既知の StreamJsonRpc 組み込み method も登録されています。登録済み Worker method は `worker/...` の wire 名、または対応する App Server の正式名でフィルターできます。両方に共通する名前は正式名で記録されます。たとえば `thread/delete` は削除イベント、`thread/*` は登録済みの `thread/...` イベント、`worker/thread/*` は登録済みの Worker thread method すべて（正式名で記録される method を含む）を記録します。大文字と小文字は区別しません。未設定、空欄、`0` は記録を無効にします。
+
+```powershell
+[Environment]::SetEnvironmentVariable('CODEX_VS_DIAGNOSTICS', 'thread/delete', 'User')
+# 登録済みのすべてのイベントを記録する場合:
+[Environment]::SetEnvironmentVariable('CODEX_VS_DIAGNOSTICS', '1', 'User')
+# イベント記録を無効にする場合:
+[Environment]::SetEnvironmentVariable('CODEX_VS_DIAGNOSTICS', $null, 'User')
+```
+
+イベントはメタデータのみを含む JSONL ファイルとして `%TEMP%\Kkamegawa.CodexForVisualStudio` に保存されます。ファイル名は `events-<component>-<pid>-<UTC>.jsonl` で、`component` は `extension` または `worker` です。各プロセスが個別のファイルを書き込みます。`correlationId` は Extension と Worker の同じ RPC を突き合わせる HMAC 値で、wire request ID は記録しません。5 MiB ごとにローテーションし、最大 3 個のバックアップを保持します。起動時に各 component の終了済みセッションを新しい順に 3 件まで残し、実行中プロセスのログは保持します。一般的な拡張と Worker のログには、引き続き `diagnostics.log` を利用できます。
+
+MCP イベントだけを記録するには、`CODEX_VS_DIAGNOSTICS` を `mcpServer*,item/mcpToolCall/*` に設定します。MCP の起動イベントには固定分類の状態と、取得できる場合は HTTP ステータスコードを記録します。サーバー名、リクエスト内容、会話IDや登録ID、URL、ヘッダー、環境変数名・値、エラー本文は記録しません。`mcpServer/environment` イベントには、config.toml参照の有無・解決状態、参照値の不足、一部またはすべての値を転送した状態だけを固定分類で記録します。
+
+WorkerはローカルApp Serverの起動前に、Codexの有効なMCP設定から環境変数参照を解決します。`CODEX_HOME` が設定されていればその配下の `config.toml` を使い、未設定なら `%USERPROFILE%\.codex\config.toml` を使います。さらに、信頼済みプロジェクトの `.codex/config.toml` も対象にします。設定参照の解決には最大6秒かかる場合があります。各MCP設定はCodex CLIで解決するため、設定レイヤーとプロジェクト信頼の判定はCodex側が行います。`bearer_token_env_var`、`env_http_headers` の値、ローカルの `env_vars`、HTTPヘッダーヘルパーの環境変数参照を転送します。リモート環境専用の `env_vars` は転送しません。追加できる名前は最大32個です。`NODE_OPTIONS`、`NODE_TLS_REJECT_UNAUTHORIZED`、`LD_LIBRARY_PATH`、`GIT_SSH_COMMAND`、`DOTNET_STARTUP_HOOKS`、`XDG_CONFIG_HOME` のような特定のランタイム注入・TLS検証・設定先変更変数と、拡張機能の診断制御変数は拒否します。`NODE_AUTH_TOKEN` や `GIT_TOKEN` のような名前は利用できます。プロキシやTLS関連を含む固定システム環境変数の許可リストは従来どおりです。
+
+`CODEX_VS_MCP_ENV_ALLOWLIST` は評価用の上書きです。設定されている場合は、config.tomlから解決した参照を置き換え、カンマ区切りで指定した名前だけを使います。空の値ならMCP用の追加環境変数は転送しません。転送動作の比較・再現にだけ使ってください。上書き設定や解決した値はイベント診断に記録しません。App Serverからツールや子プロセスへ環境変数が渡る場合があるため、最小権限の専用トークンを使ってください。MCP専用イベントログを採取するときは `CODEX_VS_DIAGNOSTICS` を設定し、Visual Studioを再起動してください。
+
 **停止ボタンを押したのに、ターンが最後まで進んだように見えます。**
 停止要求は Codex に送られますが、実行中のコマンドやモデルの応答は、Codex 側で片付くまで少し出力が続くことがあります。実際にどうなったかは `diagnostics.log` で確認できます。停止ボタンを押すと、次の行が記録されます。
 
@@ -220,7 +240,7 @@ src/Codex.VisualStudio.Extension/bin/Release/net10.0-windows10.0.22621.0/Codex.V
 
 ## Visual Studio でのデバッグ
 
-F5 では SDK 管理の実験用インスタンスへ開発ビルドが配置されます。開発ビルドの既定バージョンは、同じ拡張 ID の公開済み `0.2.0` より新しい `0.2.1` です。リリースビルドはタグから明示的な `-p:Version` を渡すため、この既定値の影響を受けません。
+F5 では SDK 管理の実験用インスタンスへ開発ビルドが配置されます。開発ビルドの既定バージョンは、同じ拡張 ID の公開済み `0.6.0` より新しい `0.6.2` です。リリースビルドはタグから明示的な `-p:Version` を渡すため、この既定値の影響を受けません。
 
 1. Visual Studio で `CodexForVisualStudio.slnx` を開きます。
 2. `Codex.VisualStudio.Extension` をスタートアッププロジェクトに設定します。

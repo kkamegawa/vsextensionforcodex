@@ -12,11 +12,15 @@ internal sealed class JsonRpcServerRequestDispatcher
 {
     private const string GenericRequestError = "The client could not process the server request.";
     private readonly Func<object, CancellationToken, Task> send;
+    private readonly Codex.VisualStudio.Contracts.EventDiagnosticsRequestTracker? diagnostics;
     private readonly ConcurrentDictionary<string, RequestRegistration> outstanding = new(StringComparer.Ordinal);
 
-    public JsonRpcServerRequestDispatcher(Func<object, CancellationToken, Task> send)
+    public JsonRpcServerRequestDispatcher(
+        Func<object, CancellationToken, Task> send,
+        Codex.VisualStudio.Contracts.EventDiagnosticsRequestTracker? diagnostics = null)
     {
         this.send = send;
+        this.diagnostics = diagnostics;
     }
 
     /// <summary>
@@ -39,6 +43,8 @@ internal sealed class JsonRpcServerRequestDispatcher
         {
             return;
         }
+
+        diagnostics?.BeginRequest(message.Method ?? "rpc/invalid-method", id, "inbound", "server_request_started");
 
         _ = Task.Run(
             async () =>
@@ -81,7 +87,10 @@ internal sealed class JsonRpcServerRequestDispatcher
 
         if (outstanding.TryGetValue(key, out RequestRegistration? registration))
         {
-            registration.TrySuppressResponse();
+            if (registration.TrySuppressResponse())
+            {
+                diagnostics?.CompleteRequest(key, "inbound", "server_request_resolved", "resolved");
+            }
         }
     }
 
@@ -115,6 +124,7 @@ internal sealed class JsonRpcServerRequestDispatcher
     {
         object id = JsonRpcRequestId.ToWireValue(message.Id!.Value);
         object response;
+        string outcome = "success";
         try
         {
             JsonElement result = handler is null
@@ -125,20 +135,32 @@ internal sealed class JsonRpcServerRequestDispatcher
         catch (JsonRpcRequestResolvedException)
         {
             registration.TrySuppressResponse();
+            if (message.GetIdKey() is string requestKey)
+            {
+                diagnostics?.CompleteRequest(requestKey, "inbound", "server_request_resolved", "resolved");
+            }
+
             return;
         }
         catch (JsonRpcRemoteException ex)
         {
+            outcome = "remote_error";
             response = new { id, error = new { code = ex.Code, message = ex.Message } };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // Closing the connection cancels the handler and intentionally suppresses its response.
+            if (message.GetIdKey() is string requestKey)
+            {
+                diagnostics?.CompleteRequest(requestKey, "inbound", "server_request_cancelled", "cancelled");
+            }
+
             return;
         }
         catch (Exception ex)
         {
             _ = ex;
+            outcome = "failed";
             // Server-request data can contain challenges or credentials. Never copy unexpected
             // exception text onto the wire.
             response = new { id, error = new { code = -32603, message = GenericRequestError } };
@@ -149,16 +171,29 @@ internal sealed class JsonRpcServerRequestDispatcher
         if (cancellationToken.IsCancellationRequested
             || !registration.TryBeginResponse(() => send(response, cancellationToken), out Task delivery))
         {
+            if (message.GetIdKey() is string requestKey)
+            {
+                diagnostics?.CompleteRequest(requestKey, "inbound", "server_response_cancelled", "cancelled");
+            }
+
             return;
         }
 
         try
         {
             await delivery.ConfigureAwait(false);
+            if (message.GetIdKey() is string requestKey)
+            {
+                diagnostics?.CompleteRequest(requestKey, "inbound", "server_response_queued", outcome);
+            }
         }
         catch (Exception ex)
         {
             _ = ex;
+            if (message.GetIdKey() is string requestKey)
+            {
+                diagnostics?.CompleteRequest(requestKey, "inbound", "server_response_failed", "send_failed");
+            }
             // The delivery state is uncertain; the terminal response is never retried.
         }
     }

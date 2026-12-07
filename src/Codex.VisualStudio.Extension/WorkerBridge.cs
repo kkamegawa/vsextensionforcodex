@@ -846,6 +846,7 @@ public sealed partial class WorkerBridge : IWorkerBridge, ICodexWorkerObserver
     private async Task StopWorkerCoreAsync()
     {
         Interlocked.Exchange(ref stopping, 1);
+        ExtensionDiagnostics.WriteEvent("worker/connection", "close_requested", "local");
         CancellationTokenSource? diagnosticsLifetime = Interlocked.Exchange(ref diagnosticsCancellation, null);
         Task? diagnosticsReader = Interlocked.Exchange(ref diagnosticsTask, null);
         JsonRpc? workerRpc = Interlocked.Exchange(ref rpc, null);
@@ -950,11 +951,21 @@ public sealed partial class WorkerBridge : IWorkerBridge, ICodexWorkerObserver
             assemblyDirectory,
             pipeName,
             RuntimeEnvironment.GetRuntimeDirectory());
+        EventDiagnosticsWriter? eventWriter = ExtensionDiagnostics.EventWriter;
+        string? correlationKey = null;
+        if (eventWriter is not null)
+        {
+            correlationKey = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+            startInfo.Environment[EventDiagnosticsWriter.CorrelationKeyEnvironmentVariableName] = correlationKey;
+        }
+
         ExtensionDiagnostics.Write($"Worker start requested launcher={Path.GetFileName(startInfo.FileName)} exists={File.Exists(startInfo.FileName)}");
+        ExtensionDiagnostics.WriteEvent("worker/connection", "process_start_requested", "outbound");
         process = Process.Start(startInfo) ?? throw new InvalidOperationException("Failed to start the Codex worker.");
         process.EnableRaisingEvents = true;
         process.Exited += OnWorkerProcessExited;
         ExtensionDiagnostics.Write($"Worker process started pid={process.Id}");
+        ExtensionDiagnostics.WriteEvent("worker/connection", "process_started", "outbound", outcome: "success");
 
         // Assign the worker (and, implicitly, every descendant process it spawns - codex
         // app-server and any cmd.exe processes) to a job object with
@@ -976,15 +987,20 @@ public sealed partial class WorkerBridge : IWorkerBridge, ICodexWorkerObserver
             // A newly installed Worker can start slowly while Visual Studio loads a solution.
             await pipe.ConnectAsync(WorkerPipeConnectTimeoutMilliseconds, cancellationToken).ConfigureAwait(false);
             ExtensionDiagnostics.Write("Worker pipe connected");
-            var workerRpc = new JsonRpc(pipe);
+            ExtensionDiagnostics.WriteEvent("worker/connection", "pipe_connected", "local", outcome: "success");
+            var workerRpc = eventWriter is null
+                ? new JsonRpc(pipe)
+                : new JsonRpc(EventDiagnosticsJsonRpcMessageHandler.CreateForStream(pipe, eventWriter, correlationKey, "extension"));
             workerRpc.AddLocalRpcTarget<ICodexWorkerObserver>(this, null);
             workerRpc.Disconnected += OnRpcDisconnected;
             workerRpc.StartListening();
             Volatile.Write(ref rpc, workerRpc);
             ExtensionDiagnostics.Write("Worker RPC listening");
+            ExtensionDiagnostics.WriteEvent("worker/connection", "rpc_listening", "local", outcome: "success");
         }
         catch (Exception ex)
         {
+            ExtensionDiagnostics.WriteEvent("worker/connection", "rpc_setup_failed", "local", outcome: "failed");
             // Connecting to the worker or starting RPC failed after the process (and its
             // job object) were already created. Tear down the partially-started worker so
             // it doesn't linger, then surface the failure to the caller.

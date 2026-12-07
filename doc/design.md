@@ -174,8 +174,8 @@ VSIX マニフェストは Extensibility SDK がビルド時に生成する。�
 
 ### 3.4 Development and release version precedence
 
-`Directory.Build.props` sets the default `VersionPrefix` to `0.2.1`, the next development
-version after the published `v0.2.0` release. This keeps F5 deployments in the Experimental
+`Directory.Build.props` sets the default `VersionPrefix` to `0.6.2`, the current development
+version after the published `v0.6.0` release. This keeps F5 deployments in the Experimental
 Instance newer than the installed release with the same extension identity. Release builds
 continue to pass an explicit `-p:Version` derived from the release tag; that command-line
 property takes precedence over the development default and determines the packaged VSIX version.

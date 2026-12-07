@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Codex.AppServer.Protocol;
+using Codex.VisualStudio.Contracts;
 
 namespace Codex.VisualStudio.Core.Tests;
 
@@ -49,6 +50,74 @@ public sealed class WebSocketJsonRpcConnectionTests
         await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.IsFalse(overlapped);
         CollectionAssert.AreEqual(Enumerable.Range(0, count).ToList(), received);
+    }
+
+    [TestMethod]
+    public async Task McpDiagnosticsClassifyWebSocketNotificationsWithoutPersistingTheirPayload()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "CodexForVisualStudio.WebSocketDiagnostics", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        string component = $"ws-{Guid.NewGuid():N}"[..15];
+
+        await using (var diagnostics = new EventDiagnosticsWriter(
+            component,
+            [],
+            [],
+            captureAll: true,
+            static value => value,
+            new byte[32],
+            directory))
+        {
+            await using var harness = new SocketHarness(eventDiagnostics: diagnostics);
+            var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int notificationCount = 0;
+            harness.Connection.NotificationReceived += (_, _) =>
+            {
+                if (Interlocked.Increment(ref notificationCount) == 3)
+                {
+                    received.TrySetResult();
+                }
+
+                return Task.CompletedTask;
+            };
+            await harness.Connection.StartAsync(CancellationToken.None);
+            await harness.SendServerTextAsync(
+                """{"method":"mcpServer/startupStatus/updated","params":{"name":"private-server","status":"starting"}}""");
+            await harness.SendServerTextAsync(
+                """{"method":"mcpServer/startupStatus/updated","params":{"name":"private-server","status":"failed","error":"HTTP status code 401 from https://mcp.example.invalid/secret"}}""");
+            await harness.SendServerTextAsync(
+                """{"method":"mcpServer/oauthLogin/completed","params":{"name":"private-server","success":false}}""");
+
+            await received.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        try
+        {
+            string[] records = Directory.EnumerateFiles(directory, $"events-{component}-*.jsonl*")
+                .SelectMany(File.ReadLines)
+                .ToArray();
+            var stages = new List<string>();
+            foreach (string record in records)
+            {
+                using JsonDocument document = JsonDocument.Parse(record);
+                stages.Add(document.RootElement.GetProperty("stage").GetString() ?? string.Empty);
+            }
+
+            CollectionAssert.AreEquivalent(
+                new[] { "startup_starting", "startup_http_401", "oauth_login_failed" },
+                stages);
+            string serializedRecords = string.Join('\n', records);
+            Assert.IsFalse(serializedRecords.Contains("private-server", StringComparison.Ordinal));
+            Assert.IsFalse(serializedRecords.Contains("https://mcp.example.invalid/secret", StringComparison.Ordinal));
+            Assert.IsFalse(serializedRecords.Contains("HTTP status code 401", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (Directory.Exists(directory))
+            {
+                Directory.Delete(directory, recursive: true);
+            }
+        }
     }
 
     [TestMethod]
@@ -557,7 +626,9 @@ public sealed class WebSocketJsonRpcConnectionTests
     {
         private readonly WebSocket server;
 
-        public SocketHarness(int maxMessageBytes = JsonLineRpcConnection.DefaultMaxLineBytes)
+        public SocketHarness(
+            int maxMessageBytes = JsonLineRpcConnection.DefaultMaxLineBytes,
+            EventDiagnosticsWriter? eventDiagnostics = null)
         {
             var clientToServer = new Pipe();
             var serverToClient = new Pipe();
@@ -571,7 +642,7 @@ public sealed class WebSocketJsonRpcConnectionTests
                 isServer: true,
                 subProtocol: null,
                 keepAliveInterval: Timeout.InfiniteTimeSpan);
-            Connection = new WebSocketJsonRpcConnection(client, maxMessageBytes);
+            Connection = new WebSocketJsonRpcConnection(client, maxMessageBytes, eventDiagnostics);
         }
 
         public WebSocketJsonRpcConnection Connection { get; }
