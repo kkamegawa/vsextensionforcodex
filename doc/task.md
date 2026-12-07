@@ -1397,3 +1397,11 @@ Tracking: [Issue #381](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 - [x] Added deterministic Core tests for MCP config candidate discovery, environment-reference extraction, incomplete reads, config-derived forwarding, evaluation overrides, and unsafe-name rejection.
 - [x] Ran targeted Release Core tests for `McpEnvironmentVariableConfigReaderTests` and `CodexProcessHostTests`: 27 passed, 0 failed, 0 skipped. The Release solution build completed with 0 warnings and 0 errors.
 - [x] Full Claude review found two low-severity issues with loader-name filtering and multiline config scanning. Narrowed the loader exclusions, tracked multiline values, and added regression coverage. Claude's final review found no actionable findings; its conditional comment-parsing note was verified against `FindUnquotedEquals`.
+
+### 2026-12-07: PR #382 Copilot review follow-up
+
+- [x] Addressed the actionable Copilot review feedback for MCP config discovery, effective environment-reference extraction, bounded subprocess cleanup, UTF-8 query output, WebSocket diagnostic stages, and safe handling of short server names and secret values.
+- [x] Serialized local and remote process start/stop ownership, retained secret-redaction leases through stderr completion, and made disposal terminal so a queued start cannot recreate a process after disposal.
+- [x] Added regression tests for config discovery deadlines and contention, partial references, inline MCP tables, supported server-name punctuation, UTF-8 query output, short-secret boundaries, output-lease lifetime, disposal, and WebSocket stage classification.
+- [x] Claude's final review found no actionable issues. The Visual Studio extension lifecycle follow-up review also found no remaining disposal race.
+- [x] The final Release solution build completed with 0 warnings and 0 errors. The full Release Core suite passed 903 tests, skipped 5 environment-dependent symbolic-link tests, and had 0 failures.

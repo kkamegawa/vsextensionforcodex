@@ -24,6 +24,8 @@ public interface ISecretRedactor
 
 public sealed partial class SecretRedactor : ISecretRedactor
 {
+    private const int MinimumSecretSubstringLength = 8;
+
     private readonly Lock secretsGate = new();
     private readonly Dictionary<string, int> registeredSecrets = new(StringComparer.Ordinal);
     private string[] secretSnapshot = [];
@@ -64,7 +66,9 @@ public sealed partial class SecretRedactor : ISecretRedactor
         // appears without any "token=" or "Authorization:" marker.
         foreach (string secret in Volatile.Read(ref secretSnapshot))
         {
-            result = result.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
+            result = secret.Length < MinimumSecretSubstringLength
+                ? RedactShortSecretToken(result, secret)
+                : result.Replace(secret, "[REDACTED]", StringComparison.Ordinal);
         }
 
         result = AuthorizationRegex().Replace(result, "$1[REDACTED]");
@@ -72,6 +76,69 @@ public sealed partial class SecretRedactor : ISecretRedactor
         result = TokenValueRegex().Replace(result, "[REDACTED]");
         result = PrivateKeyRegex().Replace(result, "-----BEGIN PRIVATE KEY-----[REDACTED]-----END PRIVATE KEY-----"); // gitleaks:allow
         return result;
+    }
+
+    private static string RedactShortSecretToken(string value, string secret)
+    {
+        var result = new System.Text.StringBuilder(value.Length);
+        int emittedThrough = 0;
+        int searchFrom = 0;
+        int index;
+        while ((index = value.IndexOf(secret, searchFrom, StringComparison.Ordinal)) >= 0)
+        {
+            int end = index + secret.Length;
+            bool leftBoundary = IsShortSecretBoundary(value, index, secret, isLeft: true);
+            bool rightBoundary = IsShortSecretBoundary(value, end, secret, isLeft: false);
+            if (!leftBoundary || !rightBoundary)
+            {
+                searchFrom = index + 1;
+                continue;
+            }
+
+            result.Append(value, emittedThrough, index - emittedThrough);
+            result.Append("[REDACTED]");
+            emittedThrough = end;
+            searchFrom = end;
+        }
+
+        if (emittedThrough == 0)
+        {
+            return value;
+        }
+
+        result.Append(value, emittedThrough, value.Length - emittedThrough);
+        return result.ToString();
+    }
+
+    private static bool IsShortSecretBoundary(string value, int boundaryIndex, string secret, bool isLeft)
+    {
+        if (boundaryIndex == (isLeft ? 0 : value.Length))
+        {
+            return true;
+        }
+
+        char secretEdge = isLeft ? secret[0] : secret[^1];
+        char adjacent = value[isLeft ? boundaryIndex - 1 : boundaryIndex];
+        if (!char.IsLetterOrDigit(secretEdge) || !char.IsLetterOrDigit(adjacent))
+        {
+            // Punctuation separates a short secret from adjacent text, so mask the known value
+            // even when a CLI formats it with punctuation such as a trailing period or hyphen.
+            // A period inside a numeric token (for example, version 1.2.3) is the exception.
+            if (adjacent == '.' && secret.All(static character => char.IsDigit(character)))
+            {
+                int otherIndex = isLeft ? boundaryIndex - 2 : boundaryIndex + 1;
+                if (otherIndex >= 0
+                    && otherIndex < value.Length
+                    && char.IsDigit(value[otherIndex]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        return false;
     }
 
     private void Release(string secret)

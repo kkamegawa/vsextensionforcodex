@@ -42,6 +42,26 @@ public sealed class CodexProcessHostTests
     }
 
     [TestMethod]
+    public async Task DisposeAsyncPreventsSubsequentLocalAndRemoteStarts()
+    {
+        await using var host = new CodexProcessHost(new SecretRedactor());
+        await host.DisposeAsync();
+        await host.DisposeAsync();
+
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+            () => host.StartAsync(
+                Path.Combine(Path.GetTempPath(), "missing-codex.exe"),
+                Path.GetTempPath(),
+                WindowsSandboxBackendPreference.FollowCodexConfig,
+                CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+            () => host.StartRemoteAsync(new RemoteConnectionRequest(string.Empty, string.Empty), CancellationToken.None));
+
+        Assert.IsNull(host.ProcessId);
+        Assert.IsNull(host.Connection);
+    }
+
+    [TestMethod]
     public void PopulateChildEnvironmentForwardsProxyVariables()
     {
         const string proxyName = "HTTPS_PROXY";
@@ -60,6 +80,82 @@ public sealed class CodexProcessHostTests
         {
             Environment.SetEnvironmentVariable(proxyName, original);
         }
+    }
+
+    [TestMethod]
+    public async Task ForwardedMcpValuesStayRedactedUntilProcessOutputCompletes()
+    {
+        const string secretName = "MCP_UNIT_TEST_REGISTERED_CREDENTIAL";
+        const string unrelatedName = "MCP_UNIT_TEST_UNRELATED_CREDENTIAL";
+        string secretValue = $"opaque-mcp-credential-{Guid.NewGuid():N}";
+        string unrelatedValue = $"unrelated-{Guid.NewGuid():N}";
+        string? originalSecret = Environment.GetEnvironmentVariable(secretName);
+        string? originalUnrelated = Environment.GetEnvironmentVariable(unrelatedName);
+        var redactor = new SecretRedactor();
+        var forwardedValues = new List<string>();
+        var target = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            Environment.SetEnvironmentVariable(secretName, secretValue);
+            Environment.SetEnvironmentVariable(unrelatedName, unrelatedValue);
+            CodexProcessHost.PopulateChildEnvironment(
+                target,
+                evaluationOverride: secretName,
+                forwardedSecretValues: forwardedValues);
+            Assert.AreEqual(secretValue, target[secretName]);
+            CollectionAssert.AreEqual(new[] { secretValue }, forwardedValues);
+
+            IReadOnlyList<IDisposable> leases = CodexProcessHost.RegisterMcpEnvironmentSecrets(redactor, forwardedValues);
+            var outputDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task releaseTask = CodexProcessHost.ReleaseMcpEnvironmentSecretLeasesWhenOutputCompletes(outputDrained.Task, leases);
+            Assert.AreEqual("stderr=[REDACTED]", redactor.Redact($"stderr={secretValue}"));
+            Assert.AreEqual(unrelatedValue, redactor.Redact(unrelatedValue));
+
+            outputDrained.TrySetResult();
+            await releaseTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.AreEqual(secretValue, redactor.Redact(secretValue), "Disposing the leases stops exact-value redaction.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(secretName, originalSecret);
+            Environment.SetEnvironmentVariable(unrelatedName, originalUnrelated);
+        }
+    }
+
+    [TestMethod]
+    public void QueryStartInfoUsesUtf8ForCodexJsonOutput()
+    {
+        string executable = Environment.ProcessPath
+            ?? throw new InvalidOperationException("The test process path is unavailable.");
+
+        ProcessStartInfo startInfo = McpEnvironmentVariableConfigReader.CreateQueryStartInfo(
+            executable,
+            Path.GetTempPath(),
+            "server");
+
+        Assert.AreEqual(System.Text.Encoding.UTF8.WebName, startInfo.StandardOutputEncoding?.WebName);
+    }
+
+    [TestMethod]
+    public void QueryProcessCleanupTreatsAggregateKillFailureAsAnIncompleteQuery()
+    {
+        bool killed = McpEnvironmentVariableConfigReader.TryKillQueryProcess(
+            static () => throw new AggregateException(new InvalidOperationException("The process tree could not be terminated.")));
+
+        Assert.IsFalse(killed);
+    }
+
+    [TestMethod]
+    public void QueryStartInfoPassesCodexSupportedServerPunctuationAsOneArgument()
+    {
+        ProcessStartInfo startInfo = McpEnvironmentVariableConfigReader.CreateQueryStartInfo(
+            @"C:\tools\codex.cmd",
+            Path.GetTempPath(),
+            "corp:ops@gateway/path");
+
+        StringAssert.Contains(startInfo.Arguments, " -- corp:ops@gateway/path\"");
     }
 
     [TestMethod]

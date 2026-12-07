@@ -17,6 +17,8 @@ internal static class McpEnvironmentVariableConfigReader
     private const int MaximumQueryOutputLength = 1024 * 1024;
     private static readonly TimeSpan QueryTimeout = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan OverallTimeout = TimeSpan.FromSeconds(6);
+    private static readonly SemaphoreSlim ConfigDiscoveryGate = new(1, 1);
+    private static readonly SemaphoreSlim ConfigQueryGate = new(4, 4);
 
     internal static async Task<McpEnvironmentVariableConfigSnapshot> ReadAsync(
         string codexPath,
@@ -36,11 +38,147 @@ internal static class McpEnvironmentVariableConfigReader
         string workingDirectory,
         Func<string, IEnumerable<string>> getConfigPaths,
         Func<string, CancellationToken, Task<McpServerConfigQueryResult>> queryServerAsync,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? overallTimeoutForTesting = null,
+        SemaphoreSlim? configDiscoveryGateForTesting = null)
     {
         ArgumentNullException.ThrowIfNull(workingDirectory);
         ArgumentNullException.ThrowIfNull(getConfigPaths);
         ArgumentNullException.ThrowIfNull(queryServerAsync);
+        using var overallTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        overallTimeout.CancelAfter(overallTimeoutForTesting ?? OverallTimeout);
+        CancellationToken deadlineToken = overallTimeout.Token;
+        SemaphoreSlim discoveryGate = configDiscoveryGateForTesting ?? ConfigDiscoveryGate;
+
+        bool acquiredDiscoveryGate;
+        try
+        {
+            acquiredDiscoveryGate = await discoveryGate.WaitAsync(TimeSpan.Zero, deadlineToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return new McpEnvironmentVariableConfigSnapshot([], IsComplete: false);
+        }
+
+        if (!acquiredDiscoveryGate)
+        {
+            return new McpEnvironmentVariableConfigSnapshot([], IsComplete: false);
+        }
+
+        Task<ConfigDiscoveryResult> discoveryTask = Task.Run(async () =>
+        {
+            try
+            {
+                return await DiscoverConfigNamesAsync(workingDirectory, getConfigPaths, deadlineToken)
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                discoveryGate.Release();
+            }
+        }, CancellationToken.None);
+
+        ConfigDiscoveryResult discovery;
+        try
+        {
+            discovery = await discoveryTask.WaitAsync(deadlineToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            ObserveFaultedTask(discoveryTask);
+            return new McpEnvironmentVariableConfigSnapshot([], IsComplete: false);
+        }
+        catch (OperationCanceledException)
+        {
+            ObserveFaultedTask(discoveryTask);
+            throw;
+        }
+
+        HashSet<string> candidateNames = discovery.ServerNames;
+        bool complete = discovery.IsComplete;
+        if (candidateNames.Count == 0)
+        {
+            return new McpEnvironmentVariableConfigSnapshot([], complete);
+        }
+
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Task<McpServerConfigQueryResult>[] queries = candidateNames
+            .Take(MaximumCandidateServerCount)
+            .Select(name => Task.Run(async () =>
+            {
+                try
+                {
+                    await ConfigQueryGate.WaitAsync(deadlineToken).ConfigureAwait(false);
+                    try
+                    {
+                        return await queryServerAsync(name, deadlineToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        ConfigQueryGate.Release();
+                    }
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return McpServerConfigQueryResult.Failed;
+                }
+            }, CancellationToken.None))
+            .ToArray();
+
+        McpServerConfigQueryResult[] results;
+        try
+        {
+            results = await Task.WhenAll(queries).WaitAsync(deadlineToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            complete = false;
+            results = queries
+                .Where(static query => query.IsCompletedSuccessfully)
+                .Select(static query => query.Result)
+                .ToArray();
+            foreach (Task<McpServerConfigQueryResult> query in queries)
+            {
+                ObserveFaultedTask(query);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            foreach (Task<McpServerConfigQueryResult> query in queries)
+            {
+                ObserveFaultedTask(query);
+            }
+
+            throw;
+        }
+
+        foreach (McpServerConfigQueryResult result in results)
+        {
+            if (!result.Succeeded)
+            {
+                complete = false;
+                continue;
+            }
+
+            if (!result.IsComplete)
+            {
+                complete = false;
+            }
+
+            foreach (string name in result.EnvironmentVariableNames)
+            {
+                names.Add(name);
+            }
+        }
+
+        return new McpEnvironmentVariableConfigSnapshot(names.ToArray(), complete);
+    }
+
+    private static async Task<ConfigDiscoveryResult> DiscoverConfigNamesAsync(
+        string workingDirectory,
+        Func<string, IEnumerable<string>> getConfigPaths,
+        CancellationToken cancellationToken)
+    {
         var candidateNames = new HashSet<string>(StringComparer.Ordinal);
         bool complete = true;
         try
@@ -105,10 +243,18 @@ internal static class McpEnvironmentVariableConfigReader
                         else if (TryGetMcpServerNameFromAssignment(
                             line,
                             isMcpServerRootTable,
-                            out string assignmentName,
+                            out IReadOnlyList<string> assignmentNames,
                             out bool unsupportedMcpSyntax))
                         {
-                            candidateNames.Add(assignmentName);
+                            foreach (string assignmentName in assignmentNames)
+                            {
+                                candidateNames.Add(assignmentName);
+                            }
+
+                            if (unsupportedMcpSyntax)
+                            {
+                                complete = false;
+                            }
                         }
                         else if (unsupportedMcpSyntax)
                         {
@@ -164,79 +310,73 @@ internal static class McpEnvironmentVariableConfigReader
             complete = false;
         }
 
-        if (candidateNames.Count == 0)
-        {
-            return new McpEnvironmentVariableConfigSnapshot([], complete);
-        }
-
-        using var overallTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        overallTimeout.CancelAfter(OverallTimeout);
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        using var concurrency = new SemaphoreSlim(initialCount: 4);
-        Task<McpServerConfigQueryResult>[] queries = candidateNames
-            .Take(MaximumCandidateServerCount)
-            .Select(async name =>
-            {
-                await concurrency.WaitAsync(overallTimeout.Token).ConfigureAwait(false);
-                try
-                {
-                    return await queryServerAsync(name, overallTimeout.Token).ConfigureAwait(false);
-                }
-                finally
-                {
-                    concurrency.Release();
-                }
-            })
-            .ToArray();
-
-        McpServerConfigQueryResult[] results;
-        try
-        {
-            results = await Task.WhenAll(queries).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        {
-            complete = false;
-            results = queries
-                .Where(static query => query.IsCompletedSuccessfully)
-                .Select(static query => query.Result)
-                .ToArray();
-        }
-
-        foreach (McpServerConfigQueryResult result in results)
-        {
-            if (!result.Succeeded)
-            {
-                complete = false;
-                continue;
-            }
-
-            foreach (string name in result.EnvironmentVariableNames)
-            {
-                names.Add(name);
-            }
-        }
-
-        return new McpEnvironmentVariableConfigSnapshot(names.ToArray(), complete);
+        return new ConfigDiscoveryResult(candidateNames, complete);
     }
 
-    private static IEnumerable<string> GetConfigPaths(string workingDirectory)
+    internal static IEnumerable<string> GetConfigPaths(string workingDirectory)
+        => GetConfigPaths(
+            workingDirectory,
+            Environment.GetEnvironmentVariable("CODEX_HOME"),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            includeSystemConfig: OperatingSystem.IsWindows());
+
+    internal static IEnumerable<string> GetConfigPaths(
+        string workingDirectory,
+        string? codexHome,
+        string userProfilePath,
+        string commonApplicationDataPath,
+        bool includeSystemConfig)
     {
-        string? codexHome = Environment.GetEnvironmentVariable("CODEX_HOME");
+        string effectiveWorkingDirectory = Path.GetFullPath(workingDirectory);
+        var seen = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         if (string.IsNullOrWhiteSpace(codexHome))
         {
-            codexHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+            codexHome = Path.Combine(userProfilePath, ".codex");
+        }
+        else if (!Path.IsPathRooted(codexHome))
+        {
+            codexHome = Path.GetFullPath(codexHome, effectiveWorkingDirectory);
         }
 
-        yield return Path.Combine(codexHome, "config.toml");
+        string userConfigPath = Path.GetFullPath(Path.Combine(codexHome, "config.toml"));
+        if (seen.Add(userConfigPath))
+        {
+            yield return userConfigPath;
+        }
 
-        DirectoryInfo? directory = Directory.Exists(workingDirectory) ? new DirectoryInfo(workingDirectory) : null;
+        if (includeSystemConfig && !string.IsNullOrWhiteSpace(commonApplicationDataPath))
+        {
+            string systemConfigPath = Path.Combine(commonApplicationDataPath, "OpenAI", "Codex", "config.toml");
+            if (seen.Add(systemConfigPath))
+            {
+                yield return systemConfigPath;
+            }
+        }
+
+        DirectoryInfo? directory = Directory.Exists(effectiveWorkingDirectory)
+            ? new DirectoryInfo(effectiveWorkingDirectory)
+            : null;
         int levels = 0;
         while (directory is not null && levels++ < 64)
         {
-            yield return Path.Combine(directory.FullName, ".codex", "config.toml");
+            string projectConfigPath = Path.Combine(directory.FullName, ".codex", "config.toml");
+            if (seen.Add(projectConfigPath))
+            {
+                yield return projectConfigPath;
+            }
+
             directory = directory.Parent;
         }
+    }
+
+    private static void ObserveFaultedTask(Task task)
+    {
+        _ = task.ContinueWith(
+            static completed => _ = completed.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private static bool TryGetMcpServerNameFromTableHeader(string line, out string serverName, out bool isRootTable)
@@ -303,10 +443,10 @@ internal static class McpEnvironmentVariableConfigReader
     private static bool TryGetMcpServerNameFromAssignment(
         string line,
         bool isMcpServerRootTable,
-        out string serverName,
+        out IReadOnlyList<string> serverNames,
         out bool unsupportedMcpSyntax)
     {
-        serverName = string.Empty;
+        serverNames = [];
         unsupportedMcpSyntax = false;
         ReadOnlySpan<char> assignment = line.AsSpan().Trim();
         if (assignment.IsEmpty || assignment[0] == '#')
@@ -334,10 +474,18 @@ internal static class McpEnvironmentVariableConfigReader
         {
             if (keys.Count == 1)
             {
-                // Inline mcp_servers tables are not enumerated yet. Surface the incomplete
-                // read instead of silently reporting that no references were configured.
-                unsupportedMcpSyntax = true;
-                return false;
+                if (!TryGetInlineMcpServerNames(
+                    assignment[(equalsIndex + 1)..],
+                    out IReadOnlyList<string> inlineNames,
+                    out bool containsUnsupportedNames))
+                {
+                    unsupportedMcpSyntax = true;
+                    return false;
+                }
+
+                serverNames = inlineNames;
+                unsupportedMcpSyntax = containsUnsupportedNames;
+                return true;
             }
 
             if (!IsSafeServerName(keys[1]))
@@ -346,7 +494,7 @@ internal static class McpEnvironmentVariableConfigReader
                 return false;
             }
 
-            serverName = keys[1];
+            serverNames = [keys[1]];
             return true;
         }
 
@@ -361,8 +509,209 @@ internal static class McpEnvironmentVariableConfigReader
             return false;
         }
 
-        serverName = keys[0];
+        serverNames = [keys[0]];
         return true;
+    }
+
+    private static bool TryGetInlineMcpServerNames(
+        ReadOnlySpan<char> text,
+        out IReadOnlyList<string> names,
+        out bool containsUnsupportedNames)
+    {
+        var result = new List<string>();
+        names = [];
+        containsUnsupportedNames = false;
+        int index = 0;
+        SkipWhitespace(text, ref index);
+        if (index >= text.Length || text[index++] != '{')
+        {
+            return false;
+        }
+
+        while (true)
+        {
+            SkipWhitespace(text, ref index);
+            if (index >= text.Length)
+            {
+                return false;
+            }
+
+            if (text[index] == '}')
+            {
+                index++;
+                SkipWhitespace(text, ref index);
+                if (index < text.Length && text[index] != '#')
+                {
+                    return false;
+                }
+
+                names = result;
+                return true;
+            }
+
+            if (!TryReadKey(text, ref index, out string name))
+            {
+                return false;
+            }
+
+            SkipWhitespace(text, ref index);
+            if (index >= text.Length || text[index++] != '=')
+            {
+                return false;
+            }
+
+            int delimiterIndex = FindInlineValueDelimiter(text, index);
+            if (delimiterIndex < 0)
+            {
+                return false;
+            }
+
+            if (IsSafeServerName(name))
+            {
+                result.Add(name);
+            }
+            else
+            {
+                containsUnsupportedNames = true;
+            }
+
+            index = delimiterIndex;
+            if (text[index] == ',')
+            {
+                index++;
+                continue;
+            }
+
+            if (text[index] == '}')
+            {
+                index++;
+                SkipWhitespace(text, ref index);
+                if (index < text.Length && text[index] != '#')
+                {
+                    return false;
+                }
+
+                names = result;
+                return true;
+            }
+
+            return false;
+        }
+    }
+
+    private static int FindInlineValueDelimiter(ReadOnlySpan<char> text, int startIndex)
+    {
+        char quote = '\0';
+        char multilineStringDelimiter = '\0';
+        bool escaped = false;
+        int arrayDepth = 0;
+        int inlineTableDepth = 0;
+        for (int index = startIndex; index < text.Length; index++)
+        {
+            char character = text[index];
+            if (multilineStringDelimiter != '\0')
+            {
+                if (multilineStringDelimiter == '"' && escaped)
+                {
+                    escaped = false;
+                    continue;
+                }
+
+                if (multilineStringDelimiter == '"' && character == '\\')
+                {
+                    escaped = true;
+                    continue;
+                }
+
+                if (character == multilineStringDelimiter
+                    && index + 2 < text.Length
+                    && text[index + 1] == character
+                    && text[index + 2] == character)
+                {
+                    multilineStringDelimiter = '\0';
+                    index += 2;
+                }
+
+                continue;
+            }
+
+            if (quote != '\0')
+            {
+                if (quote == '"' && escaped)
+                {
+                    escaped = false;
+                    continue;
+                }
+
+                if (quote == '"' && character == '\\')
+                {
+                    escaped = true;
+                    continue;
+                }
+
+                if (character == quote)
+                {
+                    quote = '\0';
+                }
+
+                continue;
+            }
+
+            if (character is '"' or '\'')
+            {
+                if (index + 2 < text.Length && text[index + 1] == character && text[index + 2] == character)
+                {
+                    multilineStringDelimiter = character;
+                    index += 2;
+                }
+                else
+                {
+                    quote = character;
+                }
+
+                continue;
+            }
+
+            if (character == '#')
+            {
+                return -1;
+            }
+
+            switch (character)
+            {
+                case '[':
+                    arrayDepth++;
+                    break;
+                case ']':
+                    if (arrayDepth == 0)
+                    {
+                        return -1;
+                    }
+
+                    arrayDepth--;
+                    break;
+                case '{':
+                    inlineTableDepth++;
+                    break;
+                case '}':
+                    if (inlineTableDepth == 0 && arrayDepth == 0)
+                    {
+                        return index;
+                    }
+
+                    if (inlineTableDepth == 0)
+                    {
+                        return -1;
+                    }
+
+                    inlineTableDepth--;
+                    break;
+                case ',' when inlineTableDepth == 0 && arrayDepth == 0:
+                    return index;
+            }
+        }
+
+        return -1;
     }
 
     private static bool TryParseKeyPath(ReadOnlySpan<char> keyText, List<string> keys)
@@ -661,8 +1010,8 @@ internal static class McpEnvironmentVariableConfigReader
         {
             while (index < text.Length && text[index] != quote)
             {
-                // Codex server names use simple identifiers. Reject escapes and control
-                // characters here; they cannot be passed safely to a command-script launcher.
+                // Reject escaped and control characters so a candidate remains one safe CLI
+                // argument for both direct executables and command-script launchers.
                 if (text[index] == '\\' || char.IsControl(text[index]))
                 {
                     return false;
@@ -702,6 +1051,9 @@ internal static class McpEnvironmentVariableConfigReader
                 or >= '0' and <= '9'
                 or '_'
                 or '-'
+                or ':'
+                or '@'
+                or '/'
                 or '.');
 
     private static void SkipWhitespace(ReadOnlySpan<char> text, ref int index)
@@ -721,6 +1073,8 @@ internal static class McpEnvironmentVariableConfigReader
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(QueryTimeout);
         Process? process = null;
+        Task<BoundedOutput>? outputTask = null;
+        Task? drainErrorTask = null;
         try
         {
             if (CodexProcessHost.IsCommandScript(codexPath) && codexPath.Contains('%'))
@@ -738,17 +1092,14 @@ internal static class McpEnvironmentVariableConfigReader
             }
 
             process.StandardInput.Close();
-            Task<BoundedOutput> outputTask = ReadBoundedAsync(process.StandardOutput, timeout.Token);
-            Task drainErrorTask = DrainAsync(process.StandardError, timeout.Token);
+            outputTask = ReadBoundedAsync(process.StandardOutput, timeout.Token);
+            drainErrorTask = DrainAsync(process.StandardError, timeout.Token);
             Task waitTask = process.WaitForExitAsync(timeout.Token);
             if (await Task.WhenAny(outputTask, waitTask).ConfigureAwait(false) == outputTask)
             {
                 BoundedOutput earlyOutput = await outputTask.ConfigureAwait(false);
                 if (earlyOutput.ExceededLimit)
                 {
-                    process.Kill(entireProcessTree: true);
-                    await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-                    await drainErrorTask.ConfigureAwait(false);
                     return McpServerConfigQueryResult.Failed;
                 }
             }
@@ -761,8 +1112,8 @@ internal static class McpEnvironmentVariableConfigReader
                 return McpServerConfigQueryResult.Failed;
             }
 
-            return TryReadEnvironmentVariableNames(boundedOutput.Text, out IReadOnlyList<string> names)
-                ? new McpServerConfigQueryResult(true, names)
+            return TryReadEnvironmentVariableNames(boundedOutput.Text, out IReadOnlyList<string> names, out bool resultIsComplete)
+                ? new McpServerConfigQueryResult(true, names, resultIsComplete)
                 : McpServerConfigQueryResult.Failed;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
@@ -777,27 +1128,82 @@ internal static class McpEnvironmentVariableConfigReader
         {
             if (process is not null)
             {
-                try
-                {
-                    if (!process.HasExited)
-                    {
-                        process.Kill(entireProcessTree: true);
-                        await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-                    }
-                }
-                catch (InvalidOperationException)
-                {
-                }
-                catch (System.ComponentModel.Win32Exception)
-                {
-                }
-
+                await CleanupQueryProcessAsync(process).ConfigureAwait(false);
+                await ObserveQueryOutputTaskAsync(outputTask).ConfigureAwait(false);
+                await ObserveQueryOutputTaskAsync(drainErrorTask).ConfigureAwait(false);
                 process.Dispose();
             }
         }
     }
 
-    private static ProcessStartInfo CreateQueryStartInfo(string codexPath, string workingDirectory, string serverName)
+    private static async Task CleanupQueryProcessAsync(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                TryKillQueryProcess(() => process.Kill(entireProcessTree: true));
+            }
+        }
+        catch (Exception ex) when (IsExpectedQueryProcessCleanupException(ex))
+        {
+        }
+
+        using var cleanupTimeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+        try
+        {
+            await process.WaitForExitAsync(cleanupTimeout.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException || IsExpectedQueryProcessCleanupException(ex))
+        {
+        }
+    }
+
+    internal static bool TryKillQueryProcess(Action kill)
+    {
+        ArgumentNullException.ThrowIfNull(kill);
+        try
+        {
+            kill();
+            return true;
+        }
+        catch (Exception ex) when (IsExpectedQueryProcessCleanupException(ex))
+        {
+            return false;
+        }
+    }
+
+    private static bool IsExpectedQueryProcessCleanupException(Exception exception)
+        => exception is IOException
+            or InvalidOperationException
+            or System.ComponentModel.Win32Exception
+            or AggregateException
+            or ObjectDisposedException
+            or NotSupportedException;
+
+    private static async Task ObserveQueryOutputTaskAsync(Task? task)
+    {
+        if (task is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (TimeoutException)
+        {
+        }
+        catch (Exception ex) when (IsExpectedQueryProcessCleanupException(ex))
+        {
+        }
+    }
+
+    internal static ProcessStartInfo CreateQueryStartInfo(string codexPath, string workingDirectory, string serverName)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -809,6 +1215,7 @@ internal static class McpEnvironmentVariableConfigReader
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
+            StandardOutputEncoding = Encoding.UTF8,
         };
 
         if (CodexProcessHost.IsCommandScript(codexPath))
@@ -864,9 +1271,16 @@ internal static class McpEnvironmentVariableConfigReader
     }
 
     internal static bool TryReadEnvironmentVariableNames(string json, out IReadOnlyList<string> names)
+        => TryReadEnvironmentVariableNames(json, out names, out _);
+
+    internal static bool TryReadEnvironmentVariableNames(
+        string json,
+        out IReadOnlyList<string> names,
+        out bool isComplete)
     {
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         names = [];
+        isComplete = true;
         try
         {
             using JsonDocument document = JsonDocument.Parse(json);
@@ -884,6 +1298,16 @@ internal static class McpEnvironmentVariableConfigReader
             AddMapValues(transport, "env_http_headers", result);
             AddArrayNames(transport, "http_headers_helper_env_vars", result, onlyLocal: false);
             AddArrayNames(transport, "env_vars", result, onlyLocal: true);
+            if (transport.TryGetProperty("http_headers_helper", out JsonElement helper)
+                && helper.ValueKind == JsonValueKind.String
+                && helper.GetString() is { Length: > 0 }
+                && !transport.TryGetProperty("http_headers_helper_env_vars", out _))
+            {
+                // Older Codex CLI versions redact the helper command and omit the explicit
+                // environment references, so it is not possible to safely infer what it reads.
+                isComplete = false;
+            }
+
             names = result.ToArray();
             return true;
         }
@@ -959,9 +1383,14 @@ internal static class McpEnvironmentVariableConfigReader
         }
     }
 
-    internal sealed record McpServerConfigQueryResult(bool Succeeded, IReadOnlyList<string> EnvironmentVariableNames)
+    private sealed record ConfigDiscoveryResult(HashSet<string> ServerNames, bool IsComplete);
+
+    internal sealed record McpServerConfigQueryResult(
+        bool Succeeded,
+        IReadOnlyList<string> EnvironmentVariableNames,
+        bool IsComplete = true)
     {
-        internal static McpServerConfigQueryResult Failed { get; } = new(false, []);
+        internal static McpServerConfigQueryResult Failed { get; } = new(false, [], IsComplete: false);
     }
 
     private struct TomlValueContinuation

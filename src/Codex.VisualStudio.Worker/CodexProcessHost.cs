@@ -204,8 +204,12 @@ public sealed class CodexProcessHost : ICodexProcessHost
     private readonly EventDiagnosticsWriter? eventDiagnostics;
     private readonly BearerTokenFileReader tokenReader;
     private readonly RemoteStartupLimits limits;
+    private readonly SemaphoreSlim processLifecycleGate = new(1, 1);
+    private readonly List<IDisposable> mcpEnvironmentSecretLeases = [];
     private Process? process;
+    private Task? standardErrorReadTask;
     private int? processId;
+    private bool isDisposed;
 
     // Owned per remote connection: the redaction lease for the token that authenticated it and,
     // for exact localhost, the pinned invoker. Both are released only after the connection (its
@@ -242,11 +246,30 @@ public sealed class CodexProcessHost : ICodexProcessHost
         WindowsSandboxBackendPreference sandboxBackend,
         CancellationToken cancellationToken)
     {
-        await StopAsync(cancellationToken).ConfigureAwait(false);
+        await processLifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            await StartCoreAsync(codexPath, workingDirectory, sandboxBackend, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            processLifecycleGate.Release();
+        }
+    }
+
+    private async Task StartCoreAsync(
+        string codexPath,
+        string workingDirectory,
+        WindowsSandboxBackendPreference sandboxBackend,
+        CancellationToken cancellationToken)
+    {
+        await StopCoreAsync(cancellationToken).ConfigureAwait(false);
         CredentialFingerprint = null;
         string resolvedCodexPath = CodexExecutableResolver.Resolve(codexPath);
 
         ProcessStartInfo startInfo = CreateStartInfo(resolvedCodexPath, workingDirectory, sandboxBackend);
+        var forwardedSecretValues = new List<string>();
         string? evaluationOverride = Environment.GetEnvironmentVariable(McpEnvironmentVariableAllowListName);
         McpEnvironmentVariableConfigSnapshot configSnapshot = evaluationOverride is null
             ? await McpEnvironmentVariableConfigReader.ReadAsync(
@@ -257,7 +280,9 @@ public sealed class CodexProcessHost : ICodexProcessHost
         McpEnvironmentVariableForwardingStatus forwardingStatus = PopulateChildEnvironment(
             startInfo.Environment,
             evaluationOverride,
-            configSnapshot);
+            configSnapshot,
+            forwardedSecretValues);
+        mcpEnvironmentSecretLeases.AddRange(RegisterMcpEnvironmentSecrets(redactor, forwardedSecretValues));
         eventDiagnostics?.Write("mcpServer/environment", GetMcpEnvironmentDiagnosticStage(forwardingStatus), "local");
 
         var startedProcess = new Process { StartInfo = startInfo };
@@ -272,6 +297,7 @@ public sealed class CodexProcessHost : ICodexProcessHost
         catch (Exception ex)
         {
             startedProcess.Dispose();
+            ReleaseMcpEnvironmentSecretLeases();
             WorkerDiagnostics.Write("codex app-server process start failed", ex);
             throw;
         }
@@ -282,18 +308,49 @@ public sealed class CodexProcessHost : ICodexProcessHost
         startedProcess.EnableRaisingEvents = true;
         startedProcess.Exited += OnExited;
         WorkerDiagnostics.Write($"codex app-server process started pid={processId}");
-        _ = Task.Run(() => ReadStandardErrorAsync(startedProcess, cancellationToken), CancellationToken.None);
+        standardErrorReadTask = Task.Run(() => ReadStandardErrorAsync(startedProcess), CancellationToken.None);
         Connection = new JsonLineRpcConnection(
             startedProcess.StandardOutput.BaseStream,
             startedProcess.StandardInput.BaseStream,
             eventDiagnostics: eventDiagnostics);
-        await Connection.StartAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await Connection.StartAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            try
+            {
+                await StopCoreAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception cleanupException)
+            {
+                WorkerDiagnostics.Write("codex app-server failed-start cleanup failed", cleanupException);
+            }
+
+            throw;
+        }
+
         eventDiagnostics?.Write("appserver/connection", "local_transport_started", "local");
     }
 
     public async Task StartRemoteAsync(RemoteConnectionRequest request, CancellationToken cancellationToken)
     {
-        await StopAsync(cancellationToken).ConfigureAwait(false);
+        await processLifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            await StartRemoteCoreAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            processLifecycleGate.Release();
+        }
+    }
+
+    private async Task StartRemoteCoreAsync(RemoteConnectionRequest request, CancellationToken cancellationToken)
+    {
+        await StopCoreAsync(cancellationToken).ConfigureAwait(false);
         WorkerNetworking network = networking
             ?? throw new InvalidOperationException("Remote connections require the Worker networking factory.");
 
@@ -419,6 +476,19 @@ public sealed class CodexProcessHost : ICodexProcessHost
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        await processLifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await StopCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            processLifecycleGate.Release();
+        }
+    }
+
+    private async Task StopCoreAsync(CancellationToken cancellationToken)
+    {
         if (Connection is not null)
         {
             eventDiagnostics?.Write("appserver/connection", "close_requested", "local");
@@ -433,17 +503,26 @@ public sealed class CodexProcessHost : ICodexProcessHost
         CredentialFingerprint = null;
 
         Process? current = process;
-        process = null;
-        processId = null;
         if (current is null)
         {
+            ReleaseMcpEnvironmentSecretLeases();
             return;
         }
 
         current.Exited -= OnExited;
         if (!current.HasExited)
         {
-            current.StandardInput.Close();
+            try
+            {
+                current.StandardInput.Close();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
             try
@@ -452,17 +531,77 @@ public sealed class CodexProcessHost : ICodexProcessHost
             }
             catch (OperationCanceledException)
             {
-                current.Kill(entireProcessTree: true);
+                if (!current.HasExited)
+                {
+                    current.Kill(entireProcessTree: true);
+                }
+
+                using var exitTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try
+                {
+                    await current.WaitForExitAsync(exitTimeout.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw new TimeoutException("The Codex process did not exit after it was terminated.");
+                }
             }
         }
 
+        Task? stderrTask = standardErrorReadTask;
+        bool stderrDrained = true;
+        if (stderrTask is not null)
+        {
+            try
+            {
+                await stderrTask.WaitAsync(TimeSpan.FromSeconds(3), CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                stderrDrained = false;
+            }
+            catch (Exception)
+            {
+                // A completed reader has stopped handling output, even if its stream failed.
+            }
+
+            standardErrorReadTask = null;
+        }
+
         current.Dispose();
+        process = null;
+        processId = null;
+        List<IDisposable> leases = TakeMcpEnvironmentSecretLeases();
+        if (stderrTask is not null && !stderrDrained)
+        {
+            _ = ReleaseMcpEnvironmentSecretLeasesWhenOutputCompletes(stderrTask, leases);
+        }
+        else
+        {
+            DisposeMcpEnvironmentSecretLeases(leases);
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
-        await StopAsync(CancellationToken.None).ConfigureAwait(false);
+        await processLifecycleGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            isDisposed = true;
+            await StopCoreAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            processLifecycleGate.Release();
+        }
     }
+
+    private void ThrowIfDisposed()
+        => ObjectDisposedException.ThrowIf(isDisposed, this);
 
     // Rebuilds the child environment from a curated allow-list rather than
     // inheriting the full parent environment, so secrets are not leaked into
@@ -470,7 +609,8 @@ public sealed class CodexProcessHost : ICodexProcessHost
     internal static McpEnvironmentVariableForwardingStatus PopulateChildEnvironment(
         IDictionary<string, string?> target,
         string? evaluationOverride = null,
-        McpEnvironmentVariableConfigSnapshot? configSnapshot = null)
+        McpEnvironmentVariableConfigSnapshot? configSnapshot = null,
+        ICollection<string>? forwardedSecretValues = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         target.Clear();
@@ -550,6 +690,7 @@ public sealed class CodexProcessHost : ICodexProcessHost
             }
 
             target[name] = value;
+            forwardedSecretValues?.Add(value);
             availableValues++;
         }
 
@@ -567,6 +708,70 @@ public sealed class CodexProcessHost : ICodexProcessHost
             (false, var count) when count == customNames.Count => McpEnvironmentVariableForwardingStatus.AllValuesForwarded,
             _ => McpEnvironmentVariableForwardingStatus.SomeValuesForwarded,
         };
+    }
+
+    internal static IReadOnlyList<IDisposable> RegisterMcpEnvironmentSecrets(
+        ISecretRedactor secretRedactor,
+        IEnumerable<string> forwardedSecretValues)
+    {
+        ArgumentNullException.ThrowIfNull(secretRedactor);
+        ArgumentNullException.ThrowIfNull(forwardedSecretValues);
+        var leases = new List<IDisposable>();
+        try
+        {
+            foreach (string secret in forwardedSecretValues.Where(static value => !string.IsNullOrEmpty(value))
+                .Distinct(StringComparer.Ordinal))
+            {
+                leases.Add(secretRedactor.RegisterSecret(secret));
+            }
+
+            return leases;
+        }
+        catch
+        {
+            foreach (IDisposable lease in leases)
+            {
+                lease.Dispose();
+            }
+
+            throw;
+        }
+    }
+
+    private void ReleaseMcpEnvironmentSecretLeases()
+        => DisposeMcpEnvironmentSecretLeases(TakeMcpEnvironmentSecretLeases());
+
+    private List<IDisposable> TakeMcpEnvironmentSecretLeases()
+    {
+        var leases = mcpEnvironmentSecretLeases.ToList();
+        mcpEnvironmentSecretLeases.Clear();
+        return leases;
+    }
+
+    private static void DisposeMcpEnvironmentSecretLeases(IReadOnlyList<IDisposable> leases)
+    {
+        for (int index = leases.Count - 1; index >= 0; index--)
+        {
+            leases[index].Dispose();
+        }
+    }
+
+    internal static Task ReleaseMcpEnvironmentSecretLeasesWhenOutputCompletes(
+        Task outputTask,
+        IReadOnlyList<IDisposable> leases)
+    {
+        ArgumentNullException.ThrowIfNull(outputTask);
+        ArgumentNullException.ThrowIfNull(leases);
+        return outputTask.ContinueWith(
+            static (completed, state) =>
+            {
+                _ = completed.Exception;
+                DisposeMcpEnvironmentSecretLeases((IReadOnlyList<IDisposable>)state!);
+            },
+            leases,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     internal static void PopulateMcpConfigReaderEnvironment(IDictionary<string, string?> target)
@@ -712,23 +917,24 @@ public sealed class CodexProcessHost : ICodexProcessHost
         => string.Equals(Path.GetExtension(path), ".cmd", StringComparison.OrdinalIgnoreCase)
             || string.Equals(Path.GetExtension(path), ".bat", StringComparison.OrdinalIgnoreCase);
 
-    private async Task ReadStandardErrorAsync(Process source, CancellationToken cancellationToken)
+    private async Task ReadStandardErrorAsync(Process source)
     {
-        try
+        while (true)
         {
-            while (!source.HasExited && !cancellationToken.IsCancellationRequested)
+            string? line = await source.StandardError.ReadLineAsync(CancellationToken.None).ConfigureAwait(false);
+            if (line is null)
             {
-                string? line = await source.StandardError.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-                if (line is null)
-                {
-                    break;
-                }
+                break;
+            }
 
+            try
+            {
                 StandardErrorReceived?.Invoke(this, redactor.Redact(line));
             }
-        }
-        catch (OperationCanceledException)
-        {
+            catch
+            {
+                // Keep draining output even if an observer fails, so secrets remain protected.
+            }
         }
     }
 

@@ -9,10 +9,15 @@
 3. Forward only existing values referenced by enabled MCP entries (`bearer_token_env_var`, `env_http_headers`, local `env_vars`, and HTTP header-helper references), alongside the existing system environment allowlist. Keep the bounded name checks and runtime-injection exclusions.
 4. Retain `CODEX_VS_MCP_ENV_ALLOWLIST` only as an evaluation override that replaces config-derived references when present, including an empty override.
 5. Update the English and Japanese diagnostic guidance and retain the English-only issue form with required environment versions, the diagnostic-manual link, and an optional recommendation to attach metadata-only logs as an artifact.
+6. Include the Windows system config in candidate discovery, resolve relative CODEX_HOME against the App Server working directory, and enumerate top-level inline MCP server tables in addition to table headers and dotted assignments.
+7. Apply one caller-visible six-second deadline to filesystem discovery and CLI queries. Isolate potentially blocking synchronous filesystem work so it cannot hold local App Server startup past the deadline. Treat process-tree termination failures as incomplete queries while preserving caller cancellation and successful references.
+8. Register exact forwarded MCP values with the secret redactor before process launch and retain leases until the process exits and stderr is drained. Apply the same fixed MCP notification classifier to JSONL and WebSocket transports. If an older CLI redacts a header-helper command without exposing its environment-variable references, mark resolution incomplete and leave unknown values to the evaluation override.
 
 ## Acceptance and verification
 
 - The App Server receives only system variables and present values named by effective Codex MCP config or the explicit evaluation override.
 - Config discovery and query output, raw errors, MCP identity, and secret values are never written to diagnostics.
 - MCP-only event filtering and the optional ZIP attachment guidance remain documented.
-- Build the Release solution with zero warnings and errors. Do not run tests as part of this task.
+- Redacted header-helper dependencies and filesystem or query timeouts produce an incomplete snapshot while preserving references resolved successfully.
+- Opaque forwarded MCP values are redacted from stderr, and both transports record the same fixed MCP notification stages.
+- Build the Release solution with zero warnings and errors. Run targeted Release Core tests for the changed paths.

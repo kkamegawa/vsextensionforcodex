@@ -388,7 +388,7 @@ public sealed class JsonLineRpcConnection : IJsonRpcConnection
         }
     }
 
-    private static string GetNotificationDiagnosticStage(JsonRpcMessage message)
+    internal static string GetNotificationDiagnosticStage(JsonRpcMessage message)
     {
         if (message.Params is not JsonElement parameters || parameters.ValueKind != JsonValueKind.Object)
         {

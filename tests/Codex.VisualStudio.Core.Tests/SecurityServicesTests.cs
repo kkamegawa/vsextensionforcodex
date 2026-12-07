@@ -74,6 +74,21 @@ public sealed class SecurityServicesTests
     }
 
     [TestMethod]
+    public void SecretRedactor_RedactsShortRegisteredValuesOnlyAtTokenBoundaries()
+    {
+        var redactor = new SecretRedactor();
+        using IDisposable oneLease = redactor.RegisterSecret("1");
+        using IDisposable trueLease = redactor.RegisterSecret("true");
+        const string input = "setting=1; flag=true; phrase=trueish; id=abc1; status=401; version=1.2.3";
+
+        string result = redactor.Redact(input);
+
+        Assert.AreEqual(
+            "setting=[REDACTED]; flag=[REDACTED]; phrase=trueish; id=abc1; status=401; version=1.2.3",
+            result);
+    }
+
+    [TestMethod]
     public void PathAccessPolicy_NormalizesCaseAndParentSegments()
     {
         string root = Path.Combine(Path.GetTempPath(), "CodexVsTests", "Workspace");

@@ -443,7 +443,10 @@ public sealed class WebSocketJsonRpcConnection : IJsonRpcConnection, IInboundAct
                 {
                     if (rpcMessage.IsNotification && rpcMessage.Method is string notificationMethod)
                     {
-                        eventDiagnostics?.RecordNotification(notificationMethod, "inbound", "notification_received");
+                        eventDiagnostics?.RecordNotification(
+                            notificationMethod,
+                            "inbound",
+                            JsonLineRpcConnection.GetNotificationDiagnosticStage(rpcMessage));
                     }
 
                     await inbound.Writer.WriteAsync(rpcMessage, cancellationToken).ConfigureAwait(false);
