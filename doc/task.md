@@ -12,6 +12,11 @@ Implementation handoff: [English](codex-cli-0-174-implementation.md) / [日本�
 - [x] Manifest validation, all ten stable/experimental used-method surfaces from 0.170.0 through 0.174.0, and six expected-difference schema comparisons passed.
 - [ ] Bedrock and Enterprise live evaluation is waived and runtime behavior remains unverified. Windows-to-Linux live acceptance, minimum/compatibility CLI smoke runs, packaged CLI extraction/smoke run, first-use MCP timing, and Visual Studio Experimental Instance screenshots remain outstanding; see Issue #363. Keep the parent and acceptance issue open.
 
+- [x] Merged current `main` (`6756fdd`) into the feature branch, resolving the `CodexProcessHost.cs` conflict while preserving managed OAuth and main-branch lifecycle/diagnostic changes.
+- [x] PR CI run 47845814027 failed at `Find VSIX`: the source Worker contract was v31 while `Test-VsixContents.ps1` still required v30. Updated the verifier to require v31; the local Release VSIX verifier passed.
+- [x] Pushed the verifier correction in commit `84ce06a`. CI run 47923616036 passed all 19 check runs, including Release build, Core/UI suites, schema/version checks, VSIX validation, and latest app-server smoke.
+- [x] Updated Issue #357 Status to In progress and recorded current PR/CI progress. All six acceptance work items remain open pending integrated acceptance under #363.
+
 ## 2026-12-04 Visual Studio 18.12 Stable VSIX installation
 
 Related platform support work is tracked in [Issue #269](https://github.com/kkamegawa/vsextensionforcodex/issues/269).
