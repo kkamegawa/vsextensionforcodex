@@ -1373,3 +1373,35 @@ Tracking: Issue #379. Approved plan: `vs-event-diagnostics` (English and Japanes
 - [x] Added OAuth readiness regressions: a successful provider-scoped `required=false` read allows `thread/delete`; a failed status read blocks the mutation before dispatch.
 - [x] The Release Core test suite passed: 876 passed, 5 environment-dependent symbolic-link tests skipped, 0 failures.
 - [x] The Release solution build completed with 0 warnings and 0 errors.
+
+### 2026-12-07: MCP authentication diagnostics and environment forwarding (Issue #381)
+
+Tracking: [Issue #381](https://github.com/kkamegawa/vsextensionforcodex/issues/381).
+
+- [x] Resolve environment-variable references from enabled MCP entries in Codex `config.toml` before local App Server startup. Candidate names are discovered from the Codex home and project config files; `codex mcp get --json` resolves each effective entry using the same executable, Codex home, and working directory. The query output and its stderr are not logged. Only present values referenced by `bearer_token_env_var`, `env_http_headers`, local `env_vars`, or HTTP header helpers are forwarded; remote-only references are skipped.
+- [x] Retained `CODEX_VS_MCP_ENV_ALLOWLIST` only as an evaluation override. When present, it replaces config-derived references; an empty value forwards no custom MCP variables. Arbitrary inherited variables remain filtered, and runtime-injection variables and extension control variables are rejected.
+- [x] Extended filtered event diagnostics with fixed MCP startup and OAuth status stages, including a numeric HTTP status when available. Server names and IDs, request payloads, URLs, headers, environment-variable names and values, and raw error text are excluded.
+- [x] Documented MCP-only event filters, config-derived references, the evaluation override, and the dedicated least-privilege token expectation in the English and Japanese README.
+- [x] Added an English-only bug report form that captures OS, Visual Studio, extension, and Codex CLI versions; it links to the diagnostic manual and recommends optionally attaching metadata-only event logs as a ZIP.
+- [x] Added accepted [ADR-025](adr/ADR-025-mcp-environment-references.md) and bilingual implementation plans for config-derived MCP references.
+- [x] Claude reviewed the implementation and English-only issue form. Applied its actionable feedback on HTTP error formats, config resolution, environment controls, and optional ZIP attachment instructions.
+- [x] Claude's follow-up review found a .cmd quoting risk, bounded startup delay, an undisposed semaphore, and a Japanese CODEX_HOME wording mismatch. Preserved cmd.exe's raw /c command-line quoting, disposed the semaphore, documented the six-second maximum lookup delay, and corrected the Japanese README.
+- [x] Claude's split code/documentation review found gaps for loader/TLS/Git-control variables, dotted keys under [mcp_servers], percent characters in .cmd paths, FAQ heading structure, and the CLI version example. Added exact environment-variable exclusions, recognized root-table dotted keys, skipped unsafe percent-containing script paths, restored the FAQ question/anchor pattern, and aligned the template example with CLI 0.171.0.
+- [x] Claude's final split review found no actionable findings in the implementation, bilingual documentation, or English-only issue form.
+- [x] The Release solution build completed with 0 warnings and 0 errors. Tests were not run.
+- [x] Published the approved bilingual plan and updated both Wiki Home indexes. [English page](https://github.com/kkamegawa/vsextensionforcodex/wiki/mcp-authentication-diagnostics) and [Japanese page](https://github.com/kkamegawa/vsextensionforcodex/wiki/mcp-authentication-diagnostics_ja) are live.
+- [x] Manually validated public routes, both Home tables, paired dates, and plan dates in PowerShell. The skill's Python validator could not run because Python was unavailable and interpreter download was blocked.
+
+### 2026-12-07: MCP environment regression-test follow-up
+
+- [x] Added deterministic Core tests for MCP config candidate discovery, environment-reference extraction, incomplete reads, config-derived forwarding, evaluation overrides, and unsafe-name rejection.
+- [x] Ran targeted Release Core tests for `McpEnvironmentVariableConfigReaderTests` and `CodexProcessHostTests`: 27 passed, 0 failed, 0 skipped. The Release solution build completed with 0 warnings and 0 errors.
+- [x] Full Claude review found two low-severity issues with loader-name filtering and multiline config scanning. Narrowed the loader exclusions, tracked multiline values, and added regression coverage. Claude's final review found no actionable findings; its conditional comment-parsing note was verified against `FindUnquotedEquals`.
+
+### 2026-12-07: PR #382 Copilot review follow-up
+
+- [x] Addressed the actionable Copilot review feedback for MCP config discovery, effective environment-reference extraction, bounded subprocess cleanup, UTF-8 query output, WebSocket diagnostic stages, and safe handling of short server names and secret values.
+- [x] Serialized local and remote process start/stop ownership, retained secret-redaction leases through stderr completion, and made disposal terminal so a queued start cannot recreate a process after disposal.
+- [x] Added regression tests for config discovery deadlines and contention, partial references, inline MCP tables, supported server-name punctuation, UTF-8 query output, short-secret boundaries, output-lease lifetime, disposal, and WebSocket stage classification.
+- [x] Claude's final review found no actionable issues. The Visual Studio extension lifecycle follow-up review also found no remaining disposal race.
+- [x] The final Release solution build completed with 0 warnings and 0 errors. The full Release Core suite passed 903 tests, skipped 5 environment-dependent symbolic-link tests, and had 0 failures.

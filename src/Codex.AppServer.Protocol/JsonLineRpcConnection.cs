@@ -8,6 +8,16 @@ namespace Codex.AppServer.Protocol;
 
 public sealed class JsonLineRpcConnection : IJsonRpcConnection
 {
+    private static readonly string[] HttpStatusMarkers =
+    [
+        "HTTP status client error",
+        "HTTP status server error",
+        "HTTP status code",
+        "HTTP status",
+        "HTTP error",
+        "HTTP",
+    ];
+
     public const int DefaultMaxLineBytes = 16 * 1024 * 1024;
 
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
@@ -327,7 +337,10 @@ public sealed class JsonLineRpcConnection : IJsonRpcConnection
             {
                 if (message.IsNotification && message.Method is string notificationMethod)
                 {
-                    eventDiagnostics?.RecordNotification(notificationMethod, "inbound", "notification_received");
+                    eventDiagnostics?.RecordNotification(
+                        notificationMethod,
+                        "inbound",
+                        GetNotificationDiagnosticStage(message));
                 }
 
                 await inbound.Writer.WriteAsync(message, cancellationToken).ConfigureAwait(false);
@@ -373,6 +386,130 @@ public sealed class JsonLineRpcConnection : IJsonRpcConnection
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
         }
+    }
+
+    internal static string GetNotificationDiagnosticStage(JsonRpcMessage message)
+    {
+        if (message.Params is not JsonElement parameters || parameters.ValueKind != JsonValueKind.Object)
+        {
+            return "notification_received";
+        }
+
+        return message.Method switch
+        {
+            "mcpServer/startupStatus/updated" => GetMcpStartupDiagnosticStage(parameters),
+            "mcpServer/oauthLogin/completed" => GetMcpOAuthDiagnosticStage(parameters),
+            _ => "notification_received",
+        };
+    }
+
+    private static string GetMcpStartupDiagnosticStage(JsonElement parameters)
+    {
+        string? status = GetStringProperty(parameters, "status");
+        return status switch
+        {
+            "starting" => "startup_starting",
+            "ready" => "startup_ready",
+            "cancelled" => "startup_cancelled",
+            "failed" => GetMcpStartupFailureDiagnosticStage(parameters),
+            _ => "notification_received",
+        };
+    }
+
+    private static string GetMcpStartupFailureDiagnosticStage(JsonElement parameters)
+    {
+        if (string.Equals(GetStringProperty(parameters, "failureReason"), "reauthenticationRequired", StringComparison.Ordinal))
+        {
+            return "startup_reauthentication_required";
+        }
+
+        string? error = GetStringProperty(parameters, "error");
+        return TryGetHttpStatusCode(error, out int statusCode)
+            ? $"startup_http_{statusCode}"
+            : "startup_failed";
+    }
+
+    private static string GetMcpOAuthDiagnosticStage(JsonElement parameters)
+    {
+        if (parameters.TryGetProperty("success", out JsonElement success) && success.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            return success.GetBoolean() ? "oauth_login_succeeded" : "oauth_login_failed";
+        }
+
+        return "notification_received";
+    }
+
+    private static string? GetStringProperty(JsonElement value, string propertyName)
+        => value.TryGetProperty(propertyName, out JsonElement property) && property.ValueKind == JsonValueKind.String
+            ? property.GetString()
+            : null;
+
+    private static bool TryGetHttpStatusCode(string? error, out int statusCode)
+    {
+        statusCode = 0;
+        if (string.IsNullOrEmpty(error) || error.Length > 8192)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> errorText = error.AsSpan();
+        foreach (string marker in HttpStatusMarkers)
+        {
+            for (int index = 0; index <= errorText.Length - marker.Length; index++)
+            {
+                if (index > 0 && (char.IsAsciiLetterOrDigit(errorText[index - 1]) || errorText[index - 1] == '_'))
+                {
+                    continue;
+                }
+
+                if (!errorText[index..].StartsWith(marker, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                int codeStart = index + marker.Length;
+                if (marker == "HTTP" && codeStart < errorText.Length && errorText[codeStart] == '/')
+                {
+                    while (codeStart < errorText.Length && !char.IsWhiteSpace(errorText[codeStart]))
+                    {
+                        codeStart++;
+                    }
+                }
+
+                while (codeStart < errorText.Length
+                    && (char.IsWhiteSpace(errorText[codeStart]) || errorText[codeStart] is ':' or '=' or '('))
+                {
+                    codeStart++;
+                }
+
+                if (codeStart + 3 > errorText.Length
+                    || !char.IsAsciiDigit(errorText[codeStart])
+                    || !char.IsAsciiDigit(errorText[codeStart + 1])
+                    || !char.IsAsciiDigit(errorText[codeStart + 2])
+                    || (codeStart + 3 < errorText.Length
+                        && (char.IsAsciiLetterOrDigit(errorText[codeStart + 3])
+                            || errorText[codeStart + 3] == '_'
+                            || (errorText[codeStart + 3] == '.'
+                                && codeStart + 4 < errorText.Length
+                                && char.IsAsciiDigit(errorText[codeStart + 4])))))
+                {
+                    continue;
+                }
+
+                int candidate = (errorText[codeStart] - '0') * 100
+                    + (errorText[codeStart + 1] - '0') * 10
+                    + errorText[codeStart + 2] - '0';
+                if (candidate is < 100 or > 599)
+                {
+                    continue;
+                }
+
+                statusCode = candidate;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static async Task InvokeNotificationHandlersAsync(

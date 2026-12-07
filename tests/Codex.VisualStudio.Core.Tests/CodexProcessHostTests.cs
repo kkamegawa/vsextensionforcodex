@@ -42,6 +42,26 @@ public sealed class CodexProcessHostTests
     }
 
     [TestMethod]
+    public async Task DisposeAsyncPreventsSubsequentLocalAndRemoteStarts()
+    {
+        await using var host = new CodexProcessHost(new SecretRedactor());
+        await host.DisposeAsync();
+        await host.DisposeAsync();
+
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+            () => host.StartAsync(
+                Path.Combine(Path.GetTempPath(), "missing-codex.exe"),
+                Path.GetTempPath(),
+                WindowsSandboxBackendPreference.FollowCodexConfig,
+                CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+            () => host.StartRemoteAsync(new RemoteConnectionRequest(string.Empty, string.Empty), CancellationToken.None));
+
+        Assert.IsNull(host.ProcessId);
+        Assert.IsNull(host.Connection);
+    }
+
+    [TestMethod]
     public void PopulateChildEnvironmentForwardsProxyVariables()
     {
         const string proxyName = "HTTPS_PROXY";
@@ -60,6 +80,82 @@ public sealed class CodexProcessHostTests
         {
             Environment.SetEnvironmentVariable(proxyName, original);
         }
+    }
+
+    [TestMethod]
+    public async Task ForwardedMcpValuesStayRedactedUntilProcessOutputCompletes()
+    {
+        const string secretName = "MCP_UNIT_TEST_REGISTERED_CREDENTIAL";
+        const string unrelatedName = "MCP_UNIT_TEST_UNRELATED_CREDENTIAL";
+        string secretValue = $"opaque-mcp-credential-{Guid.NewGuid():N}";
+        string unrelatedValue = $"unrelated-{Guid.NewGuid():N}";
+        string? originalSecret = Environment.GetEnvironmentVariable(secretName);
+        string? originalUnrelated = Environment.GetEnvironmentVariable(unrelatedName);
+        var redactor = new SecretRedactor();
+        var forwardedValues = new List<string>();
+        var target = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            Environment.SetEnvironmentVariable(secretName, secretValue);
+            Environment.SetEnvironmentVariable(unrelatedName, unrelatedValue);
+            CodexProcessHost.PopulateChildEnvironment(
+                target,
+                evaluationOverride: secretName,
+                forwardedSecretValues: forwardedValues);
+            Assert.AreEqual(secretValue, target[secretName]);
+            CollectionAssert.AreEqual(new[] { secretValue }, forwardedValues);
+
+            IReadOnlyList<IDisposable> leases = CodexProcessHost.RegisterMcpEnvironmentSecrets(redactor, forwardedValues);
+            var outputDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task releaseTask = CodexProcessHost.ReleaseMcpEnvironmentSecretLeasesWhenOutputCompletes(outputDrained.Task, leases);
+            Assert.AreEqual("stderr=[REDACTED]", redactor.Redact($"stderr={secretValue}"));
+            Assert.AreEqual(unrelatedValue, redactor.Redact(unrelatedValue));
+
+            outputDrained.TrySetResult();
+            await releaseTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.AreEqual(secretValue, redactor.Redact(secretValue), "Disposing the leases stops exact-value redaction.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(secretName, originalSecret);
+            Environment.SetEnvironmentVariable(unrelatedName, originalUnrelated);
+        }
+    }
+
+    [TestMethod]
+    public void QueryStartInfoUsesUtf8ForCodexJsonOutput()
+    {
+        string executable = Environment.ProcessPath
+            ?? throw new InvalidOperationException("The test process path is unavailable.");
+
+        ProcessStartInfo startInfo = McpEnvironmentVariableConfigReader.CreateQueryStartInfo(
+            executable,
+            Path.GetTempPath(),
+            "server");
+
+        Assert.AreEqual(System.Text.Encoding.UTF8.WebName, startInfo.StandardOutputEncoding?.WebName);
+    }
+
+    [TestMethod]
+    public void QueryProcessCleanupTreatsAggregateKillFailureAsAnIncompleteQuery()
+    {
+        bool killed = McpEnvironmentVariableConfigReader.TryKillQueryProcess(
+            static () => throw new AggregateException(new InvalidOperationException("The process tree could not be terminated.")));
+
+        Assert.IsFalse(killed);
+    }
+
+    [TestMethod]
+    public void QueryStartInfoPassesCodexSupportedServerPunctuationAsOneArgument()
+    {
+        ProcessStartInfo startInfo = McpEnvironmentVariableConfigReader.CreateQueryStartInfo(
+            @"C:\tools\codex.cmd",
+            Path.GetTempPath(),
+            "corp:ops@gateway/path");
+
+        StringAssert.Contains(startInfo.Arguments, " -- corp:ops@gateway/path\"");
     }
 
     [TestMethod]
@@ -103,6 +199,146 @@ public sealed class CodexProcessHostTests
         finally
         {
             Environment.SetEnvironmentVariable(secretName, original);
+        }
+    }
+
+    [TestMethod]
+    public void PopulateChildEnvironmentForwardsOnlyConfiguredMcpVariables()
+    {
+        const string configuredName = "MCP_UNIT_TEST_CONFIGURED_TOKEN";
+        const string unrelatedName = "MCP_UNIT_TEST_UNRELATED_SECRET";
+        string? originalConfiguredValue = Environment.GetEnvironmentVariable(configuredName);
+        string? originalUnrelatedValue = Environment.GetEnvironmentVariable(unrelatedName);
+        try
+        {
+            Environment.SetEnvironmentVariable(configuredName, "configured-test-value");
+            Environment.SetEnvironmentVariable(unrelatedName, "unrelated-test-value");
+            var target = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                [unrelatedName] = "stale-value",
+            };
+
+            McpEnvironmentVariableForwardingStatus status = CodexProcessHost.PopulateChildEnvironment(
+                target,
+                configSnapshot: new McpEnvironmentVariableConfigSnapshot([configuredName], IsComplete: true));
+
+            Assert.AreEqual(McpEnvironmentVariableForwardingStatus.AllValuesForwarded, status);
+            Assert.AreEqual("configured-test-value", target[configuredName]);
+            Assert.IsFalse(target.ContainsKey(unrelatedName), "Unreferenced secrets must not be forwarded.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(configuredName, originalConfiguredValue);
+            Environment.SetEnvironmentVariable(unrelatedName, originalUnrelatedValue);
+        }
+    }
+
+    [TestMethod]
+    public void PopulateChildEnvironmentAllowsLdSdkKeyButRejectsLoaderInjectionName()
+    {
+        const string allowedName = "LD_SDK_KEY";
+        const string unsafeName = "LD_PRELOAD";
+        string? originalAllowedValue = Environment.GetEnvironmentVariable(allowedName);
+        string? originalUnsafeValue = Environment.GetEnvironmentVariable(unsafeName);
+        try
+        {
+            Environment.SetEnvironmentVariable(allowedName, "launchdarkly-test-key");
+            Environment.SetEnvironmentVariable(unsafeName, "loader-test-value");
+            var target = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+            McpEnvironmentVariableForwardingStatus status = CodexProcessHost.PopulateChildEnvironment(
+                target,
+                configSnapshot: new McpEnvironmentVariableConfigSnapshot([allowedName, unsafeName], IsComplete: true));
+
+            Assert.AreEqual(McpEnvironmentVariableForwardingStatus.SomeNamesRejectedAllValuesForwarded, status);
+            Assert.AreEqual("launchdarkly-test-key", target[allowedName]);
+            Assert.IsFalse(target.ContainsKey(unsafeName), "Loader injection variables must remain blocked.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(allowedName, originalAllowedValue);
+            Environment.SetEnvironmentVariable(unsafeName, originalUnsafeValue);
+        }
+    }
+
+    [TestMethod]
+    public void PopulateChildEnvironmentReportsIncompleteConfigAfterForwardingKnownReferences()
+    {
+        const string configuredName = "MCP_UNIT_TEST_KNOWN_TOKEN_FROM_INCOMPLETE_CONFIG";
+        string? originalValue = Environment.GetEnvironmentVariable(configuredName);
+        try
+        {
+            Environment.SetEnvironmentVariable(configuredName, "known-configured-value");
+            var target = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+            McpEnvironmentVariableForwardingStatus status = CodexProcessHost.PopulateChildEnvironment(
+                target,
+                configSnapshot: new McpEnvironmentVariableConfigSnapshot([configuredName], IsComplete: false));
+
+            Assert.AreEqual(McpEnvironmentVariableForwardingStatus.ConfigReadIncomplete, status);
+            Assert.AreEqual("known-configured-value", target[configuredName]);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(configuredName, originalValue);
+        }
+    }
+
+    [TestMethod]
+    public void PopulateChildEnvironmentEvaluationOverrideReplacesConfigAndRejectsUnsafeNames()
+    {
+        const string configOnlyName = "MCP_UNIT_TEST_CONFIG_ONLY";
+        const string evaluationName = "MCP_UNIT_TEST_EVALUATION_ONLY";
+        const string unsafeName = "NODE_OPTIONS";
+        string? originalConfigValue = Environment.GetEnvironmentVariable(configOnlyName);
+        string? originalEvaluationValue = Environment.GetEnvironmentVariable(evaluationName);
+        string? originalUnsafeValue = Environment.GetEnvironmentVariable(unsafeName);
+        try
+        {
+            Environment.SetEnvironmentVariable(configOnlyName, "config-only-value");
+            Environment.SetEnvironmentVariable(evaluationName, "evaluation-only-value");
+            Environment.SetEnvironmentVariable(unsafeName, "--max-old-space-size=2048");
+            var target = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+            McpEnvironmentVariableForwardingStatus status = CodexProcessHost.PopulateChildEnvironment(
+                target,
+                evaluationOverride: $"{evaluationName},{unsafeName}",
+                configSnapshot: new McpEnvironmentVariableConfigSnapshot([configOnlyName], IsComplete: true));
+
+            Assert.AreEqual(McpEnvironmentVariableForwardingStatus.SomeNamesRejectedAllValuesForwarded, status);
+            Assert.AreEqual("evaluation-only-value", target[evaluationName]);
+            Assert.IsFalse(target.ContainsKey(configOnlyName), "Evaluation overrides replace config-derived names.");
+            Assert.IsFalse(target.ContainsKey(unsafeName), "Runtime injection variables must be rejected.");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(configOnlyName, originalConfigValue);
+            Environment.SetEnvironmentVariable(evaluationName, originalEvaluationValue);
+            Environment.SetEnvironmentVariable(unsafeName, originalUnsafeValue);
+        }
+    }
+
+    [TestMethod]
+    public void PopulateChildEnvironmentEmptyEvaluationOverrideDoesNotUseConfigReferences()
+    {
+        const string configOnlyName = "MCP_UNIT_TEST_EMPTY_OVERRIDE_CONFIG_ONLY";
+        string? originalValue = Environment.GetEnvironmentVariable(configOnlyName);
+        try
+        {
+            Environment.SetEnvironmentVariable(configOnlyName, "config-only-value");
+            var target = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+
+            McpEnvironmentVariableForwardingStatus status = CodexProcessHost.PopulateChildEnvironment(
+                target,
+                evaluationOverride: string.Empty,
+                configSnapshot: new McpEnvironmentVariableConfigSnapshot([configOnlyName], IsComplete: true));
+
+            Assert.AreEqual(McpEnvironmentVariableForwardingStatus.EmptyEvaluationOverride, status);
+            Assert.IsFalse(target.ContainsKey(configOnlyName));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(configOnlyName, originalValue);
         }
     }
 

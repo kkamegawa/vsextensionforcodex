@@ -59,6 +59,101 @@ public sealed record RemoteStartupLimits(
 
 public sealed class CodexProcessHost : ICodexProcessHost
 {
+    // This explicit opt-in keeps MCP auth variables separate from arbitrary inherited secrets.
+    internal const string McpEnvironmentVariableAllowListName = "CODEX_VS_MCP_ENV_ALLOWLIST";
+
+    private const int MaximumMcpEnvironmentVariableAllowListLength = 2048;
+    private const int MaximumMcpEnvironmentVariableCount = 32;
+    private const int MaximumMcpEnvironmentVariableNameLength = 128;
+    // These names can inject code or change the runtime used by App Server or its children.
+    private static readonly HashSet<string> BlockedMcpEnvironmentVariableNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "BASH_ENV",
+        "COMSPEC",
+        "CODEX_HOME",
+        "CODEX_VS_DIAGNOSTICS",
+        "CODEX_VS_MCP_ENV_ALLOWLIST",
+        "DOTNET_ADDITIONAL_DEPS",
+        "DOTNET_ROOT",
+        "DOTNET_SHARED_STORE",
+        "DOTNET_STARTUP_HOOKS",
+        "CORECLR_ENABLE_PROFILING",
+        "CORECLR_PROFILER",
+        "CORECLR_PROFILER_PATH",
+        "COR_ENABLE_PROFILING",
+        "COR_PROFILER",
+        "COR_PROFILER_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_FALLBACK_FRAMEWORK_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "ENV",
+        "EDITOR",
+        "CARGO_HOME",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CURL_CA_BUNDLE",
+        "GOFLAGS",
+        "GOPATH",
+        "GOROOT",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_ASKPASS",
+        "GIT_EXEC_PATH",
+        "GIT_PROXY_COMMAND",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_TEMPLATE_DIR",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GRADLE_OPTS",
+        "MAVEN_OPTS",
+        "OPENSSL_CONF",
+        "OPENSSL_MODULES",
+        "PHPRC",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "LD_AUDIT",
+        "LD_DEBUG",
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+        "NPM_CONFIG_SCRIPT_SHELL",
+        "NPM_CONFIG_PREFIX",
+        "PATHEXT",
+        "PAGER",
+        "PERL5OPT",
+        "PSModulePath",
+        "PYTHONHOME",
+        "PYTHONUSERBASE",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "RUBYLIB",
+        "RUBYOPT",
+        "RUSTC_BOOTSTRAP",
+        "RUSTC_WRAPPER",
+        "RUSTFLAGS",
+        "SSLKEYLOGFILE",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "SSH_ASKPASS",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "_JAVA_OPTIONS",
+    };
+    private static readonly string[] BlockedMcpEnvironmentVariablePrefixes =
+    [
+        "GIT_CONFIG_KEY_",
+        "GIT_CONFIG_VALUE_",
+        "DYLD_FALLBACK_",
+    ];
+
     private static readonly string[] EnvironmentAllowList =
     [
         "PATH",
@@ -109,8 +204,12 @@ public sealed class CodexProcessHost : ICodexProcessHost
     private readonly EventDiagnosticsWriter? eventDiagnostics;
     private readonly BearerTokenFileReader tokenReader;
     private readonly RemoteStartupLimits limits;
+    private readonly SemaphoreSlim processLifecycleGate = new(1, 1);
+    private readonly List<IDisposable> mcpEnvironmentSecretLeases = [];
     private Process? process;
+    private Task? standardErrorReadTask;
     private int? processId;
+    private bool isDisposed;
 
     // Owned per remote connection: the redaction lease for the token that authenticated it and,
     // for exact localhost, the pinned invoker. Both are released only after the connection (its
@@ -147,12 +246,44 @@ public sealed class CodexProcessHost : ICodexProcessHost
         WindowsSandboxBackendPreference sandboxBackend,
         CancellationToken cancellationToken)
     {
-        await StopAsync(cancellationToken).ConfigureAwait(false);
+        await processLifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            await StartCoreAsync(codexPath, workingDirectory, sandboxBackend, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            processLifecycleGate.Release();
+        }
+    }
+
+    private async Task StartCoreAsync(
+        string codexPath,
+        string workingDirectory,
+        WindowsSandboxBackendPreference sandboxBackend,
+        CancellationToken cancellationToken)
+    {
+        await StopCoreAsync(cancellationToken).ConfigureAwait(false);
         CredentialFingerprint = null;
         string resolvedCodexPath = CodexExecutableResolver.Resolve(codexPath);
 
         ProcessStartInfo startInfo = CreateStartInfo(resolvedCodexPath, workingDirectory, sandboxBackend);
-        PopulateChildEnvironment(startInfo.Environment);
+        var forwardedSecretValues = new List<string>();
+        string? evaluationOverride = Environment.GetEnvironmentVariable(McpEnvironmentVariableAllowListName);
+        McpEnvironmentVariableConfigSnapshot configSnapshot = evaluationOverride is null
+            ? await McpEnvironmentVariableConfigReader.ReadAsync(
+                resolvedCodexPath,
+                startInfo.WorkingDirectory,
+                cancellationToken).ConfigureAwait(false)
+            : new McpEnvironmentVariableConfigSnapshot([], IsComplete: true);
+        McpEnvironmentVariableForwardingStatus forwardingStatus = PopulateChildEnvironment(
+            startInfo.Environment,
+            evaluationOverride,
+            configSnapshot,
+            forwardedSecretValues);
+        mcpEnvironmentSecretLeases.AddRange(RegisterMcpEnvironmentSecrets(redactor, forwardedSecretValues));
+        eventDiagnostics?.Write("mcpServer/environment", GetMcpEnvironmentDiagnosticStage(forwardingStatus), "local");
 
         var startedProcess = new Process { StartInfo = startInfo };
         WorkerDiagnostics.Write($"codex app-server process start requested sandboxBackend={sandboxBackend}");
@@ -166,6 +297,7 @@ public sealed class CodexProcessHost : ICodexProcessHost
         catch (Exception ex)
         {
             startedProcess.Dispose();
+            ReleaseMcpEnvironmentSecretLeases();
             WorkerDiagnostics.Write("codex app-server process start failed", ex);
             throw;
         }
@@ -176,18 +308,49 @@ public sealed class CodexProcessHost : ICodexProcessHost
         startedProcess.EnableRaisingEvents = true;
         startedProcess.Exited += OnExited;
         WorkerDiagnostics.Write($"codex app-server process started pid={processId}");
-        _ = Task.Run(() => ReadStandardErrorAsync(startedProcess, cancellationToken), CancellationToken.None);
+        standardErrorReadTask = Task.Run(() => ReadStandardErrorAsync(startedProcess), CancellationToken.None);
         Connection = new JsonLineRpcConnection(
             startedProcess.StandardOutput.BaseStream,
             startedProcess.StandardInput.BaseStream,
             eventDiagnostics: eventDiagnostics);
-        await Connection.StartAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await Connection.StartAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            try
+            {
+                await StopCoreAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception cleanupException)
+            {
+                WorkerDiagnostics.Write("codex app-server failed-start cleanup failed", cleanupException);
+            }
+
+            throw;
+        }
+
         eventDiagnostics?.Write("appserver/connection", "local_transport_started", "local");
     }
 
     public async Task StartRemoteAsync(RemoteConnectionRequest request, CancellationToken cancellationToken)
     {
-        await StopAsync(cancellationToken).ConfigureAwait(false);
+        await processLifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            await StartRemoteCoreAsync(request, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            processLifecycleGate.Release();
+        }
+    }
+
+    private async Task StartRemoteCoreAsync(RemoteConnectionRequest request, CancellationToken cancellationToken)
+    {
+        await StopCoreAsync(cancellationToken).ConfigureAwait(false);
         WorkerNetworking network = networking
             ?? throw new InvalidOperationException("Remote connections require the Worker networking factory.");
 
@@ -313,6 +476,19 @@ public sealed class CodexProcessHost : ICodexProcessHost
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        await processLifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await StopCoreAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            processLifecycleGate.Release();
+        }
+    }
+
+    private async Task StopCoreAsync(CancellationToken cancellationToken)
+    {
         if (Connection is not null)
         {
             eventDiagnostics?.Write("appserver/connection", "close_requested", "local");
@@ -327,17 +503,26 @@ public sealed class CodexProcessHost : ICodexProcessHost
         CredentialFingerprint = null;
 
         Process? current = process;
-        process = null;
-        processId = null;
         if (current is null)
         {
+            ReleaseMcpEnvironmentSecretLeases();
             return;
         }
 
         current.Exited -= OnExited;
         if (!current.HasExited)
         {
-            current.StandardInput.Close();
+            try
+            {
+                current.StandardInput.Close();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
             try
@@ -346,23 +531,88 @@ public sealed class CodexProcessHost : ICodexProcessHost
             }
             catch (OperationCanceledException)
             {
-                current.Kill(entireProcessTree: true);
+                if (!current.HasExited)
+                {
+                    current.Kill(entireProcessTree: true);
+                }
+
+                using var exitTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try
+                {
+                    await current.WaitForExitAsync(exitTimeout.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw new TimeoutException("The Codex process did not exit after it was terminated.");
+                }
             }
         }
 
+        Task? stderrTask = standardErrorReadTask;
+        bool stderrDrained = true;
+        if (stderrTask is not null)
+        {
+            try
+            {
+                await stderrTask.WaitAsync(TimeSpan.FromSeconds(3), CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                stderrDrained = false;
+            }
+            catch (Exception)
+            {
+                // A completed reader has stopped handling output, even if its stream failed.
+            }
+
+            standardErrorReadTask = null;
+        }
+
         current.Dispose();
+        process = null;
+        processId = null;
+        List<IDisposable> leases = TakeMcpEnvironmentSecretLeases();
+        if (stderrTask is not null && !stderrDrained)
+        {
+            _ = ReleaseMcpEnvironmentSecretLeasesWhenOutputCompletes(stderrTask, leases);
+        }
+        else
+        {
+            DisposeMcpEnvironmentSecretLeases(leases);
+        }
     }
 
     public async ValueTask DisposeAsync()
     {
-        await StopAsync(CancellationToken.None).ConfigureAwait(false);
+        await processLifecycleGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            isDisposed = true;
+            await StopCoreAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        finally
+        {
+            processLifecycleGate.Release();
+        }
     }
+
+    private void ThrowIfDisposed()
+        => ObjectDisposedException.ThrowIf(isDisposed, this);
 
     // Rebuilds the child environment from a curated allow-list rather than
     // inheriting the full parent environment, so secrets are not leaked into
     // codex while still forwarding the proxy, TLS, and system variables it needs.
-    internal static void PopulateChildEnvironment(IDictionary<string, string?> target)
+    internal static McpEnvironmentVariableForwardingStatus PopulateChildEnvironment(
+        IDictionary<string, string?> target,
+        string? evaluationOverride = null,
+        McpEnvironmentVariableConfigSnapshot? configSnapshot = null,
+        ICollection<string>? forwardedSecretValues = null)
     {
+        ArgumentNullException.ThrowIfNull(target);
         target.Clear();
         foreach (string name in EnvironmentAllowList)
         {
@@ -372,7 +622,229 @@ public sealed class CodexProcessHost : ICodexProcessHost
                 target[name] = value;
             }
         }
+
+        bool hasEvaluationOverride = evaluationOverride is not null;
+        if (hasEvaluationOverride && evaluationOverride!.Length > MaximumMcpEnvironmentVariableAllowListLength)
+        {
+            return McpEnvironmentVariableForwardingStatus.InvalidAllowList;
+        }
+
+        string[] requestedNames = hasEvaluationOverride
+            ? evaluationOverride!.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : configSnapshot?.EnvironmentVariableNames.ToArray() ?? [];
+        bool configReadIncomplete = !hasEvaluationOverride && configSnapshot is { IsComplete: false };
+        if (requestedNames.Length == 0)
+        {
+            if (hasEvaluationOverride)
+            {
+                return McpEnvironmentVariableForwardingStatus.EmptyEvaluationOverride;
+            }
+
+            return configReadIncomplete
+                ? McpEnvironmentVariableForwardingStatus.ConfigReadIncomplete
+                : McpEnvironmentVariableForwardingStatus.NoConfigReferences;
+        }
+
+        var customNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int rejectedNames = 0;
+        foreach (string name in requestedNames)
+        {
+            if (EnvironmentAllowList.Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (!IsSafeMcpEnvironmentVariableName(name))
+            {
+                rejectedNames++;
+                continue;
+            }
+
+            customNames.Add(name);
+            if (customNames.Count > MaximumMcpEnvironmentVariableCount)
+            {
+                customNames.Remove(name);
+                rejectedNames++;
+            }
+        }
+
+        if (customNames.Count == 0)
+        {
+            if (configReadIncomplete)
+            {
+                return McpEnvironmentVariableForwardingStatus.ConfigReadIncomplete;
+            }
+
+            return rejectedNames > 0
+                ? McpEnvironmentVariableForwardingStatus.SomeNamesRejected
+                : McpEnvironmentVariableForwardingStatus.NoCustomVariables;
+        }
+
+        int availableValues = 0;
+        foreach (string name in customNames)
+        {
+            string? value = Environment.GetEnvironmentVariable(name);
+            if (string.IsNullOrEmpty(value))
+            {
+                continue;
+            }
+
+            target[name] = value;
+            forwardedSecretValues?.Add(value);
+            availableValues++;
+        }
+
+        if (configReadIncomplete)
+        {
+            return McpEnvironmentVariableForwardingStatus.ConfigReadIncomplete;
+        }
+
+        return (rejectedNames > 0, availableValues) switch
+        {
+            (true, 0) => McpEnvironmentVariableForwardingStatus.SomeNamesRejectedValuesUnavailable,
+            (true, var count) when count == customNames.Count => McpEnvironmentVariableForwardingStatus.SomeNamesRejectedAllValuesForwarded,
+            (true, _) => McpEnvironmentVariableForwardingStatus.SomeNamesRejectedSomeValuesForwarded,
+            (false, 0) => McpEnvironmentVariableForwardingStatus.ValuesUnavailable,
+            (false, var count) when count == customNames.Count => McpEnvironmentVariableForwardingStatus.AllValuesForwarded,
+            _ => McpEnvironmentVariableForwardingStatus.SomeValuesForwarded,
+        };
     }
+
+    internal static IReadOnlyList<IDisposable> RegisterMcpEnvironmentSecrets(
+        ISecretRedactor secretRedactor,
+        IEnumerable<string> forwardedSecretValues)
+    {
+        ArgumentNullException.ThrowIfNull(secretRedactor);
+        ArgumentNullException.ThrowIfNull(forwardedSecretValues);
+        var leases = new List<IDisposable>();
+        try
+        {
+            foreach (string secret in forwardedSecretValues.Where(static value => !string.IsNullOrEmpty(value))
+                .Distinct(StringComparer.Ordinal))
+            {
+                leases.Add(secretRedactor.RegisterSecret(secret));
+            }
+
+            return leases;
+        }
+        catch
+        {
+            foreach (IDisposable lease in leases)
+            {
+                lease.Dispose();
+            }
+
+            throw;
+        }
+    }
+
+    private void ReleaseMcpEnvironmentSecretLeases()
+        => DisposeMcpEnvironmentSecretLeases(TakeMcpEnvironmentSecretLeases());
+
+    private List<IDisposable> TakeMcpEnvironmentSecretLeases()
+    {
+        var leases = mcpEnvironmentSecretLeases.ToList();
+        mcpEnvironmentSecretLeases.Clear();
+        return leases;
+    }
+
+    private static void DisposeMcpEnvironmentSecretLeases(IReadOnlyList<IDisposable> leases)
+    {
+        for (int index = leases.Count - 1; index >= 0; index--)
+        {
+            leases[index].Dispose();
+        }
+    }
+
+    internal static Task ReleaseMcpEnvironmentSecretLeasesWhenOutputCompletes(
+        Task outputTask,
+        IReadOnlyList<IDisposable> leases)
+    {
+        ArgumentNullException.ThrowIfNull(outputTask);
+        ArgumentNullException.ThrowIfNull(leases);
+        return outputTask.ContinueWith(
+            static (completed, state) =>
+            {
+                _ = completed.Exception;
+                DisposeMcpEnvironmentSecretLeases((IReadOnlyList<IDisposable>)state!);
+            },
+            leases,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    internal static void PopulateMcpConfigReaderEnvironment(IDictionary<string, string?> target)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        target.Clear();
+        string[] allowedNames =
+        [
+            "PATH",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "HOME",
+            "CODEX_HOME",
+            "CODEX_PATH",
+            "SystemRoot",
+            "windir",
+            "SystemDrive",
+            "ComSpec",
+            "PATHEXT",
+            "PROCESSOR_ARCHITECTURE",
+            "NUMBER_OF_PROCESSORS",
+        ];
+
+        foreach (string name in allowedNames)
+        {
+            string? value = Environment.GetEnvironmentVariable(name);
+            if (!string.IsNullOrEmpty(value))
+            {
+                target[name] = value;
+            }
+        }
+    }
+
+    private static bool IsSafeMcpEnvironmentVariableName(string name)
+    {
+        if (name.Length is 0 or > MaximumMcpEnvironmentVariableNameLength
+            || BlockedMcpEnvironmentVariableNames.Contains(name)
+            || BlockedMcpEnvironmentVariablePrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        if (!(name[0] is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or '_'))
+        {
+            return false;
+        }
+
+        return name.Skip(1).All(static character => character is >= 'a' and <= 'z'
+            or >= 'A' and <= 'Z'
+            or >= '0' and <= '9'
+            or '_');
+    }
+
+    private static string GetMcpEnvironmentDiagnosticStage(McpEnvironmentVariableForwardingStatus status)
+        => status switch
+        {
+            McpEnvironmentVariableForwardingStatus.NoConfigReferences => "child_environment_config_no_references",
+            McpEnvironmentVariableForwardingStatus.ConfigReadIncomplete => "child_environment_config_read_incomplete",
+            McpEnvironmentVariableForwardingStatus.EmptyEvaluationOverride => "child_environment_evaluation_override_empty",
+            McpEnvironmentVariableForwardingStatus.InvalidAllowList => "child_environment_evaluation_override_invalid",
+            McpEnvironmentVariableForwardingStatus.NoCustomVariables => "child_environment_config_no_custom_variables",
+            McpEnvironmentVariableForwardingStatus.SomeNamesRejected => "child_environment_some_names_rejected",
+            McpEnvironmentVariableForwardingStatus.SomeNamesRejectedValuesUnavailable => "child_environment_some_names_rejected_values_missing",
+            McpEnvironmentVariableForwardingStatus.SomeNamesRejectedSomeValuesForwarded => "child_environment_some_names_rejected_values_partial",
+            McpEnvironmentVariableForwardingStatus.SomeNamesRejectedAllValuesForwarded => "child_environment_some_names_rejected_values_forwarded",
+            McpEnvironmentVariableForwardingStatus.ValuesUnavailable => "child_environment_values_missing",
+            McpEnvironmentVariableForwardingStatus.SomeValuesForwarded => "child_environment_values_partial",
+            McpEnvironmentVariableForwardingStatus.AllValuesForwarded => "child_environment_values_forwarded",
+            _ => "child_environment_unknown",
+        };
 
     // Fixed, allow-listed config overrides. Bare values parse as TOML strings, so no quoting is
     // needed on either the direct or the cmd.exe launch path.
@@ -445,23 +917,24 @@ public sealed class CodexProcessHost : ICodexProcessHost
         => string.Equals(Path.GetExtension(path), ".cmd", StringComparison.OrdinalIgnoreCase)
             || string.Equals(Path.GetExtension(path), ".bat", StringComparison.OrdinalIgnoreCase);
 
-    private async Task ReadStandardErrorAsync(Process source, CancellationToken cancellationToken)
+    private async Task ReadStandardErrorAsync(Process source)
     {
-        try
+        while (true)
         {
-            while (!source.HasExited && !cancellationToken.IsCancellationRequested)
+            string? line = await source.StandardError.ReadLineAsync(CancellationToken.None).ConfigureAwait(false);
+            if (line is null)
             {
-                string? line = await source.StandardError.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-                if (line is null)
-                {
-                    break;
-                }
+                break;
+            }
 
+            try
+            {
                 StandardErrorReceived?.Invoke(this, redactor.Redact(line));
             }
-        }
-        catch (OperationCanceledException)
-        {
+            catch
+            {
+                // Keep draining output even if an observer fails, so secrets remain protected.
+            }
         }
     }
 
@@ -483,4 +956,20 @@ public sealed class CodexProcessHost : ICodexProcessHost
             Exited?.Invoke(this, exitCode);
         }
     }
+}
+
+internal enum McpEnvironmentVariableForwardingStatus
+{
+    NoConfigReferences,
+    ConfigReadIncomplete,
+    EmptyEvaluationOverride,
+    InvalidAllowList,
+    NoCustomVariables,
+    SomeNamesRejected,
+    SomeNamesRejectedValuesUnavailable,
+    SomeNamesRejectedSomeValuesForwarded,
+    SomeNamesRejectedAllValuesForwarded,
+    ValuesUnavailable,
+    SomeValuesForwarded,
+    AllValuesForwarded,
 }
