@@ -1365,4 +1365,4 @@ Tracking: Issue #379. Approved plan: `vs-event-diagnostics` (English and Japanes
 - [x] Rebuilt the complete Release solution after the fix with .NET SDK 10.0.404: 0 warnings and 0 errors. Tests were not run.
 - [x] User accepted archive-only conversation display and archive actions in the Visual Studio 2026 Experimental Instance running v0.6.2.0.
 - [x] User accepted runtime diagnostics capture from the debug VSIX: Extension and Worker logs recorded filtered thread/list and thread/archive events with no dropped events.
-- [ ] Runtime verification of all-event capture with no filters remains pending.
+- [x] User completed and accepted Visual Studio runtime verification of filtered and unfiltered event capture and the archived-conversation delete operation.
