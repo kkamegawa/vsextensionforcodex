@@ -265,7 +265,7 @@ public partial interface ICodexSessionService : IAsyncDisposable
 
     Task<UploadFeedbackResult> UploadFeedbackAsync(UploadFeedbackRequest request, CancellationToken cancellationToken);
 
-    Task<RateLimitsResult> GetRateLimitsAsync(CancellationToken cancellationToken);
+    Task<RateLimitsResult> GetRateLimitsAsync(string? threadId, CancellationToken cancellationToken);
 
     Task<ReasoningSummarySettingResult> ReadReasoningSummaryAsync(CancellationToken cancellationToken);
 
@@ -3922,11 +3922,17 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         return new UploadFeedbackResult { ThreadId = GetString(result, "threadId") };
     }
 
-    public async Task<RateLimitsResult> GetRateLimitsAsync(CancellationToken cancellationToken)
+    public async Task<RateLimitsResult> GetRateLimitsAsync(string? threadId, CancellationToken cancellationToken)
     {
+        var parameters = new Dictionary<string, object?>();
+        if (!string.IsNullOrWhiteSpace(threadId))
+        {
+            parameters["threadId"] = threadId;
+        }
+
         JsonElement result = await SendRequiredOperationAsync(
             "account/rateLimits/read",
-            new { },
+            parameters,
             TimeSpan.FromSeconds(15),
             cancellationToken).ConfigureAwait(false);
         return ReadRateLimitsResult(result);
@@ -5451,7 +5457,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             EnsureCurrent(context);
             await EmitRateLimitsChangedAsync(
-                new RateLimitsResult { RateLimits = ReadRateLimit(updatedRateLimits) },
+                ReadRateLimitsResult(parameters),
                 cancellationToken).ConfigureAwait(false);
             EnsureCurrent(context);
             return;
@@ -8749,6 +8755,11 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
     private RateLimitsResult ReadRateLimitsResult(JsonElement result)
     {
+        if (result.ValueKind != JsonValueKind.Object)
+        {
+            return new RateLimitsResult { UsageUnavailable = true };
+        }
+
         var byLimitId = new Dictionary<string, RateLimitInfo>(StringComparer.Ordinal);
         if (result.TryGetProperty("rateLimitsByLimitId", out JsonElement map)
             && map.ValueKind == JsonValueKind.Object)
@@ -8766,19 +8777,64 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     ? ReadRateLimit(rateLimits)
                     : null,
             RateLimitsByLimitId = byLimitId,
+            UsageUnavailable = result.TryGetProperty("usageUnavailable", out JsonElement usageUnavailable)
+                && usageUnavailable.ValueKind == JsonValueKind.True,
         };
     }
 
-    private RateLimitInfo ReadRateLimit(JsonElement value) => new()
+    private RateLimitInfo ReadRateLimit(JsonElement value)
     {
-        LimitId = redactor.Redact(GetString(value, "limitId")),
-        LimitName = redactor.Redact(GetString(value, "limitName")),
-        PlanType = NormalizeWireIdentifier(GetString(value, "planType")),
-        ReachedType = NormalizeWireIdentifier(GetString(value, "rateLimitReachedType")),
-        Primary = ReadRateLimitWindow(value, "primary"),
-        Secondary = ReadRateLimitWindow(value, "secondary"),
-        Credits = ReadCredits(value),
-    };
+        if (value.ValueKind != JsonValueKind.Object)
+        {
+            return new RateLimitInfo();
+        }
+
+        return new RateLimitInfo
+        {
+            LimitId = redactor.Redact(GetString(value, "limitId")),
+            LimitName = redactor.Redact(GetString(value, "limitName")),
+            PlanType = NormalizeWireIdentifier(GetString(value, "planType")),
+            ReachedType = NormalizeWireIdentifier(GetString(value, "rateLimitReachedType")),
+            Primary = ReadRateLimitWindow(value, "primary"),
+            Secondary = ReadRateLimitWindow(value, "secondary"),
+            Credits = ReadCredits(value),
+            IndividualLimit = ReadIndividualRateLimit(value),
+        };
+    }
+
+    private static IndividualRateLimitInfo? ReadIndividualRateLimit(JsonElement value)
+    {
+        if (!value.TryGetProperty("individualLimit", out JsonElement individualLimit)
+            || individualLimit.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        return new IndividualRateLimitInfo
+        {
+            Unit = ReadExactValue(individualLimit, "unit"),
+            Limit = ReadExactValue(individualLimit, "limit"),
+            Used = ReadExactValue(individualLimit, "used"),
+            RemainingPercent = GetInt32(individualLimit, "remainingPercent"),
+            ResetsAt = GetInt64(individualLimit, "resetsAt"),
+            SpendControlReached = GetBool(individualLimit, "spendControlReached"),
+        };
+    }
+
+    private static string? ReadExactValue(JsonElement value, string propertyName)
+    {
+        if (!value.TryGetProperty(propertyName, out JsonElement property))
+        {
+            return null;
+        }
+
+        return property.ValueKind switch
+        {
+            JsonValueKind.String => property.GetString(),
+            JsonValueKind.Number => property.GetRawText(),
+            _ => null,
+        };
+    }
 
     private static RateLimitWindowInfo? ReadRateLimitWindow(JsonElement value, string propertyName)
     {

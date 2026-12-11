@@ -148,6 +148,111 @@ public sealed class UsagePresentationTests
     }
 
     [TestMethod]
+    [DataRow("usd", "Monthly spend: $12.3400 of $100.00 · 87% remaining")]
+    [DataRow("credit", "Monthly spend: 12.3400 credits of 100.00 credits · 87% remaining")]
+    [DataRow(null, "Monthly spend: 12.3400 credits of 100.00 credits · 87% remaining")]
+    public void Update_PresentsMonthlySpendWithoutChangingDecimalPrecision(string? unit, string expected)
+    {
+        var presentation = new UsagePresentation();
+        presentation.Update(new RateLimitsResult
+        {
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["azure"] = new()
+                {
+                    IndividualLimit = new IndividualRateLimitInfo
+                    {
+                        Unit = unit,
+                        Used = "12.3400",
+                        Limit = "100.00",
+                        RemainingPercent = 87,
+                        ResetsAt = 1_800_000_000,
+                    },
+                },
+            },
+        }, DateTimeOffset.UnixEpoch, new SafeMarkdownService(), "azure", "Azure");
+
+        Assert.IsTrue(presentation.HasMonthlySpend);
+        Assert.AreEqual(expected + " · Resets Jan 15, 2027 08:00 UTC", presentation.MonthlySpendText);
+        StringAssert.Contains(presentation.SlashStatusText, expected);
+        StringAssert.Contains(presentation.AutomationHelpText, expected);
+    }
+
+    [TestMethod]
+    public void Update_RejectsEmptySpendDecimalAndExpandsScientificNotationExactly()
+    {
+        var presentation = new UsagePresentation();
+        presentation.Update(new RateLimitsResult
+        {
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["azure"] = new()
+                {
+                    IndividualLimit = new IndividualRateLimitInfo
+                    {
+                        Unit = "usd",
+                        Used = ".",
+                        Limit = "1e2",
+                    },
+                },
+            },
+        }, DateTimeOffset.UnixEpoch, new SafeMarkdownService(), "azure", "Azure");
+
+        Assert.IsTrue(presentation.HasMonthlySpend);
+        Assert.AreEqual("Monthly spend: Limit $100", presentation.MonthlySpendText);
+        Assert.IsFalse(presentation.MonthlySpendText.Contains("$.", StringComparison.Ordinal));
+
+        foreach ((string value, string expected) in new[]
+        {
+            ("0.5e1", "5"),
+            ("0.05e1", "0.5"),
+            ("0e5", "0"),
+        })
+        {
+            presentation.Update(new RateLimitsResult
+            {
+                RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+                {
+                    ["azure"] = new() { IndividualLimit = new IndividualRateLimitInfo { Unit = "usd", Limit = value } },
+                },
+            }, DateTimeOffset.UnixEpoch, new SafeMarkdownService(), "azure", "Azure");
+
+            Assert.AreEqual($"Monthly spend: Limit ${expected}", presentation.MonthlySpendText);
+        }
+
+        presentation.Update(new RateLimitsResult
+        {
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["azure"] = new()
+                {
+                    IndividualLimit = new IndividualRateLimitInfo { Unit = "usd", Used = ".", Limit = "." },
+                },
+            },
+        }, DateTimeOffset.UnixEpoch, new SafeMarkdownService(), "azure", "Azure");
+
+        Assert.IsFalse(presentation.HasMonthlySpend);
+    }
+
+    [TestMethod]
+    public void Update_UnavailableProviderDoesNotFallBackToChatGptUsage()
+    {
+        var presentation = new UsagePresentation();
+        presentation.Update(new RateLimitsResult
+        {
+            UsageUnavailable = true,
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["codex"] = new() { Primary = new() { UsedPercent = 5 } },
+            },
+        }, DateTimeOffset.UnixEpoch, new SafeMarkdownService(), "bedrock", "Bedrock");
+
+        Assert.IsFalse(presentation.HasData);
+        Assert.AreEqual("Usage is unavailable for Bedrock.", presentation.StatusText);
+        Assert.IsFalse(presentation.SlashStatusText.Contains("95% remaining", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public void Update_SelectsTheActiveProviderAndIncludesItInRedactedStatusCopy()
     {
         var presentation = new UsagePresentation();
@@ -294,6 +399,9 @@ public sealed class UsagePresentationTests
             .Any(value => value.Attribute("Text")?.Value == "{Binding Usage.ProviderText}"
                 && value.Attribute("Visibility")?.Value == "{Binding Usage.HasProvider, Converter={StaticResource BoolToVis}}"
                 && value.Attribute("AutomationProperties.Name")?.Value == "{Binding Usage.ProviderText}"));
+        Assert.IsTrue(border.Descendants(presentation + "TextBlock")
+            .Any(value => value.Attribute("Text")?.Value == "{Binding Usage.MonthlySpendText}"
+                && value.Attribute("Visibility")?.Value == "{Binding Usage.HasMonthlySpend, Converter={StaticResource BoolToVis}}"));
     }
 
     [TestMethod]

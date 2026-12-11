@@ -926,6 +926,138 @@
             </Popup>
           </Grid>
 
+          <Grid Margin="0,0,6,0">
+            <Grid.InputBindings>
+              <KeyBinding Key="Escape" Command="{Binding CloseWorktreeChangesCommand}" />
+            </Grid.InputBindings>
+            <Button Content="Changes"
+                    ToolTip="Review staged, unstaged, and untracked worktree changes"
+                    Command="{Binding ToggleWorktreeChangesCommand}"
+                    AutomationProperties.Name="Review worktree changes"
+                    AutomationProperties.HelpText="Shows read-only Git changes for the active conversation's worktree."
+                    Style="{StaticResource SmallRoundButtonStyle}" />
+            <Popup IsOpen="{Binding IsWorktreeChangesOpen, Mode=TwoWay}"
+                   StaysOpen="False"
+                   Placement="Bottom"
+                   VerticalOffset="2"
+                   AllowsTransparency="True"
+                   PopupAnimation="Fade"
+                   Focusable="True">
+              <Border Width="760" MaxHeight="610" Padding="12" CornerRadius="6" BorderThickness="1"
+                      Focusable="True"
+                      FocusManager.IsFocusScope="True"
+                      FocusManager.FocusedElement="{Binding ElementName=WorktreeChangesCloseButton}"
+                      KeyboardNavigation.TabNavigation="Cycle"
+                      Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
+                      BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
+                      AutomationProperties.Name="Worktree changes"
+                      AutomationProperties.HelpText="Read-only staged, unstaged, and untracked Git changes for the active conversation.">
+                <Border.InputBindings>
+                  <KeyBinding Key="Escape" Command="{Binding CloseWorktreeChangesCommand}" />
+                </Border.InputBindings>
+                <Grid>
+                  <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                  </Grid.RowDefinitions>
+                  <DockPanel Grid.Row="0" LastChildFill="False">
+                    <TextBlock DockPanel.Dock="Left" Text="Worktree changes" FontWeight="SemiBold" FontSize="14" />
+                    <Button x:Name="WorktreeChangesCloseButton" DockPanel.Dock="Right" Content="Close"
+                            Command="{Binding CloseWorktreeChangesCommand}"
+                            AutomationProperties.Name="Close worktree changes"
+                            Style="{StaticResource SmallRoundButtonStyle}" />
+                    <Button DockPanel.Dock="Right" Margin="0,0,6,0" Content="Refresh"
+                            Command="{Binding RefreshWorktreeChangesCommand}"
+                            AutomationProperties.Name="Refresh worktree changes"
+                            Style="{StaticResource SmallRoundButtonStyle}" />
+                  </DockPanel>
+                  <StackPanel Grid.Row="1" Margin="0,8,0,8">
+                    <TextBlock Text="{Binding WorktreeChanges.StatusText}" TextWrapping="Wrap"
+                               AutomationProperties.LiveSetting="Polite" />
+                    <ProgressBar Height="4" Margin="0,5,0,0" IsIndeterminate="True"
+                                 Visibility="{Binding WorktreeChanges.IsLoading, Converter={StaticResource BoolToVis}}" />
+                  </StackPanel>
+                  <Grid Grid.Row="2" MinHeight="250">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="250" />
+                      <ColumnDefinition Width="8" />
+                      <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Border Grid.Column="0" Padding="6" BorderThickness="1"
+                            BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}">
+                      <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel>
+                          <TextBlock Text="Staged" FontWeight="SemiBold" Margin="0,0,0,4"
+                                     Visibility="{Binding WorktreeChanges.HasStaged, Converter={StaticResource BoolToVis}}" />
+                          <ItemsControl ItemsSource="{Binding WorktreeChanges.Staged}"
+                                        AutomationProperties.Name="Staged worktree changes">
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate>
+                                <Button Margin="0,1" HorizontalContentAlignment="Left" Padding="5,3"
+                                        Command="{Binding SelectCommand}"
+                                        ToolTip="{Binding DisplayText}"
+                                        AutomationProperties.Name="{Binding AutomationName}"
+                                        Style="{StaticResource SmallRoundButtonStyle}">
+                                  <TextBlock Text="{Binding DisplayText}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                                </Button>
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                          <TextBlock Text="Unstaged" FontWeight="SemiBold" Margin="0,8,0,4"
+                                     Visibility="{Binding WorktreeChanges.HasUnstaged, Converter={StaticResource BoolToVis}}" />
+                          <ItemsControl ItemsSource="{Binding WorktreeChanges.Unstaged}"
+                                        AutomationProperties.Name="Unstaged worktree changes">
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate>
+                                <Button Margin="0,1" HorizontalContentAlignment="Left" Padding="5,3"
+                                        Command="{Binding SelectCommand}"
+                                        ToolTip="{Binding DisplayText}"
+                                        AutomationProperties.Name="{Binding AutomationName}"
+                                        Style="{StaticResource SmallRoundButtonStyle}">
+                                  <TextBlock Text="{Binding DisplayText}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                                </Button>
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                          <TextBlock Text="Untracked" FontWeight="SemiBold" Margin="0,8,0,4"
+                                     Visibility="{Binding WorktreeChanges.HasUntracked, Converter={StaticResource BoolToVis}}" />
+                          <ItemsControl ItemsSource="{Binding WorktreeChanges.Untracked}"
+                                        AutomationProperties.Name="Untracked worktree changes">
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate>
+                                <Button Margin="0,1" HorizontalContentAlignment="Left" Padding="5,3"
+                                        Command="{Binding SelectCommand}"
+                                        ToolTip="{Binding DisplayText}"
+                                        AutomationProperties.Name="{Binding AutomationName}"
+                                        Style="{StaticResource SmallRoundButtonStyle}">
+                                  <TextBlock Text="{Binding DisplayText}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" />
+                                </Button>
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                        </StackPanel>
+                      </ScrollViewer>
+                    </Border>
+                    <StackPanel Grid.Column="2">
+                      <TextBlock Margin="0,0,0,5" FontWeight="SemiBold" TextWrapping="Wrap"
+                                 Text="{Binding WorktreeChanges.SelectedPathText}"
+                                 Visibility="{Binding WorktreeChanges.HasSelectedDiff, Converter={StaticResource BoolToVis}}"
+                                 AutomationProperties.Name="Selected worktree file" />
+                      <TextBox MinHeight="250" MaxHeight="500" Padding="6"
+                               Text="{Binding WorktreeChanges.SelectedDiffText, Mode=OneWay}"
+                               IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
+                               VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                               FontFamily="Consolas, Courier New, monospace"
+                               AutomationProperties.Name="Selected worktree file diff"
+                               AutomationProperties.HelpText="Read-only diff text for the selected relative file path." />
+                    </StackPanel>
+                  </Grid>
+                </Grid>
+              </Border>
+            </Popup>
+          </Grid>
+
           <Grid Margin="0,0,6,0"
                 Visibility="{Binding IsUsageAvailable, Converter={StaticResource BoolToVis}}">
             <!-- Remote UI cannot run VS-side Popup.Opened code to move keyboard focus. Keep
@@ -973,6 +1105,8 @@
                              Visibility="{Binding Usage.HasSecondary, Converter={StaticResource BoolToVis}}" />
                   <TextBlock Margin="0,4,0,0" TextWrapping="Wrap" Text="{Binding Usage.CreditsText}"
                              Visibility="{Binding Usage.HasCredits, Converter={StaticResource BoolToVis}}" />
+                  <TextBlock Margin="0,4,0,0" TextWrapping="Wrap" Text="{Binding Usage.MonthlySpendText}"
+                             Visibility="{Binding Usage.HasMonthlySpend, Converter={StaticResource BoolToVis}}" />
                   <TextBlock Margin="0,4,0,0" TextWrapping="Wrap" Text="{Binding Usage.ThreadUsageText}"
                              Visibility="{Binding Usage.HasThreadUsage, Converter={StaticResource BoolToVis}}" />
                   <TextBlock Margin="0,8,0,0" FontSize="10" TextWrapping="Wrap" Text="{Binding Usage.UpdatedText}" />

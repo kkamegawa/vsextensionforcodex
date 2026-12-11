@@ -47,6 +47,7 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/install-codex.ps1 `
             -Version $env:CODEX_VERSION `
+            -Architecture x64 `
             -OutputDirectory (Join-Path $env:RUNNER_TEMP "codex-cli-$env:CODEX_VERSION") `
             -GitHubEnvironment
       - name: Generate schema surface
@@ -54,10 +55,17 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas `
             -Version '${{ matrix.version }}' -Surface '${{ matrix.surface }}' -CodexPath "$env:CODEX_PATH"
-      - name: Smoke test minimum and compatibility CLIs
-        if: (matrix.version == needs.contract-manifest.outputs.minimumBoundary || contains(fromJSON(needs.contract-manifest.outputs.compatibilityVersions), matrix.version)) && matrix.surface == 'stable'
+      - name: Smoke test supported CLI sandbox backends
+        if: (matrix.version == needs.contract-manifest.outputs.minimumBoundary || contains(fromJSON(needs.contract-manifest.outputs.compatibilityVersions), matrix.version) || matrix.version == needs.contract-manifest.outputs.target) && matrix.surface == 'stable'
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/smoke-app-server.ps1 -CodexPath "$env:CODEX_PATH"
+        run: |
+          foreach ($backend in @('none', 'prefer-mxc', 'require-mxc', 'disable-mxc')) {
+            pwsh -NoProfile -File scripts/smoke-app-server.ps1 -CodexPath "$env:CODEX_PATH" -SandboxBackend $backend
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::error::Codex ${{ matrix.version }} app-server smoke failed for sandbox backend '$backend'."
+              exit $LASTEXITCODE
+            }
+          }
       - name: Verify schema cache contract
         if: matrix.surface == 'stable'
         shell: pwsh
@@ -167,6 +175,7 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/install-codex.ps1 `
             -Version $env:CODEX_VERSION `
+            -Architecture x64 `
             -OutputDirectory (Join-Path $env:RUNNER_TEMP "codex-cli-$env:CODEX_VERSION") `
             -GitHubOutput
 
@@ -240,6 +249,7 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/install-codex.ps1 `
             -Version latest `
+            -Architecture x64 `
             -OutputDirectory (Join-Path $env:RUNNER_TEMP 'codex-cli-latest') `
             -GitHubOutput
 
@@ -255,4 +265,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             Write-Output "::warning::Latest Codex $env:LATEST_CODEX_VERSION failed the app-server smoke test."
             exit $LASTEXITCODE
+          }
+
+  smoke-arm64:
+    runs-on: windows-11-arm
+    needs: contract-manifest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Download pinned Codex CLI
+        shell: pwsh
+        env:
+          CODEX_VERSION: ${{ needs.contract-manifest.outputs.target }}
+        run: |
+          pwsh -NoProfile -File scripts/install-codex.ps1 `
+            -Version $env:CODEX_VERSION `
+            -Architecture arm64 `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP "codex-cli-arm64-$env:CODEX_VERSION") `
+            -GitHubEnvironment
+      - name: Smoke test supported Arm64 sandbox backends
+        shell: pwsh
+        run: |
+          foreach ($backend in @('none', 'prefer-mxc', 'require-mxc', 'disable-mxc')) {
+            pwsh -NoProfile -File scripts/smoke-app-server.ps1 -CodexPath "$env:CODEX_PATH" -SandboxBackend $backend
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::error::Codex ${{ needs.contract-manifest.outputs.target }} Arm64 app-server smoke failed for sandbox backend '$backend'."
+              exit $LASTEXITCODE
+            }
           }

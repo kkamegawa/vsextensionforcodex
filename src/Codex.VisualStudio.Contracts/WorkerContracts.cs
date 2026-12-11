@@ -573,6 +573,8 @@ public sealed class ListSkillsRequest : OwnerScopedRequest
 
 public sealed class GetRateLimitsRequest : OwnerScopedRequest
 {
+    [DataMember]
+    public string? ThreadId { get; set; }
 }
 
 public sealed class ReadReasoningSummaryRequest : OwnerScopedRequest
@@ -1747,6 +1749,24 @@ public sealed class RateLimitInfo
     public RateLimitWindowInfo? Secondary { get; set; }
 
     public CreditsInfo? Credits { get; set; }
+
+    public IndividualRateLimitInfo? IndividualLimit { get; set; }
+}
+
+public sealed class IndividualRateLimitInfo
+{
+    public string? Unit { get; set; }
+
+    // Preserve the app-server's decimal strings exactly; "unlimited" is a valid limit value.
+    public string? Limit { get; set; }
+
+    public string? Used { get; set; }
+
+    public int? RemainingPercent { get; set; }
+
+    public long? ResetsAt { get; set; }
+
+    public bool? SpendControlReached { get; set; }
 }
 
 // Integer micro-units as reported by the server. A null value is unknown and is never zero.
@@ -1764,6 +1784,8 @@ public sealed class ThreadUsageResult : AppServerOperationResult
 public sealed class RateLimitsResult : AppServerOperationResult
 {
     public RateLimitInfo? RateLimits { get; set; }
+
+    public bool UsageUnavailable { get; set; }
 
     public IReadOnlyDictionary<string, RateLimitInfo> RateLimitsByLimitId { get; set; } =
         new Dictionary<string, RateLimitInfo>();
@@ -2213,6 +2235,9 @@ public interface ICodexWorkerClient
 
     [JsonRpcMethod("worker/account/rateLimits")]
     Task<RateLimitsResult> GetRateLimitsAsync(GetRateLimitsRequest request, CancellationToken cancellationToken);
+
+    [JsonRpcMethod("worker/worktree/changes")]
+    Task<WorktreeChangesResult> GetWorktreeChangesAsync(GetWorktreeChangesRequest request, CancellationToken cancellationToken);
 
     [JsonRpcMethod("worker/diagnostics/network")]
     Task<NetworkDiagnosticsResult> RunNetworkDiagnosticsAsync(RunNetworkDiagnosticsRequest request, CancellationToken cancellationToken);

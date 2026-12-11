@@ -96,3 +96,18 @@
 - [x] MCP設定候補の検出、環境変数参照の抽出、不完全な読み取り、config由来の転送、評価用上書き、安全でない名前の拒否を検証する決定的なCoreテストを追加。
 - [x] `McpEnvironmentVariableConfigReaderTests` と `CodexProcessHostTests` のRelease対象テストを実行。成功27件、失敗0件、スキップ0件。Releaseソリューションビルドは警告0件・エラー0件。
 - [x] ClaudeのPR全体レビューでローダー変数の拒否範囲と複数行設定の走査に関する軽微な問題を確認。拒否対象を限定し、複数行値の状態を追跡して回帰テストを追加。Claudeの最終レビューで対応が必要な指摘はなく、コメント内の `=` の扱いも `FindUnquotedEquals` で確認しました。
+
+### 2026-12-12: Codex CLI 0.175.0対応（#384–#389）
+
+追跡先は [Issue #384](https://github.com/kkamegawa/vsextensionforcodex/issues/384) と子Issue #385–#389 です。承認済み計画: [Codex CLI 0.175 support](https://github.com/kkamegawa/vsextensionforcodex/wiki/codex-cli-0-175-support)。
+
+- [x] 目標を0.175.0、最低要件を0.171.0に設定。必要操作で明確な非互換が示されない限り、安定版0.170.xも引き続き使用可能にしました。
+- [x] 契約マニフェスト、バージョンゲート、パッケージハッシュ、インストーラーの固定バージョン、CI/Releaseメタデータ、日英セットアップガイドを更新。x64の0.170.0、0.171.0、0.175.0で4種類のsandbox設定によるApp Server起動を確認しました。
+- [x] 0.171.0～0.174.0と0.175.0のstable/experimentalスキーマを比較し、0.170.0～0.175.0のstable/experimentalメソッド面を検証しました。
+- [x] スレッド単位のprovider利用状況と月次支出、情報表示のみのmanaged `requirements.allowLocal` 診断、読み取り専用のステージ済み・未ステージ・未追跡worktree変更と上限付き差分を実装しました。
+- [x] Claudeレビューを受け、worktree読み取り時のリポジトリ／サブモジュールのcontent filter実行を防止し、ネストした未追跡リポジトリは他の変更を無効化せず除外、rename元パスの区分を修正しました。さらにリクエスト世代・キャンセル所有権とUIスレッド上の状態更新を修正しました。
+- [x] 最終Releaseソリューションビルドは警告0件・エラー0件。Coreテスト998件成功、環境依存のスキップ5件。UIテスト844件成功、環境依存のスキップ1件。契約マニフェスト検証と差分の空白チェックも成功しました。
+- [x] ユーザーの判断により、BedrockとEnterpriseの実環境評価は免除。どちらも未検証です。
+- [ ] Windows Arm64のネイティブ起動確認と、公開ブランチのGitHub CIを完了する。
+- [ ] Visual Studio Experimental Instanceの表示・アクセシビリティ確認とWindowsからLinuxへのリモートセッション受け入れを完了する。ローカルプロセスは起動しましたが、computer-useからウィンドウを取得できず、スクリーンショットを確認できませんでした。リモートホストの受け入れ確認も未実施です。
+- [ ] 残る統合受け入れ証跡を記録するまで、#389と親Issue #384をオープンのままにします。

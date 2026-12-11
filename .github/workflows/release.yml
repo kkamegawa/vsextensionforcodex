@@ -93,6 +93,7 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/install-codex.ps1 `
             -Version $env:CODEX_VERSION `
+            -Architecture x64 `
             -OutputDirectory (Join-Path $env:RUNNER_TEMP "codex-cli-$env:CODEX_VERSION") `
             -GitHubOutput
 

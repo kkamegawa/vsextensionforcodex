@@ -13,14 +13,14 @@
 
 - Windows (x64 または Arm64)
 - Visual Studio 2026 18.12 以降 (Community / Professional / Enterprise)
-- [rust-v0.174.0 リリース](https://github.com/openai/codex/releases/tag/rust-v0.174.0) に含まれる公式 Windows 版 Codex CLI 0.174.0 パッケージ (x64 または Arm64)。正式な最低バージョンは 0.171.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。回帰確認の固定版は 0.171.0、0.172.0、0.173.0、推奨対象版は 0.174.0 です。
+- [rust-v0.175.0 リリース](https://github.com/openai/codex/releases/tag/rust-v0.175.0) に含まれる公式 Windows 版 Codex CLI 0.175.0 パッケージ (x64 または Arm64)。正式な最低バージョンは 0.171.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。回帰確認の固定版は 0.171.0、0.172.0、0.173.0、0.174.0、推奨対象版は 0.175.0 です。
 - `codex login` でサインインできる ChatGPT アカウント
 
 ## セットアップ
 
 詳しい手順は [Codex CLI の設定・利用ガイド](doc/codex-cli-setup_ja.md)を参照してください。CLI の導入・認証・設定ファイル、Connection target の全項目、リモートサーバーの準備、接続と診断を説明しています。
 
-1. [Codex 0.174.0 リリース](https://github.com/openai/codex/releases/tag/rust-v0.174.0) から、使用しているマシンに合った Windows パッケージをダウンロードしてローカルディレクトリへ展開します。x64 では `codex-package-x86_64-pc-windows-msvc.tar.gz`、Arm64 では `codex-package-aarch64-pc-windows-msvc.tar.gz` です。下のスクリプトは自動で適切なほうを選びます。単体の `codex-*.exe` ではなく、必ずパッケージを使ってください。Codex はツールを補助プログラム（`bin\codex-code-mode-host.exe`、`codex-resources\codex-command-runner.exe`、Windows サンドボックスのセットアップ）経由で実行します。これらは `codex.exe` と同じ場所に置く必要があり、単体の exe ではすべてのツール呼び出しが "failed to spawn code-mode host" で失敗します。winget は不要です。winget のパッケージは固定リリースより遅れることがあります。正式な最低バージョンは 0.171.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。回帰確認の固定版は 0.171.0、0.172.0、0.173.0、推奨対象版は 0.174.0 です。
+1. [Codex 0.175.0 リリース](https://github.com/openai/codex/releases/tag/rust-v0.175.0) から、使用しているマシンに合った Windows パッケージをダウンロードしてローカルディレクトリへ展開します。x64 では `codex-package-x86_64-pc-windows-msvc.tar.gz`、Arm64 では `codex-package-aarch64-pc-windows-msvc.tar.gz` です。下のスクリプトは自動で適切なほうを選びます。単体の `codex-*.exe` ではなく、必ずパッケージを使ってください。Codex はツールを補助プログラム（`bin\codex-code-mode-host.exe`、`codex-resources\codex-command-runner.exe`、Windows サンドボックスのセットアップ）経由で実行します。これらは `codex.exe` と同じ場所に置く必要があり、単体の exe ではすべてのツール呼び出しが "failed to spawn code-mode host" で失敗します。winget は不要です。winget のパッケージは固定リリースより遅れることがあります。正式な最低バージョンは 0.171.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。回帰確認の固定版は 0.171.0、0.172.0、0.173.0、0.174.0、推奨対象版は 0.175.0 です。
 
    ```powershell
    $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'aarch64' } else { 'x86_64' }
@@ -28,7 +28,7 @@
    $codexRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex'
    New-Item -ItemType Directory -Force -Path $codexRoot | Out-Null
    $archive = Join-Path $env:TEMP $package
-   Invoke-WebRequest -Uri "https://github.com/openai/codex/releases/download/rust-v0.174.0/$package" -OutFile $archive
+   Invoke-WebRequest -Uri "https://github.com/openai/codex/releases/download/rust-v0.175.0/$package" -OutFile $archive
    Get-FileHash $archive -Algorithm SHA256
    tar -xzf $archive -C $codexRoot
    [Environment]::SetEnvironmentVariable('CODEX_PATH', (Join-Path $codexRoot 'bin\codex.exe'), 'User')
@@ -36,7 +36,7 @@
 
    先に進む前に、表示された SHA-256 をリリースページのそのアセットの値と照合してください。CI は各固定版の完全な Windows x64 package を取得し、`packageSha256` とアーカイブの SHA-256 を照合してから安全に展開し、`sha256` と package 内 CLI entrypoint の SHA-256 を `app-server-contract.json` と照合します。最新安定版の smoke test では公開 release metadata を使って両方の digest を確認します。スキーマ生成と app-server smoke test では package 内 entrypoint を実行します。x64 と Arm64 の package が公開する app-server 契約は同じです。
 
-2. Visual Studio を再起動し、実行ファイルが 0.174.0 を報告することを確認します。
+2. Visual Studio を再起動し、実行ファイルが 0.175.0 を報告することを確認します。
 
    ```powershell
    $codexExe = [Environment]::GetEnvironmentVariable('CODEX_PATH', 'User')
@@ -79,7 +79,7 @@
 ## 制限事項
 
 - **検証上の制限:** SSO を含むエンタープライズ環境は、プロジェクトで利用できないためテストしません。ワークスペース切り替えは、複数のワークスペースを利用できないためテストしません。experimental 機能は実装しますが、テストは最小限にとどまり、期待どおりに動作しない場合があります。[ADR-021](doc/adr/ADR-021-validation-policy_ja.md) に記載した細かな実行状態の組み合わせは事前に網羅テストせず、Issue が報告された場合または問題に遭遇した場合に再現します。Visual Studio Experimental Instance はテスト用の実行環境であり、Codex の experimental 機能とは別です。
-- **Codex CLI のバージョン方針:** 正式な最低バージョンは 0.171.0、回帰確認の固定版は 0.171.0、0.172.0、0.173.0、推奨対象版は 0.174.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。安定版 0.170.x の互換例外を除き、0.171.0 未満のバージョン（0.171.0 のプレリリースを含む）と、バージョンを判定できないサーバーは接続時に拒否します。その他の未固定リリースは個別に動作を検証していません。app-server のプロトコル形状の違いにより、要求が失敗したりイベントが欠落したりすることがあります。
+- **Codex CLI のバージョン方針:** 正式な最低バージョンは 0.171.0、回帰確認の固定版は 0.171.0、0.172.0、0.173.0、0.174.0、推奨対象版は 0.175.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。安定版 0.170.x の互換例外を除き、0.171.0 未満のバージョン（0.171.0 のプレリリースを含む）と、バージョンを判定できないサーバーは接続時に拒否します。その他の未固定リリースは個別に動作を検証していません。app-server のプロトコル形状の違いにより、要求が失敗したりイベントが欠落したりすることがあります。
   安定版 0.170.x の互換例外を除き、0.171.0 未満の未対応バージョンだけで再現する問題は対象外です。
 - **Codex CLI を複数インストールしていると、意図しないバージョンが選択されることがあります。**
   バージョン管理ツール (mise)、winget、npm、Codex デスクトップアプリはそれぞれ別の場所に `codex`実行ファイルを配置し、`PATH` 上で先に見つかるものが最新とは限りません。ワーカーは次の順序で実行ファイルを解決します。
@@ -94,7 +94,7 @@
   未実装の場合、`Skills` グループにはカタログが利用できない旨が表示され、そのセッションの間は組み込み
   コマンドのみでスラッシュメニューが動作します。`interface.iconSmall` で宣言されたスキルアイコンは
   描画されず、すべての行が固定グリフを使用します。スキル固有の承認要求は許可せず拒否します。
-- app-server 契約の対象は 0.174.0、回帰確認版は 0.171.0、0.172.0、0.173.0 です。CI は 0.171.0 の正式な最低境界と安定版 0.170.0 の互換境界について、`codex app-server` の起動と `initialize` 完了を個別に確認します。0.170.x は必須操作との明確な非互換が確認されない限り受け入れます。CI は最新安定版も非ブロッキング smoke test で確認しますが、分かるのは起動と `initialize` の完了までで、契約に一致することではありません。schema 生成とビルドは manifest の固定バージョンを使用します。ローカル実行ファイルは必ず `codex --version` で確認してください。
+- app-server 契約の対象は 0.175.0、回帰確認版は 0.171.0、0.172.0、0.173.0、0.174.0 です。CI は固定したパッケージのハッシュを検証し、0.170.0 の互換例外、0.171.0 の正式な最低境界、回帰確認版、0.175.0 の対象版で app-server の起動と `initialize` 完了を確認します。x64 ではこれらの各バージョンで Windows sandbox の4種類の設定も smoke test します。Windows Arm64 のネイティブジョブでは 0.175.0 を展開し、同じ4種類の設定で確認します。このテストが確認するのはプロセス起動と `initialize` 完了までで、実際にどの sandbox backend でコマンドが実行されるかではありません。最新安定版も非ブロッキングの初期化 smoke test で確認します。schema 生成とビルドは manifest の固定バージョンを使用します。ローカル実行ファイルは必ず `codex --version` で確認してください。
 - 本拡張は Windows 上の Visual Studio 専用です。Visual Studio Code 版やクロスプラットフォーム版はありません。
 
 ## FAQ
@@ -104,12 +104,12 @@ Visual Studio 2026 18.12 以降であること、**拡張機能 > 拡張機能�
 なっていることを確認し、VSIX インストール後に Visual Studio を一度再起動してください。
 
 **チャットが応答しない、またはワーカーがすぐ終了します。**
-ほとんどの場合は拡張ではなく Codex CLI 側の問題です。ターミナルで `codex --version` (0.174.0)
+ほとんどの場合は拡張ではなく Codex CLI 側の問題です。ターミナルで `codex --version` (0.175.0)
 と `codex login` を確認してください。ターミナルでは成功するのに Visual Studio では失敗する場合は、
 別の `codex` が起動しています。[制限事項](#制限事項)のとおり `CODEX_PATH` で固定してください。
 
 **ChatGPT で使える gpt-6.1 などのモデルがモデル選択に出てきません。**
-モデル選択には Codex CLI の `model/list` が返したモデルがそのまま表示されます。Codex のモデル一覧は CLI のバージョンごとに配信されるため、`gpt-6.1-sol` は Codex CLI 0.159.1 以降でのみ表示されます。`codex --version` で確認し、0.174.0 に更新してから Visual Studio を再起動してください。
+モデル選択には Codex CLI の `model/list` が返したモデルがそのまま表示されます。Codex のモデル一覧は CLI のバージョンごとに配信されるため、`gpt-6.1-sol` は Codex CLI 0.159.1 以降でのみ表示されます。`codex --version` で確認し、0.175.0 に更新してから Visual Studio を再起動してください。
 
 **Codex は応答するのに、ファイル編集やコマンドが "failed to spawn code-mode host" ですべて失敗します。**
 `CODEX_PATH` が補助プログラムのない単体の `codex.exe` を指しています。[セットアップ](#セットアップ) の手順でリリースパッケージを展開し、`bin\codex-code-mode-host.exe` と `codex-resources\` が `codex.exe` と同じ構成で並ぶようにしてから、Visual Studio を再起動してください。
@@ -190,7 +190,7 @@ Worker は現在の接続所有者のスキルカタログを 60 秒間メモリ
 
 - Visual Studio 2026 18.12 or later with the Visual Studio extension development workload
 - .NET 10 SDK
-- 公式 Codex CLI 0.174.0 完全 Windows package を展開した `bin\codex.exe` (ビルド時の対象プロトコル schema 生成に使用)
+- 公式 Codex CLI 0.175.0 完全 Windows package を展開した `bin\codex.exe` (ビルド時の対象プロトコル schema 生成に使用)
 
 復元とビルド:
 
@@ -200,13 +200,13 @@ dotnet build CodexForVisualStudio.slnx -c Release --no-restore
 ```
 
 `schemas/` は Apache-2.0 ライセンスの Codex CLI が生成する出力であり、MIT ライセンスの本リポジトリ
-からは意図的に除外しています。cache は `schemas/<version>/<stable|experimental>/` に分離し、CLI version、surface、generator arguments、metadata、schema sentinel がすべて一致する場合だけ再利用します。`schemas/0.174.0/stable/codex_app_server_protocol.schemas.json` が存在しないか古い場合、Windows 上での `Codex.AppServer.Protocol` のビルドが次と同等の処理を自動実行します。
+からは意図的に除外しています。cache は `schemas/<version>/<stable|experimental>/` に分離し、CLI version、surface、generator arguments、metadata、schema sentinel がすべて一致する場合だけ再利用します。`schemas/0.175.0/stable/codex_app_server_protocol.schemas.json` が存在しないか古い場合、Windows 上での `Codex.AppServer.Protocol` のビルドが次と同等の処理を自動実行します。
 
 ```powershell
-pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version 0.174.0 -Surface stable -CodexPath $env:CODEX_PATH
+pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version 0.175.0 -Surface stable -CodexPath $env:CODEX_PATH
 ```
 
-generator は `CODEX_PATH` を優先し、未設定時は `PATH` 上の `codex` を参照します。固定 schema contract version、安定版 0.170.0 の互換リリース、別管理の正式な最低境界 0.171.0 を受け付けます。CI は `scripts/validate-contract-manifest.ps1` で `app-server-contract.json`（スキーマバージョン 6）を検証します。宣言された各 schema version について、CI は完全な Windows x64 package を取得して `packageSha256` とアーカイブの SHA-256 を照合し、安全に展開してから `sha256` と package 内 CLI entrypoint の SHA-256 を照合し、その entrypoint で stable / experimental schema を生成します。安定版 0.170.0 の互換リリースと 0.171.0 の最低版は、`codex app-server` を起動して `initialize` を完了する smoke test で確認します。0.171.0、0.172.0、0.173.0 の回帰 schema を対象版 0.174.0 と比較します。build と release job は展開済み package の 0.174.0 entrypoint を `CODEX_PATH` として渡します。CI の build job はさらに最新安定版の Windows x64 package を取得し、release metadata の公開 digest でアーカイブと内包 entrypoint を検証してから、`scripts/smoke-app-server.ps1` を使った非ブロッキング確認をその entrypoint に対して実行します。ローカル schema ビルドでは 0.174.0 package の実行ファイルを `CODEX_PATH` に設定してください:
+generator は `CODEX_PATH` を優先し、未設定時は `PATH` 上の `codex` を参照します。固定 schema contract version、安定版 0.170.0 の互換リリース、別管理の正式な最低境界 0.171.0 を受け付けます。CI は `scripts/validate-contract-manifest.ps1` で `app-server-contract.json`（スキーマバージョン 6）を検証します。宣言された各 schema version について、CI は完全な Windows x64 package を取得して `packageSha256` とアーカイブの SHA-256 を照合し、安全に展開してから `sha256` と package 内 CLI entrypoint の SHA-256 を照合し、その entrypoint で stable / experimental schema を生成します。安定版 0.170.0 の互換リリースと 0.171.0 の最低版は、`codex app-server` を起動して `initialize` を完了する smoke test で確認します。0.171.0、0.172.0、0.173.0、0.174.0 の回帰 schema を対象版 0.175.0 と比較します。build と release job は展開済み package の 0.175.0 entrypoint を `CODEX_PATH` として渡します。CI の build job はさらに最新安定版の Windows x64 package を取得し、release metadata の公開 digest でアーカイブと内包 entrypoint を検証してから、`scripts/smoke-app-server.ps1` を使った非ブロッキング確認をその entrypoint に対して実行します。ローカル schema ビルドでは 0.175.0 package の実行ファイルを `CODEX_PATH` に設定してください:
 
 ```powershell
 $env:CODEX_PATH = "C:\path\to\codex.exe"

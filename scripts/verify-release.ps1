@@ -144,26 +144,45 @@ try {
         foreach ($version in $schemaVersions) {
             $versionCopy = [string]$version
             $versionCodexPath = $cliPaths[$versionCopy]
-            [void](Add-Scenario "app-server.initialize.$versionCopy" "smoke-app-server.ps1 -CodexPath <installed $versionCopy package entrypoint>" {
-                if ($versionCopy -eq [string]$manifestDefinition.targetVersion) {
-                    & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'smoke-app-server.ps1') -CodexPath $versionCodexPath -VerifyIdleUnload
-                }
-                else {
-                    & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'smoke-app-server.ps1') -CodexPath $versionCodexPath
-                }
-            } "app-server-initialize-$versionCopy.log")
+            $isSupportedVersion = $versionCopy -eq $minimumBoundaryVersion -or
+                $versionCopy -in $compatibilityVersions -or
+                $versionCopy -eq [string]$manifestDefinition.targetVersion
+            $sandboxBackends = if ($isSupportedVersion) { @('none', 'prefer-mxc', 'require-mxc', 'disable-mxc') } else { @('none') }
+            foreach ($backend in $sandboxBackends) {
+                $backendCopy = $backend
+                $verifyIdleUnload = $versionCopy -eq [string]$manifestDefinition.targetVersion -and $backendCopy -eq 'none'
+                $idleArgument = if ($verifyIdleUnload) { ' -VerifyIdleUnload' } else { '' }
+                $scenarioId = if ($backendCopy -eq 'none') { "app-server.initialize.$versionCopy" } else { "app-server.initialize.$versionCopy.$backendCopy" }
+                $null = Add-Scenario $scenarioId "smoke-app-server.ps1 -CodexPath <installed $versionCopy package entrypoint> -SandboxBackend $backendCopy$idleArgument" {
+                    $arguments = @(
+                        '-NoProfile', '-File', (Join-Path $PSScriptRoot 'smoke-app-server.ps1'),
+                        '-CodexPath', $versionCodexPath,
+                        '-SandboxBackend', $backendCopy
+                    )
+                    if ($verifyIdleUnload) { $arguments += '-VerifyIdleUnload' }
+                    & pwsh @arguments
+                } "app-server-initialize-$versionCopy-$backendCopy.log"
+            }
         }
     }
     else {
         foreach ($version in $schemaVersions) {
-            $manifest.scenarios.Add([ordered]@{
-                id = "app-server.initialize.$version"
-                class = 'Local-required'
-                status = 'not-run'
-                command = 'blocked by CLI complete-package installation failure'
-                exitCode = $null
-                log = $null
-            })
+            $versionCopy = [string]$version
+            $isSupportedVersion = $versionCopy -eq $minimumBoundaryVersion -or
+                $versionCopy -in $compatibilityVersions -or
+                $versionCopy -eq [string]$manifestDefinition.targetVersion
+            $sandboxBackends = if ($isSupportedVersion) { @('none', 'prefer-mxc', 'require-mxc', 'disable-mxc') } else { @('none') }
+            foreach ($backend in $sandboxBackends) {
+                $scenarioId = if ($backend -eq 'none') { "app-server.initialize.$versionCopy" } else { "app-server.initialize.$versionCopy.$backend" }
+                $manifest.scenarios.Add([ordered]@{
+                    id = $scenarioId
+                    class = 'Local-required'
+                    status = 'not-run'
+                    command = 'blocked by CLI complete-package installation failure'
+                    exitCode = $null
+                    log = $null
+                })
+            }
         }
     }
 

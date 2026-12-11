@@ -2,7 +2,7 @@
   "schemaVersion": 6,
   "repository": "openai/codex",
   "minimumVersion": "0.171.0",
-  "targetVersion": "0.174.0",
+  "targetVersion": "0.175.0",
   "minimumBoundary": {
     "version": "0.171.0",
     "tag": "rust-v0.171.0",
@@ -40,6 +40,19 @@
       "sha256": "943ad74573ce3d54e8d052600ce1a43e2aeeba8b9622743915ec4505c94409c4",
       "packageAsset": "codex-package-x86_64-pc-windows-msvc.tar.gz",
       "packageSha256": "046e192bf216ee99937a2fbfec376446a1aa3fc4983099e5f7b2f037c76b7bee"
+    },
+    "0.175.0": {
+      "tag": "rust-v0.175.0",
+      "asset": "codex-x86_64-pc-windows-msvc.exe",
+      "sha256": "69d0b85808aac67e80670ac1ef90f608957f8fb0460ecbb3c88c16d100c39403",
+      "packageAsset": "codex-package-x86_64-pc-windows-msvc.tar.gz",
+      "packageSha256": "d573b2f9ccf380d05a1628b2e17c991230e7efa7064c6899c98653c019a51886",
+      "arm64": {
+        "asset": "codex-aarch64-pc-windows-msvc.exe",
+        "sha256": "db572c5dc7f3a45e53c6db7a88eabfde4190ca8af586e03e89ad99c484c5afa2",
+        "packageAsset": "codex-package-aarch64-pc-windows-msvc.tar.gz",
+        "packageSha256": "0c67784fd30b62f56fa707cd734f8af5cfee473a4b4276a0a74ea292b979e477"
+      }
     }
   },
   "surfaces": {
@@ -55,7 +68,8 @@
   "regressionVersions": [
     "0.171.0",
     "0.172.0",
-    "0.173.0"
+    "0.173.0",
+    "0.174.0"
   ],
   "methodsByVersion": {
     "0.170.0": {
@@ -1060,13 +1074,215 @@
           "item/plan/delta"
         ]
       }
+    },
+    "0.175.0": {
+      "stable": {
+        "clientRequests": [
+          "initialize",
+          "account/login/cancel",
+          "thread/start",
+          "thread/resume",
+          "thread/list",
+          "thread/read",
+          "thread/turns/list",
+          "thread/items/list",
+          "thread/attachment/list",
+          "thread/attachment/add",
+          "thread/attachment/remove",
+          "thread/shellCommand",
+          "windowsSandbox/readiness",
+          "windowsSandbox/setupStart",
+          "config/read",
+          "configRequirements/read",
+          "model/list",
+          "permissionProfile/list",
+          "turn/start",
+          "turn/steer",
+          "turn/interrupt",
+          "account/read",
+          "account/login/start",
+          "account/logout",
+          "thread/compact/start",
+          "thread/fork",
+          "thread/goal/get",
+          "thread/goal/set",
+          "thread/goal/clear",
+          "review/start",
+          "mcpServerStatus/list",
+          "skills/list",
+          "feedback/upload",
+          "account/rateLimits/read",
+          "account/usage/read",
+          "mcpServer/oauth/login",
+          "account/gatewayOAuth/read",
+          "account/gatewayOAuth/login",
+          "account/gatewayOAuth/cancel",
+          "config/batchWrite",
+          "feedback/save",
+          "modelProvider/list",
+          "modelProvider/config/write",
+          "account/securitySetup/read",
+          "thread/archive",
+          "thread/unarchive",
+          "thread/delete",
+          "thread/revert",
+          "threadSection/list"
+        ],
+        "serverRequests": [
+          "item/commandExecution/requestApproval",
+          "item/fileChange/requestApproval",
+          "item/permissions/requestApproval",
+          "item/tool/requestUserInput",
+          "mcpServer/elicitation/request"
+        ],
+        "serverNotifications": [
+          "account/login/completed",
+          "account/updated",
+          "account/rateLimits/updated",
+          "skills/changed",
+          "turn/started",
+          "turn/completed",
+          "thread/closed",
+          "serverRequest/resolved",
+          "thread/settings/updated",
+          "thread/goal/updated",
+          "thread/goal/cleared",
+          "thread/compacted",
+          "thread/attachment/updated",
+          "item/started",
+          "item/completed",
+          "item/agentMessage/delta",
+          "item/reasoning/summaryTextDelta",
+          "item/commandExecution/outputDelta",
+          "turn/diff/updated",
+          "turn/plan/updated",
+          "thread/status/changed",
+          "configWarning",
+          "model/rerouted",
+          "model/verification",
+          "item/mcpToolCall/progress",
+          "windowsSandbox/setupCompleted",
+          "item/plan/delta",
+          "error",
+          "mcpServer/oauthLogin/completed",
+          "mcpServer/startupStatus/updated",
+          "account/gatewayOAuth/changed",
+          "thread/section/changed",
+          "thread/archived",
+          "thread/unarchived",
+          "thread/deleted",
+          "thread/reverted"
+        ],
+        "experimentalServerNotifications": [
+          "item/plan/delta"
+        ]
+      },
+      "experimental": {
+        "clientRequests": [
+          "initialize",
+          "thread/memory/read",
+          "accountSession/list",
+          "accountSession/switch",
+          "account/login/cancel",
+          "thread/start",
+          "thread/resume",
+          "thread/list",
+          "thread/read",
+          "thread/turns/list",
+          "thread/items/list",
+          "thread/attachment/list",
+          "thread/attachment/add",
+          "thread/attachment/remove",
+          "thread/shellCommand",
+          "windowsSandbox/readiness",
+          "windowsSandbox/setupStart",
+          "config/read",
+          "configRequirements/read",
+          "model/list",
+          "permissionProfile/list",
+          "turn/start",
+          "turn/steer",
+          "turn/interrupt",
+          "account/read",
+          "account/login/start",
+          "account/logout",
+          "thread/compact/start",
+          "thread/fork",
+          "thread/goal/get",
+          "thread/goal/set",
+          "thread/goal/clear",
+          "review/start",
+          "mcpServerStatus/list",
+          "skills/list",
+          "feedback/upload",
+          "account/rateLimits/read",
+          "account/usage/read",
+          "mcpServer/oauth/login",
+          "account/gatewayOAuth/read",
+          "account/gatewayOAuth/login",
+          "account/gatewayOAuth/cancel",
+          "thread/readState/update",
+          "config/batchWrite",
+          "feedback/save",
+          "thread/guardianReview",
+          "thread/prepareApprovedPlan",
+          "thread/search/stream",
+          "thread/search/stream/cancel"
+        ],
+        "serverRequests": [
+          "item/commandExecution/requestApproval",
+          "item/fileChange/requestApproval",
+          "item/permissions/requestApproval",
+          "item/tool/requestUserInput",
+          "mcpServer/elicitation/request"
+        ],
+        "serverNotifications": [
+          "account/login/completed",
+          "account/updated",
+          "account/rateLimits/updated",
+          "skills/changed",
+          "turn/started",
+          "turn/completed",
+          "thread/closed",
+          "serverRequest/resolved",
+          "thread/settings/updated",
+          "thread/goal/updated",
+          "thread/goal/cleared",
+          "thread/compacted",
+          "thread/attachment/updated",
+          "item/started",
+          "item/completed",
+          "item/agentMessage/delta",
+          "item/reasoning/summaryTextDelta",
+          "item/commandExecution/outputDelta",
+          "turn/diff/updated",
+          "turn/plan/updated",
+          "thread/status/changed",
+          "configWarning",
+          "model/rerouted",
+          "model/verification",
+          "item/mcpToolCall/progress",
+          "windowsSandbox/setupCompleted",
+          "item/plan/delta",
+          "error",
+          "mcpServer/oauthLogin/completed",
+          "mcpServer/startupStatus/updated",
+          "account/gatewayOAuth/changed",
+          "thread/readState/changed",
+          "thread/search/partial"
+        ],
+        "experimentalServerNotifications": [
+          "item/plan/delta"
+        ]
+      }
     }
   },
   "knownDifferences": {
     "0.171.0": {
       "stable": {
         "added": [
-          "v2/StartupGatewayOAuthChangedNotification.json"
+          "v2/StartupGatewayOAuthChangedNotification.json",
+          "v2/ThreadSampleTextDeltaNotification.json"
         ],
         "removed": [],
         "changed": [
@@ -1075,10 +1291,12 @@
           "DynamicToolCallResponse.json",
           "ServerNotification.json",
           "ServerRequest.json",
+          "v2/AccountRateLimitsUpdatedNotification.json",
           "v2/ConfigReadResponse.json",
           "v2/ConfigRequirementsReadResponse.json",
           "v2/ErrorNotification.json",
           "v2/FsGetMetadataResponse.json",
+          "v2/GetAccountRateLimitsResponse.json",
           "v2/ItemCompletedNotification.json",
           "v2/ItemStartedNotification.json",
           "v2/ListMcpServerStatusParams.json",
@@ -1086,6 +1304,7 @@
           "v2/McpServerStatusUpdatedNotification.json",
           "v2/ModelListResponse.json",
           "v2/NullableGatewayOAuthLoginParams.json",
+          "v2/NullableGetAccountRateLimitsParams.json",
           "v2/ReviewStartResponse.json",
           "v2/ThreadForkResponse.json",
           "v2/ThreadItemsListResponse.json",
@@ -1111,7 +1330,8 @@
           "v2/AccountVoiceSettingsReadResponse.json",
           "v2/AccountVoiceSettingsWriteParams.json",
           "v2/AccountVoiceSettingsWriteResponse.json",
-          "v2/StartupGatewayOAuthChangedNotification.json"
+          "v2/StartupGatewayOAuthChangedNotification.json",
+          "v2/ThreadSampleTextDeltaNotification.json"
         ],
         "removed": [],
         "changed": [
@@ -1120,11 +1340,13 @@
           "DynamicToolCallResponse.json",
           "ServerNotification.json",
           "ServerRequest.json",
+          "v2/AccountRateLimitsUpdatedNotification.json",
           "v2/BedrockSetupParams.json",
           "v2/ConfigReadResponse.json",
           "v2/ConfigRequirementsReadResponse.json",
           "v2/ErrorNotification.json",
           "v2/FsGetMetadataResponse.json",
+          "v2/GetAccountRateLimitsResponse.json",
           "v2/ItemCompletedNotification.json",
           "v2/ItemStartedNotification.json",
           "v2/ListMcpServerStatusParams.json",
@@ -1132,6 +1354,7 @@
           "v2/McpServerStatusUpdatedNotification.json",
           "v2/ModelListResponse.json",
           "v2/NullableGatewayOAuthLoginParams.json",
+          "v2/NullableGetAccountRateLimitsParams.json",
           "v2/ReviewStartResponse.json",
           "v2/ThreadDeleteParams.json",
           "v2/ThreadForkResponse.json",
@@ -1143,6 +1366,8 @@
           "v2/ThreadMetadataUpdateResponse.json",
           "v2/ThreadQueueStartResponse.json",
           "v2/ThreadReadResponse.json",
+          "v2/ThreadRealtimeItemCompletedNotification.json",
+          "v2/ThreadRealtimeItemStartedNotification.json",
           "v2/ThreadRealtimeListResponse.json",
           "v2/ThreadRealtimeStartParams.json",
           "v2/ThreadResumeResponse.json",
@@ -1158,16 +1383,15 @@
           "v2/ThreadUnarchiveResponse.json",
           "v2/TurnCompletedNotification.json",
           "v2/TurnStartedNotification.json",
-          "v2/TurnStartResponse.json",
-          "v2/ThreadRealtimeItemCompletedNotification.json",
-          "v2/ThreadRealtimeItemStartedNotification.json"
+          "v2/TurnStartResponse.json"
         ]
       }
     },
     "0.172.0": {
       "stable": {
         "added": [
-          "v2/StartupGatewayOAuthChangedNotification.json"
+          "v2/StartupGatewayOAuthChangedNotification.json",
+          "v2/ThreadSampleTextDeltaNotification.json"
         ],
         "removed": [],
         "changed": [
@@ -1176,14 +1400,17 @@
           "DynamicToolCallResponse.json",
           "ServerNotification.json",
           "ServerRequest.json",
+          "v2/AccountRateLimitsUpdatedNotification.json",
           "v2/ConfigReadResponse.json",
           "v2/ConfigRequirementsReadResponse.json",
           "v2/FsGetMetadataResponse.json",
+          "v2/GetAccountRateLimitsResponse.json",
           "v2/ItemCompletedNotification.json",
           "v2/ItemStartedNotification.json",
           "v2/ListMcpServerStatusParams.json",
           "v2/McpServerStatusUpdatedNotification.json",
           "v2/NullableGatewayOAuthLoginParams.json",
+          "v2/NullableGetAccountRateLimitsParams.json",
           "v2/ReviewStartResponse.json",
           "v2/ThreadForkResponse.json",
           "v2/ThreadItemsListResponse.json",
@@ -1207,7 +1434,8 @@
           "v2/AccountVoiceSettingsReadResponse.json",
           "v2/AccountVoiceSettingsWriteParams.json",
           "v2/AccountVoiceSettingsWriteResponse.json",
-          "v2/StartupGatewayOAuthChangedNotification.json"
+          "v2/StartupGatewayOAuthChangedNotification.json",
+          "v2/ThreadSampleTextDeltaNotification.json"
         ],
         "removed": [],
         "changed": [
@@ -1216,14 +1444,17 @@
           "DynamicToolCallResponse.json",
           "ServerNotification.json",
           "ServerRequest.json",
+          "v2/AccountRateLimitsUpdatedNotification.json",
           "v2/ConfigReadResponse.json",
           "v2/ConfigRequirementsReadResponse.json",
           "v2/FsGetMetadataResponse.json",
+          "v2/GetAccountRateLimitsResponse.json",
           "v2/ItemCompletedNotification.json",
           "v2/ItemStartedNotification.json",
           "v2/ListMcpServerStatusParams.json",
           "v2/McpServerStatusUpdatedNotification.json",
           "v2/NullableGatewayOAuthLoginParams.json",
+          "v2/NullableGetAccountRateLimitsParams.json",
           "v2/ReviewStartResponse.json",
           "v2/ThreadDeleteParams.json",
           "v2/ThreadForkResponse.json",
@@ -1238,6 +1469,7 @@
           "v2/ThreadRealtimeStartParams.json",
           "v2/ThreadResumeResponse.json",
           "v2/ThreadRevertResponse.json",
+          "v2/ThreadSampleParams.json",
           "v2/ThreadSearchPartialNotification.json",
           "v2/ThreadSearchResponse.json",
           "v2/ThreadStartedNotification.json",
@@ -1253,7 +1485,9 @@
     },
     "0.173.0": {
       "stable": {
-        "added": [],
+        "added": [
+          "v2/ThreadSampleTextDeltaNotification.json"
+        ],
         "removed": [],
         "changed": [
           "ClientRequest.json",
@@ -1261,11 +1495,14 @@
           "DynamicToolCallResponse.json",
           "ServerNotification.json",
           "ServerRequest.json",
+          "v2/AccountRateLimitsUpdatedNotification.json",
           "v2/ConfigRequirementsReadResponse.json",
+          "v2/GetAccountRateLimitsResponse.json",
           "v2/ItemCompletedNotification.json",
           "v2/ItemStartedNotification.json",
           "v2/ListMcpServerStatusParams.json",
           "v2/McpServerStatusUpdatedNotification.json",
+          "v2/NullableGetAccountRateLimitsParams.json",
           "v2/ReviewStartResponse.json",
           "v2/ThreadForkResponse.json",
           "v2/ThreadItemsListResponse.json",
@@ -1288,7 +1525,8 @@
         "added": [
           "v2/AccountVoiceSettingsReadResponse.json",
           "v2/AccountVoiceSettingsWriteParams.json",
-          "v2/AccountVoiceSettingsWriteResponse.json"
+          "v2/AccountVoiceSettingsWriteResponse.json",
+          "v2/ThreadSampleTextDeltaNotification.json"
         ],
         "removed": [],
         "changed": [
@@ -1297,11 +1535,14 @@
           "DynamicToolCallResponse.json",
           "ServerNotification.json",
           "ServerRequest.json",
+          "v2/AccountRateLimitsUpdatedNotification.json",
           "v2/ConfigRequirementsReadResponse.json",
+          "v2/GetAccountRateLimitsResponse.json",
           "v2/ItemCompletedNotification.json",
           "v2/ItemStartedNotification.json",
           "v2/ListMcpServerStatusParams.json",
           "v2/McpServerStatusUpdatedNotification.json",
+          "v2/NullableGetAccountRateLimitsParams.json",
           "v2/ReviewStartResponse.json",
           "v2/ThreadDeleteParams.json",
           "v2/ThreadForkResponse.json",
@@ -1316,6 +1557,7 @@
           "v2/ThreadRealtimeStartParams.json",
           "v2/ThreadResumeResponse.json",
           "v2/ThreadRevertResponse.json",
+          "v2/ThreadSampleParams.json",
           "v2/ThreadSearchPartialNotification.json",
           "v2/ThreadSearchResponse.json",
           "v2/ThreadStartedNotification.json",
@@ -1326,6 +1568,37 @@
           "v2/TurnCompletedNotification.json",
           "v2/TurnStartedNotification.json",
           "v2/TurnStartResponse.json"
+        ]
+      }
+    },
+    "0.174.0": {
+      "stable": {
+        "added": [
+          "v2/ThreadSampleTextDeltaNotification.json"
+        ],
+        "removed": [],
+        "changed": [
+          "ClientRequest.json",
+          "ServerNotification.json",
+          "v2/AccountRateLimitsUpdatedNotification.json",
+          "v2/ConfigRequirementsReadResponse.json",
+          "v2/GetAccountRateLimitsResponse.json",
+          "v2/NullableGetAccountRateLimitsParams.json"
+        ]
+      },
+      "experimental": {
+        "added": [
+          "v2/ThreadSampleTextDeltaNotification.json"
+        ],
+        "removed": [],
+        "changed": [
+          "ClientRequest.json",
+          "ServerNotification.json",
+          "v2/AccountRateLimitsUpdatedNotification.json",
+          "v2/ConfigRequirementsReadResponse.json",
+          "v2/GetAccountRateLimitsResponse.json",
+          "v2/NullableGetAccountRateLimitsParams.json",
+          "v2/ThreadSampleParams.json"
         ]
       }
     }

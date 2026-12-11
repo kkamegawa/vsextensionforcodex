@@ -578,6 +578,7 @@ public sealed partial class ChatViewModel
         OnPropertyChanged(nameof(ShowWindowsSandboxPanel));
         SyncTranscriptSandboxHeaderPresence();
         CheckWindowsSandboxReadinessCommand?.RaiseCanExecuteChanged();
+        OnWorktreeChangesStatusChanged(value.State, previousGeneration != value.Target?.Generation);
         if (previousGeneration != value.Target?.Generation)
         {
             artifactPreviewCache.Reset();
@@ -970,7 +971,7 @@ public sealed partial class ChatViewModel
                 : !result.IsLocalStdio
                     ? "Sandbox setup is available only for a local app-server connection."
                     : $"Setup readiness: {markdown.ToSafeText(result.Status).Trim()}";
-            WindowsSandboxBackendStatusText = result is { IsWindows: true, IsLocalStdio: true, BackendNotice: { Length: > 0 } notice }
+            WindowsSandboxBackendStatusText = result.BackendNotice is { Length: > 0 } notice
                 ? notice
                 : DefaultWindowsSandboxBackendStatusText;
             StartWindowsSandboxSetupCommand.RaiseCanExecuteChanged();
