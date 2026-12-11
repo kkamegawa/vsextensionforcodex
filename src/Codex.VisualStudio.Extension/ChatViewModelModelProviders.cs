@@ -295,6 +295,14 @@ public sealed partial class ChatViewModel
         bool activeProviderChanged = !string.Equals(previousActiveProviderId, CurrentModelProviderId, StringComparison.Ordinal);
         if (activeProviderChanged)
         {
+            InvalidateUsageForSelection();
+            if (IsUsageOpen)
+            {
+                _ = RefreshUsageAsync(force: false);
+            }
+        }
+        if (activeProviderChanged)
+        {
             Interlocked.Increment(ref modelProviderSelectionGeneration);
             SetModelProviderStatus(string.Empty);
         }
@@ -314,6 +322,7 @@ public sealed partial class ChatViewModel
         if (providerChanged)
         {
             Interlocked.Increment(ref modelProviderSelectionGeneration);
+            InvalidateUsageForSelection();
         }
 
         NotifyModelProviderPresentationChanged();
@@ -597,6 +606,14 @@ public sealed partial class ChatViewModel
                 ?? ModelProviders.FirstOrDefault()?.Id;
         SetSelectedModelProviderId(nextSelection, reloadModels: false);
         bool activeProviderChanged = !string.Equals(previousActiveProviderId, CurrentModelProviderId, StringComparison.Ordinal);
+        if (activeProviderChanged)
+        {
+            InvalidateUsageForSelection();
+            if (IsUsageOpen)
+            {
+                _ = RefreshUsageAsync(force: false);
+            }
+        }
 
         string? statusKey = result.DefaultWriteOutcomeUnknown
             ? "Provider.DefaultWriteOutcomeUnknown"

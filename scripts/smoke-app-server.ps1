@@ -1,6 +1,8 @@
 ﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$CodexPath,
+    [ValidateSet('none', 'prefer-mxc', 'require-mxc', 'disable-mxc')]
+    [string]$SandboxBackend = 'none',
     [int]$TimeoutSeconds = 60,
     [switch]$VerifyIdleUnload,
     [int]$IdleUnloadTimeoutSeconds = 100
@@ -16,6 +18,11 @@ if (-not (Test-Path -LiteralPath $CodexPath -PathType Leaf)) {
 
 $startInfo = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $CodexPath).Path)
 $startInfo.ArgumentList.Add('app-server')
+switch ($SandboxBackend) {
+    'prefer-mxc' { $startInfo.ArgumentList.Add('-c'); $startInfo.ArgumentList.Add('features.prefer_mxc=true') }
+    'require-mxc' { $startInfo.ArgumentList.Add('-c'); $startInfo.ArgumentList.Add('windows.sandbox=mxc') }
+    'disable-mxc' { $startInfo.ArgumentList.Add('-c'); $startInfo.ArgumentList.Add('windows.allow_mxc=false') }
+}
 $startInfo.UseShellExecute = $false
 $startInfo.RedirectStandardInput = $true
 $startInfo.RedirectStandardOutput = $true
@@ -86,7 +93,7 @@ try {
             capabilities = [ordered]@{ experimentalApi = $false }
         })
     $initialize = Read-Response 1 $TimeoutSeconds
-    Write-Host "codex app-server initialize succeeded (userAgent: $($initialize.result.userAgent))."
+    Write-Host "codex app-server initialize succeeded for $SandboxBackend (userAgent: $($initialize.result.userAgent))."
     Send-Notification 'initialized' ([ordered]@{})
 
     if ($VerifyIdleUnload) {

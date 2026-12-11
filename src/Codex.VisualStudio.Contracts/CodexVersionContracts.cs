@@ -4,12 +4,13 @@
 public static class SupportedCodexVersions
 {
     public const string Minimum = "0.171.0";
-    public const string Target = "0.174.0";
+    public const string Target = "0.175.0";
     public const string Tier170 = "0.170.0";
     public const string Tier171 = "0.171.0";
     public const string Tier172 = "0.172.0";
     public const string Tier173 = "0.173.0";
     public const string Tier174 = "0.174.0";
+    public const string Tier175 = "0.175.0";
 }
 
 // The features a connection may use. Computed once per connection from the initialize userAgent.
@@ -22,6 +23,7 @@ public enum CodexFeatureTier
     Tier172,
     Tier173,
     Tier174,
+    Tier175,
 }
 
 /// <summary>A Codex CLI version ordered by Semantic Versioning 2.0 precedence.</summary>
@@ -61,6 +63,8 @@ public sealed class CodexCliVersion
     private static CodexCliVersion Tier173Minimum { get; } = Parse(SupportedCodexVersions.Tier173);
 
     private static CodexCliVersion Tier174Minimum { get; } = Parse(SupportedCodexVersions.Tier174);
+
+    private static CodexCliVersion Tier175Minimum { get; } = Parse(SupportedCodexVersions.Tier175);
 
     public static CodexCliVersion Parse(string value)
         => TryParse(value, out CodexCliVersion? version)
@@ -132,6 +136,11 @@ public sealed class CodexCliVersion
                 && version.Prerelease is null
                     ? CodexFeatureTier.Tier170
                     : CodexFeatureTier.Unsupported;
+        }
+
+        if (version.CompareTo(Tier175Minimum) >= 0)
+        {
+            return CodexFeatureTier.Tier175;
         }
 
         if (version.CompareTo(Tier174Minimum) >= 0)

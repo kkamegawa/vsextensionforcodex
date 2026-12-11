@@ -14,7 +14,7 @@ public sealed class SupportedCodexVersionsTests
 
         Assert.AreEqual(6, root.GetProperty("schemaVersion").GetInt32());
         Assert.AreEqual("0.171.0", SupportedCodexVersions.Minimum);
-        Assert.AreEqual("0.174.0", SupportedCodexVersions.Target);
+        Assert.AreEqual("0.175.0", SupportedCodexVersions.Target);
         Assert.AreEqual(SupportedCodexVersions.Minimum, root.GetProperty("minimumVersion").GetString());
         Assert.AreEqual(SupportedCodexVersions.Target, root.GetProperty("targetVersion").GetString());
         Assert.AreEqual("0.170.0", SupportedCodexVersions.Tier170);
@@ -22,11 +22,12 @@ public sealed class SupportedCodexVersionsTests
         Assert.AreEqual("0.172.0", SupportedCodexVersions.Tier172);
         Assert.AreEqual("0.173.0", SupportedCodexVersions.Tier173);
         Assert.AreEqual("0.174.0", SupportedCodexVersions.Tier174);
+        Assert.AreEqual("0.175.0", SupportedCodexVersions.Tier175);
         CollectionAssert.AreEqual(
             new[] { "0.170.0" },
             root.GetProperty("compatibilityVersions").EnumerateArray().Select(version => version.GetString()).ToArray());
         CollectionAssert.AreEqual(
-            new[] { "0.171.0", "0.172.0", "0.173.0" },
+            new[] { "0.171.0", "0.172.0", "0.173.0", "0.174.0" },
             root.GetProperty("regressionVersions").EnumerateArray().Select(version => version.GetString()).ToArray());
     }
 
@@ -52,6 +53,8 @@ public sealed class SupportedCodexVersionsTests
     [DataRow("0.172.0", CodexFeatureTier.Tier172)]
     [DataRow("0.173.0", CodexFeatureTier.Tier173)]
     [DataRow("0.174.0", CodexFeatureTier.Tier174)]
+    [DataRow("0.175.0-alpha.1", CodexFeatureTier.Tier174)]
+    [DataRow("0.175.0", CodexFeatureTier.Tier175)]
     public void GetFeatureTierUsesTheSupportedVersionBoundaries(string version, CodexFeatureTier expected)
         => Assert.AreEqual(expected, CodexCliVersion.GetFeatureTier(CodexCliVersion.Parse(version)));
 
@@ -71,11 +74,15 @@ public sealed class SupportedCodexVersionsTests
     [DataRow("0.174.0-alpha.1", false)]
     [DataRow("0.174.0+build.7", false)]
     [DataRow("0.174.0", false)]
+    [DataRow("0.175.0-alpha.1", false)]
+    [DataRow("0.175.0", false)]
     [DataRow("0.173.0", false)]
     [DataRow("0.173.1", false)]
-    [DataRow("0.174.1-alpha.1", true)]
-    [DataRow("0.174.1", true)]
-    [DataRow("0.175.0", true)]
+    [DataRow("0.174.1-alpha.1", false)]
+    [DataRow("0.174.1", false)]
+    [DataRow("0.175.1-alpha.1", true)]
+    [DataRow("0.175.1", true)]
+    [DataRow("0.176.0", true)]
     public void IsNewerThanTargetUsesSemVerPrecedence(string version, bool expected)
         => Assert.AreEqual(expected, CodexCliVersion.Parse(version).IsNewerThanTarget);
 
