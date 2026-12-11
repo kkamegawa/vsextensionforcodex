@@ -6,6 +6,7 @@ This guide covers the extension's current implementation and Codex CLI 0.170–0
 
 ## Contents
 
+- [GPT-6.3 Astra](#gpt-63-astra)
 - [1. Choose the connection mode](#1-choose-the-connection-mode)
 - [2. Install the complete Windows CLI package](#2-install-the-complete-windows-cli-package)
 - [3. Authenticate the same CLI](#3-authenticate-the-same-cli)
@@ -16,6 +17,14 @@ This guide covers the extension's current implementation and Codex CLI 0.170–0
 - [8. Reconnect, rotate a token, or return to local](#8-reconnect-rotate-a-token-or-return-to-local)
 - [9. Diagnose configuration problems](#9-diagnose-configuration-problems)
 - [10. References and validation boundary](#10-references-and-validation-boundary)
+
+## GPT-6.3 Astra
+
+When you sign in with ChatGPT, GPT-6.3 Astra requires Codex CLI **0.177.1 or later** and model access for your account and workspace. Access rolls out in stages. [OpenAI's Codex model guidance](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+
+For Astra on Windows x64, use the [complete 0.177.3 package](https://github.com/openai/codex/releases/tag/rust-v0.177.3). In local mode, set `CODEX_PATH` to the new package's `bin\codex.exe` and restart Visual Studio. In remote mode, have the server operator update the CLI on the App Server host, then reconnect. Select **GPT-6.3 Astra** in a new conversation once it appears in the model list.
+
+On Windows x64, 0.177.1 and 0.177.3 both returned Astra in the extension Worker's model list. With ChatGPT sign-in, each App Server also completed a short text turn using Astra. This check covered the local Worker and App Server. Visual Studio rendering, Windows Arm64 and remote sessions were outside this check. The general contract and release validation target is **0.175.0**.
 
 ## 1. Choose the connection mode
 
