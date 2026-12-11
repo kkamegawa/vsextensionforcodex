@@ -1437,3 +1437,8 @@ Tracking: [Issue #384](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 - [ ] Run the native Windows Arm64 startup checks and GitHub CI for the published branch.
 - [ ] Complete Visual Studio Experimental Instance display/accessibility checks and Windows-to-Linux remote-session acceptance. The local process started, but the computer-use interface could not expose its window for screenshots; remote-host acceptance was not run.
 - [ ] Keep #389 and parent #384 open until the remaining integrated acceptance evidence is recorded.
+
+### 2026-12-12: GPT-6.3 Astra on Windows x64
+
+- [x] Verified the official 0.177.1 and 0.177.3 Windows x64 package and executable digests. The PR #390 Worker reached Ready and returned a visible Astra model with each version. Each App Server completed a short Astra text turn using ChatGPT sign-in in an ephemeral thread.
+- [x] Documented the Astra minimum of 0.177.1 and the Windows x64 recommendation of 0.177.3 under the 0.175.0 release validation target tracked by #385. Visual Studio rendering, Windows Arm64 and remote sessions remain unverified for Astra.

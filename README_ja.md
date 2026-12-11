@@ -15,6 +15,7 @@
 - Visual Studio 2026 18.12 以降 (Community / Professional / Enterprise)
 - [rust-v0.175.0 リリース](https://github.com/openai/codex/releases/tag/rust-v0.175.0) に含まれる公式 Windows 版 Codex CLI 0.175.0 パッケージ (x64 または Arm64)。正式な最低バージョンは 0.171.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。回帰確認の固定版は 0.171.0、0.172.0、0.173.0、0.174.0、推奨対象版は 0.175.0 です。
 - `codex login` でサインインできる ChatGPT アカウント
+- ChatGPT でサインインして GPT-6.3 Astra を使う場合は Codex CLI 0.177.1 以降が必要です。Windows x64 で Astra を使う場合は 0.177.3 を推奨します。[GPT-6.3 Astra の設定](doc/codex-cli-setup_ja.md#gpt-63-astra)を参照してください。
 
 ## セットアップ
 

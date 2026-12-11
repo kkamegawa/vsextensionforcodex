@@ -14,6 +14,7 @@ The extension is an out-of-process `Microsoft.VisualStudio.Extensibility` extens
 - Visual Studio 2026 18.12 or later (Community, Professional, or Enterprise)
 - The official Windows Codex CLI 0.175.0 package (x64 or Arm64) from the [rust-v0.175.0 release](https://github.com/openai/codex/releases/tag/rust-v0.175.0). The formal minimum is 0.171.0. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. Regression versions are pinned at 0.171.0, 0.172.0, 0.173.0, and 0.174.0; 0.175.0 is the recommended target.
 - A ChatGPT account that can sign in with `codex login`
+- For GPT-6.3 Astra with ChatGPT sign-in, use Codex CLI 0.177.1 or later. We recommend 0.177.3 for Astra on Windows x64. See [GPT-6.3 Astra setup](doc/codex-cli-setup.md#gpt-63-astra).
 
 ## Setup
 

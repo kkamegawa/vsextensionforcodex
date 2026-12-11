@@ -6,6 +6,7 @@
 
 ## 目次
 
+- [GPT-6.3 Astra](#gpt-63-astra)
 - [1. 接続方式を選ぶ](#1-接続方式を選ぶ)
 - [2. Windows 用 CLI の完全パッケージを導入する](#2-windows-用-cli-の完全パッケージを導入する)
 - [3. 同じ CLI で認証する](#3-同じ-cli-で認証する)
@@ -16,6 +17,14 @@
 - [8. 再接続・トークン更新・ローカルへの復帰](#8-再接続トークン更新ローカルへの復帰)
 - [9. 設定の問題を調べる](#9-設定の問題を調べる)
 - [10. 参照先と検証の範囲](#10-参照先と検証の範囲)
+
+## GPT-6.3 Astra
+
+ChatGPT でサインインして GPT-6.3 Astra を使うには、Codex CLI **0.177.1 以降**と、アカウントおよびワークスペースでのモデル利用権限が必要です。モデルは段階的に提供されます。[OpenAI の Codex モデル案内](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+
+Windows x64 で Astra を使う場合は、[0.177.3 の完全パッケージ](https://github.com/openai/codex/releases/tag/rust-v0.177.3)を使います。ローカル接続では `CODEX_PATH` に新しいパッケージの `bin\codex.exe` を指定し、Visual Studio を再起動します。リモート接続では、サーバー管理者が App Server ホスト側の CLI を更新した後に再接続します。モデル一覧に **GPT-6.3 Astra** が表示されたら、新しい会話で選択してください。
+
+Windows x64 の 0.177.1 と 0.177.3 で、拡張の Worker のモデル一覧に Astra が表示されるデータが返ることを確認しました。両版の App Server で ChatGPT にサインインし、Astra の短いテキスト応答も確認しました。検証対象はローカルの Worker と App Server です。Visual Studio の実画面、Windows Arm64、リモート接続は未検証です。一般の契約とリリース検証の対象は **0.175.0** です。
 
 ## 1. 接続方式を選ぶ
 
