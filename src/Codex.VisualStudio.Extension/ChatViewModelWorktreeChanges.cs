@@ -440,12 +440,12 @@ public sealed class WorktreeChangesPresentation : ObservableObject
             ? japanese ? "Worktree に未コミットの変更はありません。" : "There are no worktree changes."
             : japanese ? $"{count} 件の変更" : $"{count} worktree changes.";
         bool hasSelectedPath = result.SelectedRelativePath is not null;
-        SelectedPathText = hasSelectedPath ? markdown.ToSafeText(result.SelectedRelativePath!).Trim() : string.Empty;
+        SelectedPathText = hasSelectedPath ? SafeMarkdownService.ToSafeLiteralText(result.SelectedRelativePath!) : string.Empty;
         SelectedDiffText = !hasSelectedPath
             ? string.Empty
             : string.IsNullOrWhiteSpace(result.SelectedDiff)
                 ? japanese ? "この変更にはテキスト差分がありません。" : "No text diff is available for this change."
-                : markdown.ToSafeText(result.SelectedDiff!).TrimEnd();
+                : SafeMarkdownService.ToSafeLiteralText(result.SelectedDiff!);
         IsLoading = false;
 
         OnPropertyChanged(nameof(HasStaged));
@@ -507,8 +507,8 @@ public sealed class WorktreeChangePresentationItem
     {
         Category = item.Category;
         RelativePath = item.RelativePath;
-        string path = markdown.ToSafeText(item.RelativePath).Trim();
-        string previousPath = markdown.ToSafeText(item.PreviousRelativePath ?? string.Empty).Trim();
+        string path = SafeMarkdownService.ToSafeLiteralText(item.RelativePath);
+        string previousPath = SafeMarkdownService.ToSafeLiteralText(item.PreviousRelativePath ?? string.Empty);
         string location = previousPath.Length > 0 ? $"{previousPath} → {path}" : path;
         ChangeText = markdown.ToSafeText(item.ChangeKind).Trim();
         DisplayText = $"{ChangeText}: {location}";
