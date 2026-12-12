@@ -11,6 +11,8 @@ public sealed partial class ChatViewModel
     private static readonly string[] ReasoningSummaryModeIds = ["auto", "concise", "detailed", "none"];
     private readonly string reasoningSummaryHelpText = LocalizedStrings.Get("ReasoningSummary.HelpText");
     private string selectedReasoningSummaryId = DefaultReasoningSummaryMode;
+    private string confirmedReasoningSummaryId = DefaultReasoningSummaryMode;
+    private bool isSavingReasoningSummary;
     private string reasoningSummaryStatusText = LocalizedStrings.Get("ReasoningSummary.Status.UsingCli");
     private string? reasoningSummaryReadPartition;
     private long? reasoningSummaryReadOwnerGeneration;
@@ -35,16 +37,16 @@ public sealed partial class ChatViewModel
         {
             string? normalized = NormalizeReasoningSummaryId(value);
             if (normalized is null
-                || !IsReasoningSummaryAvailable
+                || !IsReasoningSummaryEditable
+                || isSavingReasoningSummary
                 || string.Equals(selectedReasoningSummaryId, normalized, StringComparison.Ordinal))
             {
                 return;
             }
 
-            string previousMode = selectedReasoningSummaryId;
             selectedReasoningSummaryId = normalized;
             OnPropertyChanged();
-            _ = SaveReasoningSummaryAsync(normalized, previousMode);
+            _ = SaveReasoningSummaryAsync(normalized);
         }
     }
 
@@ -56,7 +58,7 @@ public sealed partial class ChatViewModel
             && version.CompareTo(CodexCliVersion.Parse(SupportedCodexVersions.Tier174)) >= 0;
 
     [DataMember]
-    public bool IsReasoningSummaryEditable => Status.State == WorkerConnectionState.Ready;
+    public bool IsReasoningSummaryEditable => Status.State == WorkerConnectionState.Ready && !isSavingReasoningSummary;
 
     [DataMember]
     public string ReasoningSummaryHelpText
@@ -78,6 +80,8 @@ public sealed partial class ChatViewModel
         if (reasoningSummaryObservedOwner is OwnerSnapshot previousOwner && previousOwner != currentOwner)
         {
             Interlocked.Increment(ref reasoningSummaryOperation);
+            isSavingReasoningSummary = false;
+            OnPropertyChanged(nameof(IsReasoningSummaryEditable));
             reasoningSummaryReadPartition = null;
             reasoningSummaryReadOwnerGeneration = null;
             reasoningSummaryReadConnectionGeneration = null;
@@ -147,12 +151,25 @@ public sealed partial class ChatViewModel
                 }
             }).ConfigureAwait(false);
         }
+        finally
+        {
+            await OnUiAsync(() =>
+            {
+                if (IsCurrentOwner(owner) && operation == Volatile.Read(ref reasoningSummaryOperation))
+                {
+                    isSavingReasoningSummary = false;
+                    OnPropertyChanged(nameof(IsReasoningSummaryEditable));
+                }
+            }).ConfigureAwait(false);
+        }
     }
 
-    private async Task SaveReasoningSummaryAsync(string requestedMode, string previousMode)
+    private async Task SaveReasoningSummaryAsync(string requestedMode)
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         long operation = Interlocked.Increment(ref reasoningSummaryOperation);
+        isSavingReasoningSummary = true;
+        OnPropertyChanged(nameof(IsReasoningSummaryEditable));
         ReasoningSummaryStatusText = LocalizedStrings.Get("ReasoningSummary.Status.Saving");
         try
         {
@@ -163,7 +180,7 @@ public sealed partial class ChatViewModel
             {
                 if (IsCurrentOwner(owner) && operation == Volatile.Read(ref reasoningSummaryOperation))
                 {
-                    ApplyReasoningSummaryResult(result, requestedMode, previousMode);
+                    ApplyReasoningSummaryResult(result, requestedMode);
                 }
             }).ConfigureAwait(false);
         }
@@ -177,20 +194,20 @@ public sealed partial class ChatViewModel
             {
                 if (IsCurrentOwner(owner) && operation == Volatile.Read(ref reasoningSummaryOperation))
                 {
-                    RestoreReasoningSummarySelection(previousMode);
+                    RestoreReasoningSummarySelection(confirmedReasoningSummaryId);
                     ReasoningSummaryStatusText = LocalizedStrings.Get("ReasoningSummary.Status.SaveFailed");
                 }
             }).ConfigureAwait(false);
         }
     }
 
-    private void ApplyReasoningSummaryResult(ReasoningSummarySettingResult result, string? requestedMode, string? previousMode = null)
+    private void ApplyReasoningSummaryResult(ReasoningSummarySettingResult result, string? requestedMode)
     {
         if (!result.IsSupported)
         {
-            if (previousMode is not null)
+            if (requestedMode is not null)
             {
-                RestoreReasoningSummarySelection(previousMode);
+                RestoreReasoningSummarySelection(confirmedReasoningSummaryId);
             }
 
             ReasoningSummaryStatusText = result.UnavailableReason ?? LocalizedStrings.Get("ReasoningSummary.Status.Unavailable");
@@ -200,12 +217,13 @@ public sealed partial class ChatViewModel
         string? effectiveMode = NormalizeReasoningSummaryId(result.EffectiveMode);
         if (effectiveMode is not null)
         {
+            confirmedReasoningSummaryId = effectiveMode;
             selectedReasoningSummaryId = effectiveMode;
             OnPropertyChanged(nameof(SelectedReasoningSummaryId));
         }
         else if (requestedMode is not null)
         {
-            RestoreReasoningSummarySelection(previousMode ?? DefaultReasoningSummaryMode);
+            RestoreReasoningSummarySelection(confirmedReasoningSummaryId);
             ReasoningSummaryStatusText = LocalizedStrings.Get("ReasoningSummary.Status.SaveFailed");
             return;
         }
@@ -256,9 +274,11 @@ public sealed partial class ChatViewModel
 
     private string GetStatusProviderDisplayText()
     {
-        string provider = string.IsNullOrWhiteSpace(Status.ModelProviderName)
-            ? Status.ModelProviderId ?? string.Empty
-            : Status.ModelProviderName;
+        string provider = CurrentModelProviderName;
+        if (string.IsNullOrWhiteSpace(provider))
+        {
+            provider = CurrentModelProviderId ?? string.Empty;
+        }
         provider = markdown.ToSafeText(provider).Replace('\r', ' ').Replace('\n', ' ').Trim();
         return provider.Length == 0 ? "(not reported)" : provider.Length > 80 ? provider[..80] : provider;
     }
@@ -266,14 +286,14 @@ public sealed partial class ChatViewModel
     private string FormatServerConfirmedPermissionStatus(string? threadId)
     {
         EffectiveApprovalState? state = null;
-        if (SelectedThread is { } selected
+        if (threadId is not null && string.Equals(Status.ThreadId, threadId, StringComparison.Ordinal))
+        {
+            state = Status.EffectiveApprovalState;
+        }
+        else if (SelectedThread is { } selected
             && string.Equals(selected.Id, threadId, StringComparison.Ordinal))
         {
             state = selected.EffectiveApprovalState;
-        }
-        else if (threadId is null || string.Equals(Status.ThreadId, threadId, StringComparison.Ordinal))
-        {
-            state = Status.EffectiveApprovalState;
         }
 
         string Safe(string? value)

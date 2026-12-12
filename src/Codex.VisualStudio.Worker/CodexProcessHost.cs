@@ -352,6 +352,23 @@ public sealed class CodexProcessHost : ICodexProcessHost
         eventDiagnostics?.Write("appserver/connection", "local_transport_started", "local");
     }
 
+    internal static bool IsLegacyStartupVersion(string output)
+    {
+        const string prefix = "codex-cli ";
+        string text = output.Trim();
+        return text.StartsWith(prefix, StringComparison.Ordinal)
+            && CodexCliVersion.TryParse(text[prefix.Length..], out CodexCliVersion? version)
+            && version is { Major: 0, Minor: >= 170 and <= 173 };
+    }
+
+    private static async Task<bool> IsLegacyStartupCliAsync(string path, string workingDirectory, CancellationToken token)
+    {
+        ProcessStartInfo command = CreateCommandStartInfo(path, workingDirectory, ["--version"]);
+        BoundedProcessResult result = await BoundedProcessRunner.RunAsync(
+            command.FileName, command.ArgumentList.ToArray(), command.WorkingDirectory, TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+        return result.ExitCode == 0 && !result.TimedOut && IsLegacyStartupVersion(result.StandardOutput);
+    }
+
     public async Task<bool> PrepareManagedStartupAsync(
         string codexPath,
         string workingDirectory,
@@ -364,6 +381,11 @@ public sealed class CodexProcessHost : ICodexProcessHost
             ThrowIfDisposed();
             await StopCoreAsync(cancellationToken).ConfigureAwait(false);
             string resolvedCodexPath = CodexExecutableResolver.Resolve(codexPath);
+            if (await IsLegacyStartupCliAsync(resolvedCodexPath, workingDirectory, cancellationToken).ConfigureAwait(false))
+            {
+                return false;
+            }
+
             ProcessStartInfo startInfo = CreateCommandStartInfo(
                 resolvedCodexPath,
                 workingDirectory,

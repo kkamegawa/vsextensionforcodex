@@ -3181,6 +3181,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return false;
         }
 
+        if (result.RequiresManagedStartupSignIn)
+        {
+            this.workingDirectory = workingDirectory;
+        }
+
         if (workerStartFailed)
         {
             // Recovery validates its target against the current root, which a first start has
@@ -4787,6 +4792,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             && item.OwnerGeneration == notification.OwnerGeneration);
         if (existing is not null)
         {
+            if (value.Kind == ConversationEventKind.TurnCompleted)
+            {
+                FinishTurnError(existing, value);
+                return;
+            }
+
             existing.Text = markdown.ToSafeText(value.Text ?? string.Empty).Trim();
             existing.IsRetryingTurnError = value.WillRetry == true;
             return;
@@ -4821,8 +4832,30 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             && item.IsRetryingTurnError);
         if (existing is not null)
         {
+            FinishTurnError(existing, value);
+        }
+    }
+
+    private void FinishTurnError(ChatItemViewModel existing, ConversationEvent value)
+    {
+        if (!existing.IsRetryingTurnError)
+        {
+            return;
+        }
+
+        existing.IsRetryingTurnError = false;
+        if (value.CompletionStatus == TurnCompletionStatus.Completed)
+        {
             existing.Text = LocalizedStrings.Get("Diagnostics.TurnError.RetrySucceeded");
-            existing.IsRetryingTurnError = false;
+        }
+        else if (value.CompletionStatus == TurnCompletionStatus.Failed && !string.IsNullOrWhiteSpace(value.ErrorReason)
+            && !string.IsNullOrWhiteSpace(value.Text))
+        {
+            existing.Text = markdown.ToSafeText(value.Text).Trim();
+        }
+        else
+        {
+            existing.Text = existing.Text.Replace(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), string.Empty, StringComparison.Ordinal).Trim();
         }
     }
 
@@ -6346,6 +6379,35 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
     }
 
+    private static (int Start, int End, bool HasNewThreadOption) GetCompletionToken(
+        string text, int commandEnd, SlashCommandId command)
+    {
+        int start = commandEnd;
+        bool hasNewThreadOption = false;
+        while (true)
+        {
+            while (start < text.Length && char.IsWhiteSpace(text[start]))
+            {
+                start++;
+            }
+
+            int end = start;
+            while (end < text.Length && !char.IsWhiteSpace(text[end]))
+            {
+                end++;
+            }
+
+            if (command != SlashCommandId.Review || hasNewThreadOption || end == text.Length
+                || !text.AsSpan(start, end - start).Equals(SlashCommandArgumentParser.NewThreadOption, StringComparison.OrdinalIgnoreCase))
+            {
+                return (start, end, hasNewThreadOption);
+            }
+
+            hasNewThreadOption = true;
+            start = end;
+        }
+    }
+
     private bool TryShowSlashArgumentCompletions(string text)
     {
         int commandEnd = text.IndexOfAny([' ', '\t', '\r', '\n']);
@@ -6366,21 +6428,15 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return false;
         }
 
-        int argumentStart = commandEnd + 1;
-        while (argumentStart < text.Length && char.IsWhiteSpace(text[argumentStart]))
-        {
-            argumentStart++;
-        }
-
-        int argumentEnd = text.IndexOfAny([' ', '\t', '\r', '\n'], argumentStart);
-        if (argumentEnd < 0)
-        {
-            argumentEnd = text.Length;
-        }
-
+        var (argumentStart, argumentEnd, hasNewThreadOption) = GetCompletionToken(text, commandEnd, definition.Id);
         string argumentPrefix = text.Substring(argumentStart, argumentEnd - argumentStart);
         SlashCommandSuggestionDescriptor command = CreateSlashCommandSuggestion(definition);
         SlashCommandOptionDescriptor[] choices = command.Options?.ToArray() ?? [];
+        if (hasNewThreadOption)
+        {
+            choices = choices.Where(static choice => choice.Value != SlashCommandArgumentParser.NewThreadOption).ToArray();
+        }
+
         if (choices.Any(choice => string.Equals(choice.Value, argumentPrefix, StringComparison.OrdinalIgnoreCase)))
         {
             SlashCommands.CloseSuggestions();
@@ -6411,7 +6467,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (matches.Length == 0)
         {
             SlashCommands.ShowSuggestions([]);
-            SlashCommands.ShowStatus(LocalizedStrings.Get("SlashCommand.ArgumentNoMatches"));
+            if (definition.Id is not (SlashCommandId.Review or SlashCommandId.Goal))
+            {
+                SlashCommands.ShowStatus(LocalizedStrings.Get("SlashCommand.ArgumentNoMatches"));
+            }
             return true;
         }
 
@@ -6433,28 +6492,19 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return;
         }
 
-        int commandEnd = ComposerText.IndexOfAny([' ', '\t', '\r', '\n']);
-        if (commandEnd <= 1)
+        string text = suggestion.CompletionSourceText;
+        int commandEnd = text.IndexOfAny([' ', '\t', '\r', '\n']);
+        if (commandEnd <= 1 || !slashCommandCatalog.TryFind(text[1..commandEnd], out SlashCommandDefinition? definition)
+            || definition is null)
         {
             return;
         }
 
-        int argumentStart = commandEnd + 1;
-        while (argumentStart < ComposerText.Length && char.IsWhiteSpace(ComposerText[argumentStart]))
-        {
-            argumentStart++;
-        }
-
-        int argumentEnd = ComposerText.IndexOfAny([' ', '\t', '\r', '\n'], argumentStart);
-        if (argumentEnd < 0)
-        {
-            argumentEnd = ComposerText.Length;
-        }
-
+        var (argumentStart, argumentEnd, _) = GetCompletionToken(text, commandEnd, definition.Id);
         SetComposerText(string.Concat(
-            ComposerText.AsSpan(0, argumentStart),
+            text.AsSpan(0, argumentStart),
             suggestion.ArgumentValue,
-            ComposerText.AsSpan(argumentEnd)));
+            text.AsSpan(argumentEnd)));
         SlashCommands.CloseSuggestions();
     }
 
@@ -9431,12 +9481,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
             // The error notification and turn/completed can report the same failure; one row shows it.
             if (value.Kind is ConversationEventKind.Error or ConversationEventKind.TurnCompleted
-                && value.ErrorReason is not null
+                && (value.ErrorReason is not null || value.WillRetry == true)
                 && !string.IsNullOrWhiteSpace(value.Text))
             {
                 ShowTurnError(value, notification);
             }
-            else if (isTurnCompleted && value.CompletionStatus == TurnCompletionStatus.Completed)
+            else if (isTurnCompleted)
             {
                 ResolveRetriedTurnError(value, notification);
             }

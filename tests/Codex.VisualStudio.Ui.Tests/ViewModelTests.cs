@@ -8988,7 +8988,7 @@ public sealed partial class ViewModelTests
                 ThreadId = threadId,
                 TurnId = "turn-capacity",
                 ErrorReason = "policyCapacityUnavailable",
-                Text = errorText,
+                Text = kind == ConversationEventKind.Error ? errorText : "Generic failure",
             });
         }
 
@@ -9072,6 +9072,25 @@ public sealed partial class ViewModelTests
 
         Assert.AreEqual(terminalText, failedRetryItem.Text);
         Assert.IsFalse(failedRetryItem.IsRetryingTurnError);
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.Error,
+            ThreadId = threadId,
+            TurnId = "interrupted",
+            WillRetry = true,
+            Text = "Detailed failure.\n" + LocalizedStrings.Get("Diagnostics.TurnError.Retrying"),
+        });
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnCompleted,
+            ThreadId = threadId,
+            TurnId = "interrupted",
+            CompletionStatus = TurnCompletionStatus.Interrupted,
+        });
+        ChatItemViewModel interrupted = vm.Items.Single(item => item.ItemId == "turn-error-interrupted");
+        Assert.IsFalse(interrupted.IsRetryingTurnError);
+        Assert.AreEqual("Detailed failure.", interrupted.Text);
     }
 
     [TestMethod]
@@ -10041,8 +10060,10 @@ public sealed partial class ViewModelTests
     [TestMethod]
     [DataRow("/goal", "pa", "pause")]
     [DataRow("/review", "cus", "custom")]
+    [DataRow("/review --new-thread", "cus", "custom")]
+    [DataRow("/review  --NEW-THREAD\t", "ba", "base")]
     [DataRow("/approve", "au", "auto")]
-    public async Task ChatViewModel_SlashCommandArgumentCompletion_ReplacesOnlyTheFirstArgument(
+    public async Task ChatViewModel_SlashCommandArgumentCompletion_ReplacesOnlyTheTargetArgument(
         string command,
         string prefix,
         string completionValue)
@@ -10066,11 +10087,21 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    [DataRow("/goal explain the tests")]
+    [DataRow("/review review the patch")]
+    public void ChatViewModel_FreeTextArgumentsDoNotAnnounceMissingChoices(string text)
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false) { ComposerText = text };
+        Assert.IsFalse(vm.SlashCommands.IsSuggestionOpen);
+        Assert.AreNotEqual(LocalizedStrings.Get("SlashCommand.ArgumentNoMatches"), vm.SlashCommands.StatusAnnouncement);
+    }
+
+    [TestMethod]
     public void ChatViewModel_SlashCommandArgumentCompletion_AnnouncesWhenNoOptionsMatch()
     {
         using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false)
         {
-            ComposerText = "/goal xyz",
+            ComposerText = "/approve xyz",
         };
 
         Assert.IsFalse(vm.SlashCommands.IsSuggestionOpen);

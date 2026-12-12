@@ -122,6 +122,8 @@ public partial interface ICodexSessionService : IAsyncDisposable
     event Func<ThreadAttachmentUpdatedEvent, CancellationToken, Task>? ThreadAttachmentUpdated;
 
     string? ActiveThreadId { get; }
+    string? ActiveModelProviderId => null;
+    string? ActiveModelProviderName => null;
 
     string? EffectiveModelId => null;
 
@@ -551,6 +553,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     public event Func<ThreadAttachmentUpdatedEvent, CancellationToken, Task>? ThreadAttachmentUpdated;
 
     public string? ActiveThreadId { get; private set; }
+    private ThreadSummary? activeProviderThread;
+    public string? ActiveModelProviderId => activeProviderThread?.Id == ActiveThreadId ? activeProviderThread?.ModelProviderId : null;
+    public string? ActiveModelProviderName => activeProviderThread?.Id == ActiveThreadId ? activeProviderThread?.ModelProviderName : null;
 
     public string? EffectiveModelId => effectiveThreadModelId;
 
@@ -1964,6 +1969,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         lock (turnStateLock)
         {
             ResetTurnStateForThread(summary.Id);
+            activeProviderThread = summary;
             ActiveThreadId = summary.Id;
         }
         effectiveThreadModelId = summary.EffectiveModelId ?? ReadEffectiveModelId(result);
@@ -2388,6 +2394,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         lock (turnStateLock)
         {
             ResetTurnStateForThread(summary.Id);
+            activeProviderThread = summary;
             ActiveThreadId = summary.Id;
         }
         effectiveThreadModelId = summary.EffectiveModelId ?? ReadEffectiveModelId(result);
@@ -3407,6 +3414,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             if (thread?.Id is { } forkedThreadId)
             {
                 ResetTurnStateForThread(forkedThreadId);
+                activeProviderThread = thread;
                 ActiveThreadId = forkedThreadId;
             }
 
@@ -5587,11 +5595,15 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             output.Kind = ConversationEventKind.ThreadClosed;
             output.Text = "The conversation was closed by the app-server and can be joined again.";
         }
-        else if (method == "turn/completed"
-            && ReadTurnErrorReason(parameters, context.FeatureTier) is { } turnErrorReason)
+        else if (method == "turn/completed")
         {
-            output.ErrorReason = turnErrorReason;
-            output.Text = BuildTurnErrorText(parameters, turnErrorReason);
+            string? turnErrorReason = ReadTurnErrorReason(parameters, context.FeatureTier);
+            if (turnErrorReason is not null
+                || ReadTurnCompletionStatus(parameters) is TurnCompletionStatus.Failed or TurnCompletionStatus.Interrupted)
+            {
+                output.ErrorReason = turnErrorReason;
+                output.Text = BuildTurnErrorText(parameters, turnErrorReason);
+            }
         }
         string? delta = GetString(parameters, "delta") ?? GetString(parameters, "text");
         if (delta is not null && streamingBuffer is not null)
@@ -8563,18 +8575,21 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             {
                 lock (context.McpOAuthCompletionLock)
                 {
-                    if (hasRuntimeStatus)
-                    {
-                        context.McpStartupRuntimeStatuses.TryRemove(registrationKey, out _);
-                    }
-                    else if (TryGetMcpStartupRuntimeStatus(
+                    if (TryGetMcpStartupRuntimeStatus(
                         context,
                         registrationKey,
                         out McpRuntimeStatus startupStatus,
                         out long? measuredDurationMs))
                     {
-                        runtimeStatus = startupStatus;
+                        if (!hasRuntimeStatus)
+                        {
+                            runtimeStatus = startupStatus;
+                        }
                         startupDurationMs = measuredDurationMs ?? startupDurationMs;
+                        if (hasRuntimeStatus)
+                        {
+                            context.McpStartupRuntimeStatuses.TryRemove(registrationKey, out _);
+                        }
                     }
                 }
             }
