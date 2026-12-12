@@ -1,5 +1,6 @@
 ﻿using System.Buffers.Binary;
 using System.IO.Compression;
+using System.Text.Json;
 using Codex.VisualStudio.Contracts;
 using Codex.VisualStudio.Worker;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -93,6 +94,21 @@ public sealed class DailyUseArtifactStoreTests
             "{\"turn\":{\"error\":{\"codexErrorInfo\":{\"inferenceHookDenied\":{}}}}}");
         Assert.AreEqual("inferenceHookDenied", CodexSessionService.ReadTurnErrorReason(inferenceHook.RootElement));
         AssertLocalizedTurnError("Diagnostics.TurnError.InferenceHookDenied", "inferenceHookDenied");
+    }
+
+    [TestMethod]
+    [DataRow("apiKeySpendLimitExceeded", "Diagnostics.TurnError.ApiKeySpendLimitExceeded")]
+    [DataRow("projectSpendLimitExceeded", "Diagnostics.TurnError.ProjectSpendLimitExceeded")]
+    [DataRow("organizationSpendLimitExceeded", "Diagnostics.TurnError.OrganizationSpendLimitExceeded")]
+    public void SpendLimitReasonsRemainDistinctFromSessionBudget(string reason, string resourceKey)
+    {
+        using JsonDocument payload = JsonDocument.Parse($"{{\"error\":{{\"codexErrorInfo\":\"{reason}\"}}}}");
+
+        Assert.AreEqual(reason, CodexSessionService.ReadTurnErrorReason(payload.RootElement));
+        AssertLocalizedTurnError(resourceKey, reason);
+        string spendLimitMessage = LocalizedStrings.Get(resourceKey);
+        string sessionBudgetMessage = LocalizedStrings.Get("Diagnostics.TurnError.SessionBudgetExceeded");
+        Assert.AreNotEqual(sessionBudgetMessage, spendLimitMessage);
     }
 
     private static void AssertLocalizedTurnError(string resourceKey, string reason)

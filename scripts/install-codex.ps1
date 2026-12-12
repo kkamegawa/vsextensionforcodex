@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    # 'latest', a pinned release, or the separately declared minimum support boundary.
+    # 'latest', a contract pin, or the separately declared minimum support boundary.
     [ValidatePattern('^(latest|\d+\.\d+\.\d+)$')]
     [string]$Version = 'latest',
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) 'codex-cli'),

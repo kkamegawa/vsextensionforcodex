@@ -719,13 +719,13 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
-    public async Task ThreadSearchUsesStableSingleResponseMethodForTargetCli169()
+    public async Task ThreadSearchUsesStableSingleResponseMethodForCompatibleCli170()
     {
         var connection = new RecordingConnection
         {
             AsyncHandler = (method, _, _) => method switch
             {
-                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" })),
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.170.0" })),
                 "thread/search" => Task.FromResult(JsonSerializer.SerializeToElement(new
                 {
                     data = new[]

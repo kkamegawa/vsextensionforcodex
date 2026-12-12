@@ -21,7 +21,10 @@ public sealed record SlashCommandSuggestionDescriptor(
     string ScopeLabel = "",
     string SelectionId = "",
     string BrandColor = "",
-    bool IsSelectable = true);
+    bool IsSelectable = true,
+    bool IsArgumentCompletion = false,
+    string ArgumentValue = "",
+    string CompletionSourceText = "");
 
 public sealed record SlashCommandSubmission(
     string CommandName,
@@ -337,6 +340,20 @@ public sealed class SlashCommandPresentationViewModel : ObservableObject
             return;
         }
 
+        if (suggestion.IsArgumentCompletion)
+        {
+            // Argument completions are edits to the composer, not command selection. Let
+            // the owner validate the source text before it changes either the text or the
+            // currently displayed suggestions. This also keeps refreshed suggestions open
+            // when a stale completion is clicked after the composer has changed.
+            if (suggestionAccepted is not null)
+            {
+                await suggestionAccepted(suggestion).ConfigureAwait(false);
+            }
+
+            return;
+        }
+
         ActiveCommand = suggestion;
         ShowArgumentInput = suggestion.ShowArgumentInput;
         Options.Clear();
@@ -467,6 +484,9 @@ public sealed class SlashCommandSuggestionViewModel
         IsSkill = descriptor.IsSkill;
         ScopeLabel = markdown.ToSafeText(descriptor.ScopeLabel).Trim();
         SelectionId = descriptor.SelectionId;
+        IsArgumentCompletion = descriptor.IsArgumentCompletion;
+        ArgumentValue = descriptor.ArgumentValue;
+        CompletionSourceText = descriptor.CompletionSourceText;
         // "Transparent" (not an empty string) so every row remains a valid BrushConverter
         // input. High Contrast never honors an app-server-supplied color: it always falls
         // back to Visual Studio theme resources, so the accent is suppressed entirely.
@@ -498,6 +518,12 @@ public sealed class SlashCommandSuggestionViewModel
 
     [DataMember]
     public bool IsSkill { get; }
+
+    internal bool IsArgumentCompletion { get; }
+
+    internal string ArgumentValue { get; }
+
+    internal string CompletionSourceText { get; }
 
     [DataMember]
     public string ScopeLabel { get; }

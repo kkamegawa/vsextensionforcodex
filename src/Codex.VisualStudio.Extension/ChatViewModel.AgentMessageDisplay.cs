@@ -251,7 +251,7 @@ public sealed partial class ChatViewModel
                 item.AgentDisplayDecision,
                 decision)!;
             item.AgentDisplayDecision = effectiveDecision;
-            SafeMarkdownRenderResult rendered = markdown.ToSafeTextAndBlocks(
+            SafeMarkdownRenderResult rendered = inertAgentMarkdown.ToSafeTextAndBlocks(
                 effectiveDecision.GetDisplayText(item.Text) ?? string.Empty);
             SetTranscriptText(item, rendered.Text);
             if (item.UsesBlockRendering)
@@ -309,7 +309,7 @@ public sealed partial class ChatViewModel
                 item.AgentDisplayDecision,
                 new AgentMessageDisplayDecision { Mode = AgentMessageDisplayMode.Suppress })!;
             item.AgentDisplayDecision = decision;
-            SafeMarkdownRenderResult rendered = markdown.ToSafeTextAndBlocks(decision.GetDisplayText(item.Text) ?? string.Empty);
+            SafeMarkdownRenderResult rendered = inertAgentMarkdown.ToSafeTextAndBlocks(decision.GetDisplayText(item.Text) ?? string.Empty);
             SetTranscriptText(item, rendered.Text);
             if (item.UsesBlockRendering)
             {
@@ -338,6 +338,8 @@ public sealed partial class ChatViewModel
             }
         }
     }
+
+    private readonly SafeMarkdownService inertAgentMarkdown = new();
 
     private void RenderCompletedAgentMessage(
         ConversationEvent value,
@@ -383,7 +385,7 @@ public sealed partial class ChatViewModel
             if (value.Text is not null || !historyMayDisplayParts)
             {
                 string? historyDisplayText = decision is null ? value.Text : decision.GetDisplayText(value.Text);
-                SafeMarkdownRenderResult historyRendered = markdown.ToSafeTextAndBlocks(historyDisplayText ?? string.Empty);
+                SafeMarkdownRenderResult historyRendered = (historyMayDisplayParts ? markdown : inertAgentMarkdown).ToSafeTextAndBlocks(historyDisplayText ?? string.Empty);
                 SetTranscriptText(existing, historyRendered.Text);
                 existing.UpdateBlocks(historyRendered.Blocks);
             }
@@ -426,7 +428,7 @@ public sealed partial class ChatViewModel
             return;
         }
 
-        SafeMarkdownRenderResult rendered = markdown.ToSafeTextAndBlocks(displayText ?? string.Empty);
+        SafeMarkdownRenderResult rendered = (decision is null or { Mode: AgentMessageDisplayMode.Show } ? markdown : inertAgentMarkdown).ToSafeTextAndBlocks(displayText ?? string.Empty);
         string historyKey = string.Concat(
             owner.StatePartitionFingerprint,
             ":",

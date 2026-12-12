@@ -49,7 +49,7 @@ public sealed partial class CodexSessionServiceTests
         {
             Handler = (method, _) => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "thread/start" => JsonSerializer.SerializeToElement(new { thread = new { id = "new-thread" } }),
                 _ => JsonSerializer.SerializeToElement(new { }),
             },
@@ -72,7 +72,7 @@ public sealed partial class CodexSessionServiceTests
         {
             AsyncHandler = (method, _, _) => method switch
             {
-                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" })),
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" })),
                 "model/list" => Task.FromException<JsonElement>(new IOException("model list unavailable")),
                 _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
             },
@@ -96,7 +96,7 @@ public sealed partial class CodexSessionServiceTests
         {
             Handler = (method, _) => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "thread/start" => JsonSerializer.SerializeToElement(new { thread = new { id = "new-thread" } }),
                 _ => JsonSerializer.SerializeToElement(new { }),
             },
@@ -151,7 +151,7 @@ public sealed partial class CodexSessionServiceTests
         {
             Handler = (method, _) => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "thread/start" => JsonSerializer.SerializeToElement(new { thread = new { id = "new-thread" } }),
                 _ => JsonSerializer.SerializeToElement(new { }),
             },
@@ -191,7 +191,7 @@ public sealed partial class CodexSessionServiceTests
         {
             Handler = (method, _) => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "thread/resume" => JsonSerializer.SerializeToElement(new
                 {
                     thread = new { id = "saved-thread", modelProvider = new { id = "azure", name = "Azure" } },
@@ -230,7 +230,7 @@ public sealed partial class CodexSessionServiceTests
         {
             Handler = (method, _) => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "model/list" => JsonSerializer.SerializeToElement(new
                 {
                     data = new[] { new { model = "azure-model", isDefault = true } },
@@ -276,7 +276,7 @@ public sealed partial class CodexSessionServiceTests
         {
             Handler = (method, _) => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
                 "model/list" => JsonSerializer.SerializeToElement(new
                 {
                     data = new[] { new { model = "azure-model", isDefault = true } },
@@ -320,7 +320,7 @@ public sealed partial class CodexSessionServiceTests
     {
         foreach ((string version, bool canChangeDefault, bool unsupported) in new[]
         {
-            ("0.169.0", false, false),
+            ("0.170.0", false, false),
             ("0.168.0", true, true),
         })
         {
@@ -359,7 +359,7 @@ public sealed partial class CodexSessionServiceTests
         {
             AsyncHandler = (method, _, _) => method switch
             {
-                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" })),
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.170.0" })),
                 "modelProvider/list" => Task.FromResult(ProviderCatalogResponse(catalogReads++ == 0 ? "openai" : "azure", canChangeDefault: true)),
                 "config/value/write" => Task.FromException<JsonElement>(new IOException("write transport ended")),
                 _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
@@ -387,7 +387,7 @@ public sealed partial class CodexSessionServiceTests
         {
             AsyncHandler = (method, _, token) => method switch
             {
-                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" })),
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.170.0" })),
                 "modelProvider/list" => ReadCatalog(token),
                 "config/value/write" => CancelWrite(cancellation),
                 _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
@@ -423,7 +423,7 @@ public sealed partial class CodexSessionServiceTests
         {
             AsyncHandler = (method, _, _) => method switch
             {
-                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" })),
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.170.0" })),
                 "modelProvider/list" when catalogReads++ == 0 => Task.FromResult(ProviderCatalogResponse("openai", canChangeDefault: true)),
                 "modelProvider/list" => Task.FromException<JsonElement>(new IOException("catalog read failed")),
                 "config/value/write" => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
@@ -604,7 +604,7 @@ public sealed partial class CodexSessionServiceTests
         {
             AsyncHandler = (method, parameters, _) => method switch
             {
-                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" })),
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.170.0" })),
                 "modelProvider/list" => Task.FromResult(ProviderCatalogResponse(defaultProviderId, canChangeDefault: true)),
                 "config/value/write" => WriteDefault(parameters),
                 _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
@@ -670,8 +670,8 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
-    [DataRow("0.169.0", "config/value/write", "modelProvider/default/set")]
     [DataRow("0.170.0", "config/value/write", "modelProvider/default/set")]
+    [DataRow("0.170.1", "config/value/write", "modelProvider/default/set")]
     [DataRow("0.171.0", "modelProvider/default/set", "config/value/write")]
     public async Task DefaultProviderMutationDoesNotFallbackAfterMethodNotFound(string version, string expectedMethod, string fallbackMethod)
     {
@@ -711,7 +711,7 @@ public sealed partial class CodexSessionServiceTests
         {
             AsyncHandler = (method, _, _) => method switch
             {
-                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" })),
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.170.0" })),
                 "modelProvider/list" => Task.FromResult(JsonSerializer.SerializeToElement(new
                 {
                     defaultProviderId = catalogReads++ < 2 ? "provider-129" : "provider-128",
@@ -745,7 +745,7 @@ public sealed partial class CodexSessionServiceTests
         var connection = new RecordingConnection
         {
             AsyncHandler = (method, _, _) => method == "initialize"
-                ? Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }))
+                ? Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }))
                 : Task.FromResult(JsonSerializer.SerializeToElement(new { })),
         };
         connection.GatewayOAuthReadHandler = (parameters, _) =>
@@ -808,7 +808,7 @@ public sealed partial class CodexSessionServiceTests
         var connection = new RecordingConnection
         {
             AsyncHandler = (method, _, _) => method == "initialize"
-                ? Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }))
+                ? Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }))
                 : Task.FromResult(JsonSerializer.SerializeToElement(new { })),
         };
         connection.GatewayOAuthReadHandler = (_, _) => Task.FromResult(JsonSerializer.SerializeToElement(new
@@ -835,7 +835,7 @@ public sealed partial class CodexSessionServiceTests
         var connection = new RecordingConnection
         {
             AsyncHandler = (method, _, _) => method == "initialize"
-                ? Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" }))
+                ? Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }))
                 : Task.FromResult(JsonSerializer.SerializeToElement(new { })),
         };
         connection.GatewayOAuthReadHandler = (parameters, _) =>
@@ -867,7 +867,7 @@ public sealed partial class CodexSessionServiceTests
         {
             AsyncHandler = (method, _, token) => method switch
             {
-                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.169.0" })),
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" })),
                 "modelProvider/list" => WaitForCatalogCancellation(token),
                 _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
             },

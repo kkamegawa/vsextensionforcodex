@@ -11,7 +11,20 @@
         throw 'The Codex contract manifest minimumBoundary must define a version.'
     }
 
-    return @($boundaryVersion) + @($Manifest.releases.PSObject.Properties.Name | Where-Object { $_ -ne $boundaryVersion })
+    $versions = @($boundaryVersion) + @($Manifest.compatibilityVersions) + @($Manifest.regressionVersions) + @([string]$Manifest.targetVersion)
+    return @($versions | Select-Object -Unique)
+}
+
+function Get-CodexCiTestVersions {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Manifest)
+
+    $minimum = [string]$Manifest.minimumBoundary.version
+    $maximum = [string]$Manifest.ciMaximumVersion
+    if ([string]::IsNullOrWhiteSpace($maximum)) {
+        throw 'The Codex contract manifest must define ciMaximumVersion.'
+    }
+    return @(($minimum, $maximum) | Select-Object -Unique)
 }
 
 function Get-CodexReleaseDefinition {
@@ -40,11 +53,10 @@ function Get-CodexMethodVersion {
         [Parameter(Mandatory)][string]$Version
     )
 
-    if ($null -ne $Manifest.minimumBoundary -and $Version -eq [string]$Manifest.minimumBoundary.version) {
-        return [string]$Manifest.minimumBoundary.schemaEquivalentVersion
+    if ($Version -eq [string]$Manifest.ciMaximumVersion) {
+        return [string]$Manifest.targetVersion
     }
-
     return $Version
 }
 
-Export-ModuleMember -Function Get-CodexSchemaVersions, Get-CodexReleaseDefinition, Get-CodexMethodVersion
+Export-ModuleMember -Function Get-CodexSchemaVersions, Get-CodexCiTestVersions, Get-CodexReleaseDefinition, Get-CodexMethodVersion

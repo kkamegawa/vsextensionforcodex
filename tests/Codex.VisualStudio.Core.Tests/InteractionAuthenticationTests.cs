@@ -319,7 +319,7 @@ public sealed class InteractionAuthenticationTests
     {
         foreach ((string version, bool experimentalApi, bool identityEnabled) in new[]
         {
-            ("0.169.0", true, false),
+            ("0.170.0", true, false),
             ("0.170.2", true, false),
             ("0.171.0", false, false),
             ("0.171.0", true, true),
@@ -372,7 +372,7 @@ public sealed class InteractionAuthenticationTests
     {
         foreach ((string version, bool experimentalApi, bool identityEnabled) in new[]
         {
-            ("0.169.0", true, false),
+            ("0.170.0", true, false),
             ("0.170.2", true, false),
             ("0.171.0", false, false),
             ("0.171.0", true, true),
@@ -560,24 +560,29 @@ public sealed class InteractionAuthenticationTests
 
         await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
         {
-            name = "docs", environmentId = "env-a", status = "ready",
+            name = "docs", environmentId = "env-a", status = "ready", durationMs = 1_250,
         });
         McpServerStatusInfo ready = (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
         Assert.AreEqual(McpRuntimeStatus.Connected, ready.RuntimeStatus,
             "A matching ready notification must be used when inventory omits runtimeStatus.");
+        Assert.AreEqual(1_250L, ready.StartupDurationMs,
+            "The startup duration must be retained with the matching server and environment status.");
 
         await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
         {
-            name = "docs", environmentId = "env-a", status = "failed", failureReason = "reauthenticationRequired",
+            name = "docs", environmentId = "env-a", status = "failed", failureReason = "reauthenticationRequired", durationMs = 2_300,
         });
         McpServerStatusInfo reauthenticationRequired = (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
         Assert.AreEqual(McpRuntimeStatus.AuthenticationRequired, reauthenticationRequired.RuntimeStatus,
             "The latest matching startup notification must supersede the earlier ready state.");
+        Assert.AreEqual(2_300L, reauthenticationRequired.StartupDurationMs);
 
         timeProvider.Advance(TimeSpan.FromMinutes(3));
         McpServerStatusInfo expired = (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
         Assert.AreEqual(McpRuntimeStatus.Unknown, expired.RuntimeStatus,
             "An expired startup notification must become unknown rather than falsely reporting not started.");
+        Assert.IsNull(expired.StartupDurationMs,
+            "A stale runtime status must not retain its startup duration.");
         McpServerStatusInfo stillUnknown = (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
         Assert.AreEqual(McpRuntimeStatus.Unknown, stillUnknown.RuntimeStatus,
             "Later inventory refreshes must not turn an expired startup notification back into a false not-started state.");
@@ -872,7 +877,7 @@ public sealed class InteractionAuthenticationTests
     {
         foreach ((string version, bool allowsLegacyLiteral) in new[]
         {
-            ("0.169.0", true), ("0.170.2", true), ("0.171.0", true),
+            ("0.170.0", true), ("0.170.2", true), ("0.171.0", true),
         })
         {
             var connection = new RecordingConnection
@@ -1514,7 +1519,7 @@ public sealed class InteractionAuthenticationTests
     {
         foreach ((string version, bool experimentalApi) in new[]
         {
-            ("0.169.0", false),
+            ("0.170.0", false),
             ("0.170.2", true),
             ("0.171.0", true),
         })
@@ -1539,7 +1544,7 @@ public sealed class InteractionAuthenticationTests
     {
         foreach ((string version, bool experimentalApi) in new[]
         {
-            ("0.169.0", false),
+            ("0.170.0", false),
             ("0.170.2", false),
             ("0.171.0", true),
         })
