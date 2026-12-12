@@ -1451,7 +1451,8 @@ Tracking: [Issue #384](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 - [x] Addressed the 13 previously unresolved Copilot threads covering atomic usage publication, worktree request scope and reset behavior, provider-scoped usage reads and notifications, custom-provider availability, bounded rate-limit merges, and the outer spend-control flag.
 - [x] Release solution build passed with 0 warnings and 0 errors. Release Core tests passed 1,007 with 5 environment-dependent skips and 0 failures; Release UI tests passed 863 with 3 environment-dependent skips and 0 failures.
 - [x] This local build used the cached 0.171.0 schema output because the pinned 0.171.0 CLI executable was unavailable. The schema-cache validator was bypassed for this local build only; no generated schema cache or validation bypass is committed.
-- [ ] GitHub CI for the updated branch and Visual Studio Experimental Instance acceptance remain pending. Windows-to-Linux live verification remains waived and unverified; remote worktree diff is tracked separately in #392.
+- [x] GitHub Actions CI run #504 passed for the PR #390 review implementation: contract-manifest, 0.171.0/0.177.3 schema generation and verification, Release build, Core/UI tests, and ARM64 smoke check.
+- [ ] Visual Studio Experimental Instance acceptance remains pending. Windows-to-Linux live verification remains waived and unverified; remote worktree diff is tracked separately in #392.
 ### 2026-12-12: GPT-6.3 Astra on Windows x64
 
 - [x] Verified the official 0.177.1 and 0.177.3 Windows x64 package and executable digests. The PR #390 Worker reached Ready and returned a visible Astra model with each version. Each App Server completed a short Astra text turn using ChatGPT sign-in in an ephemeral thread.

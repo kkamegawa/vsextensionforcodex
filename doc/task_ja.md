@@ -125,7 +125,8 @@
 - [x] 未解決だったCopilotスレッド13件に対応しました。利用量の原子的な反映、worktree要求のスコープと選択変更時のリセット、provider単位の利用量読み取りと通知、カスタムproviderでの利用量表示、rate-limitの安全なマージ、外側のspend-controlフラグを修正しました。
 - [x] Releaseソリューションビルドは警告0件・エラー0件。Release Coreテストは1,007件成功、環境依存のスキップ5件、失敗0件。Release UIテストは863件成功、環境依存のスキップ3件、失敗0件。
 - [x] このローカルビルドでは、固定版0.171.0のCLI実行ファイルが環境になかったため、既存の0.171.0スキーマを使用しました。この実行に限りスキーマキャッシュ検証を迂回しています。生成スキーマや検証迂回はコミットしていません。
-- [ ] 更新ブランチのGitHub CIとVisual Studio Experimental Instanceでの受け入れ確認は未完了です。WindowsからLinuxへの実接続確認は免除・未検証です。リモート差分表示は #392 で別途追跡します。
+- [x] GitHub Actions CI run #504でPR #390のレビュー対応を検証しました。contract-manifest、0.171.0/0.177.3のスキーマ生成・検証、Releaseビルド、Core/UIテスト、ARM64 smoke checkが成功しました。
+- [ ] Visual Studio Experimental Instanceでの受け入れ確認は未完了です。WindowsからLinuxへの実接続確認は免除・未検証です。リモート差分表示は #392 で別途追跡します。
 ### 2026-12-12: Windows x64 での GPT-6.3 Astra
 
 - [x] 公式の 0.177.1 と 0.177.3 の Windows x64 パッケージおよび実行ファイルのハッシュを検証しました。両版で PR #390 の Worker が Ready になり、一覧に Astra を返しました。両版の App Server で ChatGPT にサインインし、一時的な会話で Astra の短いテキスト応答を確認しました。
