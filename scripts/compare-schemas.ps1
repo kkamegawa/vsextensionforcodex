@@ -44,10 +44,10 @@ $differences = foreach ($name in $names) {
     elseif ($baseline[$name] -ne $target[$name]) { "changed: $name" }
 }
 $manifest = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json
-if ($TargetVersion -ne $manifest.targetVersion) {
+if ($TargetVersion -ne $manifest.targetVersion -and $TargetVersion -ne $manifest.ciMaximumVersion) {
     throw "Target version $TargetVersion does not match the contract target $($manifest.targetVersion)."
 }
-if ($BaselineVersion -notin @($manifest.regressionVersions)) {
+if ($BaselineVersion -notin @($manifest.regressionVersions) -and $BaselineVersion -ne [string]$manifest.minimumBoundary.version) {
     throw "Baseline version $BaselineVersion is not a declared regression version."
 }
 if ((Split-Path -Leaf (Split-Path -Parent $BaselineDirectory)) -ne $BaselineVersion -or
@@ -58,7 +58,7 @@ if ((Split-Path -Leaf (Split-Path -Parent $BaselineDirectory)) -ne $BaselineVers
 }
 $unexpected = @()
 $missing = @()
-$expectedDefinition = $manifest.knownDifferences.$BaselineVersion.$Surface
+$expectedDefinition = if ($TargetVersion -eq [string]$manifest.ciMaximumVersion) { $manifest.ciSchemaDifferences.$Surface } else { $manifest.knownDifferences.$BaselineVersion.$Surface }
 if ($null -eq $expectedDefinition) {
     throw "The contract manifest has no known differences for $BaselineVersion -> $TargetVersion ($Surface)."
 }

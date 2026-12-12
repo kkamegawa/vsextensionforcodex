@@ -3836,8 +3836,8 @@ public sealed partial class CodexSessionServiceTests
                             limit = "unlimited",
                             remainingPercent = 75,
                             resetsAt = 1_800_000_000L,
-                            spendControlReached = false,
                         },
+                        spendControlReached = false,
                     },
                 })
                 : JsonSerializer.SerializeToElement(new { }),
@@ -3855,7 +3855,7 @@ public sealed partial class CodexSessionServiceTests
         Assert.AreEqual("usd", result.RateLimits?.IndividualLimit?.Unit);
         Assert.AreEqual(75, result.RateLimits?.IndividualLimit?.RemainingPercent);
         Assert.AreEqual(1_800_000_000L, result.RateLimits?.IndividualLimit?.ResetsAt);
-        Assert.AreEqual(false, result.RateLimits?.IndividualLimit?.SpendControlReached);
+        Assert.AreEqual(false, result.RateLimits?.SpendControlReached);
     }
 
     [TestMethod]

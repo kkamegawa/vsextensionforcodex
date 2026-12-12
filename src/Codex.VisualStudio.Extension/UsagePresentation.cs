@@ -243,7 +243,7 @@ public sealed class UsagePresentation : ObservableObject
         ToolbarText = summaryRemaining.HasValue ? $"{summaryRemaining.Value}% remaining" : "Usage";
         StatusText = result?.UsageUnavailable == true
             ? HasProvider ? $"Usage is unavailable for {ProviderText}." : "Usage is unavailable."
-            : rateLimit?.IndividualLimit?.SpendControlReached == true
+            : rateLimit?.SpendControlReached == true
                 ? HasProvider ? $"Monthly spend limit reached for {ProviderText}." : "Monthly spend limit reached."
                 : summaryRemaining.HasValue
             ? HasProvider ? $"{ProviderText}: {ToolbarText}" : ToolbarText
@@ -305,6 +305,12 @@ public sealed class UsagePresentation : ObservableObject
                 return exact[0].Value;
             }
 
+            if (result.RateLimits is { } singular
+                && string.Equals(singular.LimitId, activeProviderId, StringComparison.OrdinalIgnoreCase))
+            {
+                return singular;
+            }
+
             if (IsCodexProvider(activeProviderId))
             {
                 KeyValuePair<string, RateLimitInfo>[] codexFallback = result.RateLimitsByLimitId
@@ -317,7 +323,9 @@ public sealed class UsagePresentation : ObservableObject
                 }
             }
 
-            return IsCodexProvider(activeProviderId) ? result.RateLimits : null;
+            return IsCodexProvider(activeProviderId)
+                && (string.IsNullOrEmpty(result.RateLimits?.LimitId) || IsCodexProvider(result.RateLimits.LimitId))
+                ? result.RateLimits : null;
         }
 
         if (HasReportedUsage(result.RateLimits) || result.RateLimits?.Credits is not null)
@@ -339,7 +347,7 @@ public sealed class UsagePresentation : ObservableObject
             : null;
     }
 
-    private static bool IsCodexProvider(string providerId)
+    internal static bool IsCodexProvider(string providerId)
         => string.Equals(providerId, "codex", StringComparison.OrdinalIgnoreCase)
             || string.Equals(providerId, "openai", StringComparison.OrdinalIgnoreCase)
             || string.Equals(providerId, "openai-codex", StringComparison.OrdinalIgnoreCase);
@@ -452,7 +460,7 @@ public sealed class UsagePresentation : ObservableObject
             ? $"{used} of {limit}"
             : used is not null ? used : $"Limit {limit}";
         var details = new List<string> { $"Monthly spend: {amount}" };
-        if (individualLimit.RemainingPercent is int remaining)
+        if (individualLimit.Limit != "unlimited" && individualLimit.RemainingPercent is int remaining)
         {
             details.Add($"{Math.Clamp(remaining, 0, 100)}% remaining");
         }

@@ -265,6 +265,45 @@ public sealed class GitWorktreeChangesReaderTests
     }
 
     [TestMethod]
+    public async Task ReadAsync_ExplainsStatusTimeoutAndOutputLimits()
+    {
+        string root = Path.GetTempPath();
+        string gitDirectory = Path.Combine(root, ".git");
+
+        async Task<WorktreeChangesResult> ReadWithStatus(BoundedProcessResult status)
+        {
+            BoundedProcessRun run = (_, arguments, _, _, _) => Task.FromResult(
+                arguments.Contains("--show-toplevel", StringComparer.Ordinal)
+                    ? new BoundedProcessResult(0, root + Environment.NewLine, string.Empty, false)
+                    : arguments.Contains("--absolute-git-dir", StringComparer.Ordinal)
+                        ? new BoundedProcessResult(0, gitDirectory + Environment.NewLine, string.Empty, false)
+                        : arguments.Contains("config", StringComparer.Ordinal)
+                            ? new BoundedProcessResult(0, string.Empty, string.Empty, false)
+                            : status);
+            return await new GitWorktreeChangesReader(run).ReadAsync(
+                root,
+                null,
+                null,
+                CancellationToken.None);
+        }
+
+        WorktreeChangesResult timeout = await ReadWithStatus(new BoundedProcessResult(null, string.Empty, string.Empty, true));
+        Assert.AreEqual(WorktreeChangesAvailability.Unavailable, timeout.Availability);
+        Assert.AreEqual("Git status did not respond before the timeout.", timeout.UnavailableReason);
+
+        WorktreeChangesResult oversized = await ReadWithStatus(new BoundedProcessResult(
+            0, new string('x', 256 * 1024), string.Empty, false));
+        Assert.AreEqual(WorktreeChangesAvailability.Unavailable, oversized.Availability);
+        Assert.AreEqual("Git status output exceeds the review size limit.", oversized.UnavailableReason);
+
+        string tooManyRecords = string.Concat(Enumerable.Repeat("?? file.cs\0", 501));
+        WorktreeChangesResult tooMany = await ReadWithStatus(new BoundedProcessResult(0, tooManyRecords, string.Empty, false));
+        Assert.AreEqual(WorktreeChangesAvailability.Available, tooMany.Availability);
+        Assert.AreEqual(501, tooMany.TotalCount);
+        Assert.HasCount(500, tooMany.Changes);
+    }
+
+    [TestMethod]
     public async Task ReadAsync_PropagatesCancellationToTheGitProcess()
     {
         var runStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

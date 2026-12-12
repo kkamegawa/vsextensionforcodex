@@ -575,6 +575,9 @@ public sealed class GetRateLimitsRequest : OwnerScopedRequest
 {
     [DataMember]
     public string? ThreadId { get; set; }
+
+    [DataMember]
+    public string? ModelProviderId { get; set; }
 }
 
 public sealed class ReadReasoningSummaryRequest : OwnerScopedRequest
@@ -1734,8 +1737,7 @@ public sealed class CreditsInfo
     public string? Balance { get; set; }
 }
 
-public sealed class RateLimitInfo
-{
+public sealed class RateLimitInfo {
     public string? LimitId { get; set; }
 
     public string? LimitName { get; set; }
@@ -1743,6 +1745,8 @@ public sealed class RateLimitInfo
     public string? PlanType { get; set; }
 
     public string? ReachedType { get; set; }
+
+    public bool? SpendControlReached { get; set; }
 
     public RateLimitWindowInfo? Primary { get; set; }
 
@@ -1765,8 +1769,6 @@ public sealed class IndividualRateLimitInfo
     public int? RemainingPercent { get; set; }
 
     public long? ResetsAt { get; set; }
-
-    public bool? SpendControlReached { get; set; }
 }
 
 // Integer micro-units as reported by the server. A null value is unknown and is never zero.

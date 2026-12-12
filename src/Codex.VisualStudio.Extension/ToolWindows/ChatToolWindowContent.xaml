@@ -1043,7 +1043,8 @@
                       <TextBlock Margin="0,0,0,5" FontWeight="SemiBold" TextWrapping="Wrap"
                                  Text="{Binding WorktreeChanges.SelectedPathText}"
                                  Visibility="{Binding WorktreeChanges.HasSelectedDiff, Converter={StaticResource BoolToVis}}"
-                                 AutomationProperties.Name="Selected worktree file" />
+                                 AutomationProperties.Name="{Binding WorktreeChanges.SelectedPathText}"
+                                 AutomationProperties.HelpText="Selected worktree file" />
                       <TextBox MinHeight="250" MaxHeight="500" Padding="6"
                                Text="{Binding WorktreeChanges.SelectedDiffText, Mode=OneWay}"
                                IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap"
@@ -1218,6 +1219,16 @@
                      Visibility="{Binding HasRecoveryStatus, Converter={StaticResource BoolToVis}}"
                      AutomationProperties.Name="Connection recovery status"
                      AutomationProperties.LiveSetting="Polite" />
+          <WrapPanel Margin="0,4,0,0"
+                      Visibility="{Binding ShowRemoteManagedPolicyPanel, Converter={StaticResource BoolToVis}}"
+                      AutomationProperties.Name="Remote managed execution policy">
+            <TextBlock VerticalAlignment="Center" Text="{Binding WindowsSandboxBackendStatusText}" TextWrapping="Wrap" />
+            <Button Margin="6,0,0,0" Content="Check managed policy"
+                    Command="{Binding CheckWindowsSandboxReadinessCommand}"
+                    Style="{StaticResource SmallRoundButtonStyle}"
+                    AutomationProperties.Name="Check remote managed execution policy"
+                    AutomationProperties.HelpText="Reads the effective configuration and managed execution policy on the remote app-server." />
+          </WrapPanel>
         </StackPanel>
       </Grid>
     </Border>

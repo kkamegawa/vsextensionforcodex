@@ -265,7 +265,7 @@ public partial interface ICodexSessionService : IAsyncDisposable
 
     Task<UploadFeedbackResult> UploadFeedbackAsync(UploadFeedbackRequest request, CancellationToken cancellationToken);
 
-    Task<RateLimitsResult> GetRateLimitsAsync(string? threadId, CancellationToken cancellationToken);
+    Task<RateLimitsResult> GetRateLimitsAsync(string? threadId, CancellationToken cancellationToken, string? modelProviderId = null);
 
     Task<ReasoningSummarySettingResult> ReadReasoningSummaryAsync(CancellationToken cancellationToken);
 
@@ -3922,7 +3922,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         return new UploadFeedbackResult { ThreadId = GetString(result, "threadId") };
     }
 
-    public async Task<RateLimitsResult> GetRateLimitsAsync(string? threadId, CancellationToken cancellationToken)
+    public async Task<RateLimitsResult> GetRateLimitsAsync(string? threadId, CancellationToken cancellationToken, string? modelProviderId = null)
     {
         var parameters = new Dictionary<string, object?>();
         if (!string.IsNullOrWhiteSpace(threadId))
@@ -3934,7 +3934,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             "account/rateLimits/read",
             parameters,
             TimeSpan.FromSeconds(15),
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken,
+            modelProviderId: modelProviderId).ConfigureAwait(false);
         return ReadRateLimitsResult(result);
     }
 
@@ -6636,8 +6637,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         object parameters,
         TimeSpan timeout,
         CancellationToken cancellationToken,
-        bool allowUncredentialed = false)
-        => await SendRequiredOperationAsync(RequireContext(), method, parameters, timeout, cancellationToken, allowUncredentialed).ConfigureAwait(false);
+        bool allowUncredentialed = false,
+        string? modelProviderId = null)
+        => await SendRequiredOperationAsync(RequireContext(), method, parameters, timeout, cancellationToken, allowUncredentialed, modelProviderId).ConfigureAwait(false);
 
     private async Task<JsonElement> SendRequiredOperationAsync(
         ConnectionContext context,
@@ -6645,12 +6647,13 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         object parameters,
         TimeSpan timeout,
         CancellationToken cancellationToken,
-        bool allowUncredentialed = false)
+        bool allowUncredentialed = false,
+        string? modelProviderId = null)
     {
         EnsureCurrent(context);
         if (method != "account/read" && !allowUncredentialed)
         {
-            await EnsureCredentialReadyForProviderAsync(context, null, cancellationToken).ConfigureAwait(false);
+            await EnsureCredentialReadyForProviderAsync(context, modelProviderId, cancellationToken).ConfigureAwait(false);
         }
         // SendReadOnlyRequestAsync owns retry eligibility through its exact method
         // allowlist; every other method (including all mutations) is sent once.
@@ -8799,6 +8802,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             Secondary = ReadRateLimitWindow(value, "secondary"),
             Credits = ReadCredits(value),
             IndividualLimit = ReadIndividualRateLimit(value),
+            SpendControlReached = GetBool(value, "spendControlReached"),
         };
     }
 
@@ -8817,7 +8821,6 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             Used = ReadExactValue(individualLimit, "used"),
             RemainingPercent = GetInt32(individualLimit, "remainingPercent"),
             ResetsAt = GetInt64(individualLimit, "resetsAt"),
-            SpendControlReached = GetBool(individualLimit, "spendControlReached"),
         };
     }
 

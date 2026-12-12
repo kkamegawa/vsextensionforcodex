@@ -7,7 +7,9 @@ namespace Codex.VisualStudio.Core.Tests;
 public sealed partial class CodexSessionServiceTests
 {
     [TestMethod]
-    public async Task GetWorktreeChangesAsync_UsesSelectedThreadCwdFromNestedDirectory()
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task GetWorktreeChangesAsync_UsesSelectedThreadCwdFromNestedDirectory(bool trusted)
     {
         string tempRoot = Path.Combine(Path.GetTempPath(), "codex-session-worktree-" + Guid.NewGuid().ToString("N"));
         string fallbackRoot = Path.Combine(tempRoot, "fallback-repo");
@@ -29,11 +31,17 @@ public sealed partial class CodexSessionServiceTests
                     : JsonSerializer.SerializeToElement(new { }),
             };
             await using CodexSessionService service = CreateService();
-            await service.InitializeAsync(connection, Options(fallbackRoot), CancellationToken.None);
+            await service.InitializeAsync(connection, Options(trusted ? tempRoot : fallbackRoot), CancellationToken.None);
 
             WorktreeChangesResult result = await service.GetWorktreeChangesAsync(
                 CreateWorktreeChangesRequest(service, "thread-1"),
                 CancellationToken.None);
+
+            if (!trusted)
+            {
+                Assert.AreEqual(WorktreeChangesAvailability.Unavailable, result.Availability);
+                return;
+            }
 
             Assert.AreEqual(WorktreeChangesAvailability.Available, result.Availability);
             CollectionAssert.AreEqual(new[] { "thread.txt" }, result.Changes.Select(item => item.RelativePath).ToArray());

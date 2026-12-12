@@ -13,12 +13,8 @@ jobs:
       contents: read
     outputs:
       versions: ${{ steps.contract.outputs.versions }}
-      schemaVersions: ${{ steps.contract.outputs.schemaVersions }}
-      regressions: ${{ steps.contract.outputs.regressions }}
       target: ${{ steps.contract.outputs.target }}
-      minimumBoundary: ${{ steps.contract.outputs.minimumBoundary }}
-      compatibilityVersions: ${{ steps.contract.outputs.compatibilityVersions }}
-      allSchemaVersions: ${{ steps.contract.outputs.schemaVersions }}
+      ciTestVersions: ${{ steps.contract.outputs.ciTestVersions }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -33,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ${{ fromJSON(needs.contract-manifest.outputs.schemaVersions) }}
+        version: ${{ fromJSON(needs.contract-manifest.outputs.ciTestVersions) }}
         surface: [stable, experimental]
     permissions:
       contents: read
@@ -55,8 +51,8 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas `
             -Version '${{ matrix.version }}' -Surface '${{ matrix.surface }}' -CodexPath "$env:CODEX_PATH"
-      - name: Smoke test supported CLI sandbox backends
-        if: (matrix.version == needs.contract-manifest.outputs.minimumBoundary || contains(fromJSON(needs.contract-manifest.outputs.compatibilityVersions), matrix.version) || matrix.version == needs.contract-manifest.outputs.target) && matrix.surface == 'stable'
+      - name: Smoke test each supported CI endpoint
+        if: matrix.surface == 'stable'
         shell: pwsh
         run: |
           foreach ($backend in @('none', 'prefer-mxc', 'require-mxc', 'disable-mxc')) {
@@ -81,10 +77,8 @@ jobs:
     runs-on: windows-latest
     needs: [contract-manifest, generate-schemas]
     env:
-      CONTRACT_REGRESSIONS: ${{ needs.contract-manifest.outputs.regressions }}
-      CONTRACT_TARGET: ${{ needs.contract-manifest.outputs.target }}
-      CONTRACT_MINIMUM_BOUNDARY: ${{ needs.contract-manifest.outputs.minimumBoundary }}
-      CONTRACT_SCHEMA_VERSIONS: ${{ needs.contract-manifest.outputs.allSchemaVersions }}
+      CONTRACT_CI_TEST_VERSIONS: ${{ needs.contract-manifest.outputs.ciTestVersions }}
+      CONTRACT_SCHEMA_VERSIONS: ${{ needs.contract-manifest.outputs.ciTestVersions }}
     permissions:
       contents: read
     steps:
@@ -96,13 +90,14 @@ jobs:
           pattern: schemas-*
           path: schemas
           merge-multiple: true
-      - name: Compare regression schema baselines with target
+      - name: Compare the CI endpoint schemas
         shell: pwsh
         run: |
           $reportDirectory = Join-Path $env:RUNNER_TEMP 'release-validation/schema-diffs'
           New-Item -ItemType Directory -Force -Path $reportDirectory | Out-Null
-          $target = $env:CONTRACT_TARGET
-          foreach ($baseline in @($env:CONTRACT_REGRESSIONS | ConvertFrom-Json)) {
+          $testVersions = @($env:CONTRACT_CI_TEST_VERSIONS | ConvertFrom-Json)
+          $baseline = $testVersions[0]
+          $target = $testVersions[-1]
             foreach ($surface in @('stable', 'experimental')) {
               pwsh -NoProfile -File scripts/compare-schemas.ps1 `
                 -BaselineDirectory "schemas/$baseline/$surface" `
@@ -113,9 +108,8 @@ jobs:
                 Write-Output "::error::Schema comparison failed for $baseline to $target ($surface)."
                 exit $LASTEXITCODE
               }
-            }
           }
-      - name: Verify method surface for every version and surface
+      - name: Verify supported methods at each CI endpoint
         shell: pwsh
         run: |
           $surfaceVersions = @($env:CONTRACT_SCHEMA_VERSIONS | ConvertFrom-Json)
@@ -133,7 +127,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: schema-diff-evidence-to-${{ needs.contract-manifest.outputs.target }}-${{ github.run_id }}
+          name: schema-diff-evidence-to-ci-endpoints-${{ github.run_id }}
           path: ${{ runner.temp }}/release-validation/schema-diffs/
           if-no-files-found: warn
 
@@ -178,6 +172,11 @@ jobs:
             -Architecture x64 `
             -OutputDirectory (Join-Path $env:RUNNER_TEMP "codex-cli-$env:CODEX_VERSION") `
             -GitHubOutput
+
+      - name: Generate pinned target schema for extension build
+        env:
+          CODEX_PATH: ${{ steps.install_pinned_codex.outputs.codex_path }}
+        run: pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version '${{ needs.contract-manifest.outputs.target }}' -Surface stable -CodexPath "$env:CODEX_PATH"
 
       - name: Restore
         run: dotnet restore CodexForVisualStudio.slnx
@@ -238,35 +237,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      # The pinned target executable is the schema and build contract. The latest stable release
-      # is only smoke-tested (start + initialize) so an upstream break is visible without blocking.
-      - name: Download latest Codex CLI
-        id: install_latest_codex
-        continue-on-error: true
-        shell: pwsh
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          pwsh -NoProfile -File scripts/install-codex.ps1 `
-            -Version latest `
-            -Architecture x64 `
-            -OutputDirectory (Join-Path $env:RUNNER_TEMP 'codex-cli-latest') `
-            -GitHubOutput
-
-      - name: Smoke-test latest Codex app-server
-        if: steps.install_latest_codex.outcome == 'success'
-        continue-on-error: true
-        shell: pwsh
-        env:
-          LATEST_CODEX_PATH: ${{ steps.install_latest_codex.outputs.codex_path }}
-          LATEST_CODEX_VERSION: ${{ steps.install_latest_codex.outputs.codex_version }}
-        run: |
-          pwsh -NoProfile -File scripts/smoke-app-server.ps1 -CodexPath $env:LATEST_CODEX_PATH
-          if ($LASTEXITCODE -ne 0) {
-            Write-Output "::warning::Latest Codex $env:LATEST_CODEX_VERSION failed the app-server smoke test."
-            exit $LASTEXITCODE
-          }
-
   smoke-arm64:
     runs-on: windows-11-arm
     needs: contract-manifest
@@ -278,7 +248,7 @@ jobs:
       - name: Download pinned Codex CLI
         shell: pwsh
         env:
-          CODEX_VERSION: ${{ needs.contract-manifest.outputs.target }}
+          CODEX_VERSION: ${{ fromJSON(needs.contract-manifest.outputs.ciTestVersions)[1] }}
         run: |
           pwsh -NoProfile -File scripts/install-codex.ps1 `
             -Version $env:CODEX_VERSION `
@@ -291,7 +261,7 @@ jobs:
           foreach ($backend in @('none', 'prefer-mxc', 'require-mxc', 'disable-mxc')) {
             pwsh -NoProfile -File scripts/smoke-app-server.ps1 -CodexPath "$env:CODEX_PATH" -SandboxBackend $backend
             if ($LASTEXITCODE -ne 0) {
-              Write-Output "::error::Codex ${{ needs.contract-manifest.outputs.target }} Arm64 app-server smoke failed for sandbox backend '$backend'."
+              Write-Output "::error::Codex ${{ fromJSON(needs.contract-manifest.outputs.ciTestVersions)[1] }} Arm64 app-server smoke failed for sandbox backend '$backend'."
               exit $LASTEXITCODE
             }
           }

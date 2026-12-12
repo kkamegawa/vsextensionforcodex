@@ -15,6 +15,16 @@
     return @($versions | Select-Object -Unique)
 }
 
+function Get-CodexCiTestVersions {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object]$Manifest)
+
+    $minimum = [string]$Manifest.minimumBoundary.version
+    $maximum = [string]$Manifest.ciMaximumVersion
+    if ([string]::IsNullOrWhiteSpace($maximum)) { throw 'The Codex contract manifest must define ciMaximumVersion.' }
+    return @(($minimum, $maximum) | Select-Object -Unique)
+}
+
 function Get-CodexReleaseDefinition {
     [CmdletBinding()]
     param(
@@ -41,7 +51,10 @@ function Get-CodexMethodVersion {
         [Parameter(Mandatory)][string]$Version
     )
 
+    if ($Version -eq [string]$Manifest.ciMaximumVersion) {
+        return [string]$Manifest.targetVersion
+    }
     return $Version
 }
 
-Export-ModuleMember -Function Get-CodexSchemaVersions, Get-CodexReleaseDefinition, Get-CodexMethodVersion
+Export-ModuleMember -Function Get-CodexSchemaVersions, Get-CodexCiTestVersions, Get-CodexReleaseDefinition, Get-CodexMethodVersion

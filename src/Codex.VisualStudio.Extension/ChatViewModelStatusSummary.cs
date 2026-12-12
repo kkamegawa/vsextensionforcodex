@@ -239,9 +239,18 @@ public sealed partial class ChatViewModel
 
     private void OnUsageProviderStatusChanged(WorkerStatus value)
     {
-        if (latestRateLimits is not null && latestRateLimitsAt is DateTimeOffset refreshedAt)
+        ToggleUsageCommand?.RaiseCanExecuteChanged();
+        lock (usageScopeGate)
         {
-            Usage.Update(latestRateLimits, refreshedAt, markdown, value.ModelProviderId, value.ModelProviderName, completeLoad: false);
+            if (IsUsageAvailable
+                && latestRateLimits is not null
+                && latestRateLimitsAt is DateTimeOffset refreshedAt
+                && usageFetchedGeneration == Volatile.Read(ref usageConnectionGeneration)
+                && string.Equals(usageRateLimitsThreadId, SelectedThread?.Id, StringComparison.Ordinal)
+                && string.Equals(usageRateLimitsProviderId, CurrentModelProviderId, StringComparison.Ordinal))
+            {
+                Usage.Update(latestRateLimits, refreshedAt, markdown, CurrentModelProviderId, CurrentModelProviderName, completeLoad: false);
+            }
         }
     }
 

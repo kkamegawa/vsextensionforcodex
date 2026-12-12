@@ -73,20 +73,25 @@ public sealed partial class ChatViewModel
         {
             await OnUiAsync(() =>
             {
-                if (!CanReadWorktreeChanges())
+                lock (worktreeChangesRequestGate)
                 {
-                    WorktreeChanges.ShowUnavailable(
-                        IsJapaneseUi ? "接続中のセッションでのみ変更を表示できます。" : "Worktree changes require a connected session.",
-                        markdown);
+                    if (!CanReadWorktreeChanges())
+                    {
+                        WorktreeChanges.ShowUnavailable(
+                            IsJapaneseUi ? "接続中のセッションでのみ変更を表示できます。" : "Worktree changes require a connected session.",
+                            markdown);
+                    }
                 }
             }).ConfigureAwait(false);
             return;
         }
 
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
-        string? threadId = SelectedThread?.Id;
         string loadingStatus = IsJapaneseUi ? "変更を確認しています…" : "Checking worktree changes...";
-        if (!TryBeginWorktreeChangesRequest(out int generation, out CancellationTokenSource requestCancellation))
+        if (!TryBeginWorktreeChangesRequest(
+                out OwnerSnapshot owner,
+                out string? threadId,
+                out int generation,
+                out CancellationTokenSource requestCancellation))
         {
             return;
         }
@@ -108,10 +113,12 @@ public sealed partial class ChatViewModel
             return;
         }
 
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
-        string? threadId = SelectedThread?.Id;
         string loadingStatus = IsJapaneseUi ? "差分を読み取っています…" : "Reading the selected diff...";
-        if (!TryBeginWorktreeChangesRequest(out int generation, out CancellationTokenSource requestCancellation))
+        if (!TryBeginWorktreeChangesRequest(
+                out OwnerSnapshot owner,
+                out string? threadId,
+                out int generation,
+                out CancellationTokenSource requestCancellation))
         {
             return;
         }
@@ -139,15 +146,22 @@ public sealed partial class ChatViewModel
         {
             await OnUiAsync(() =>
             {
-                if (IsCurrentWorktreeChangesRequest(owner, generation))
+                lock (worktreeChangesRequestGate)
                 {
-                    WorktreeChanges.BeginLoading(loadingStatus);
+                    if (IsCurrentWorktreeChangesRequest(owner, threadId, generation))
+                    {
+                        WorktreeChanges.BeginLoading(loadingStatus);
+                    }
                 }
             }).ConfigureAwait(false);
 
-            if (!IsCurrentOwner(owner) || requestCancellation.IsCancellationRequested)
+            lock (worktreeChangesRequestGate)
             {
-                return;
+                if (!IsCurrentWorktreeChangesRequest(owner, threadId, generation)
+                    || requestCancellation.IsCancellationRequested)
+                {
+                    return;
+                }
             }
 
             WorktreeChangesResult result = await bridge.GetWorktreeChangesAsync(
@@ -160,15 +174,15 @@ public sealed partial class ChatViewModel
                 requestCancellation.Token).ConfigureAwait(false);
             await OnUiAsync(() =>
             {
-                if (generation != Volatile.Read(ref worktreeChangesRequestGeneration)
-                    || !IsWorktreeChangesOpen
-                    || !IsCurrentOwner(owner)
-                    || !CanReadWorktreeChanges())
+                lock (worktreeChangesRequestGate)
                 {
-                    return;
-                }
+                    if (!IsCurrentWorktreeChangesRequest(owner, threadId, generation))
+                    {
+                        return;
+                    }
 
-                WorktreeChanges.Apply(result, markdown, IsJapaneseUi, SelectWorktreeChangeAsync);
+                    WorktreeChanges.Apply(result, markdown, IsJapaneseUi, SelectWorktreeChangeAsync);
+                }
             }).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (requestCancellation.IsCancellationRequested)
@@ -179,13 +193,14 @@ public sealed partial class ChatViewModel
             ExtensionDiagnostics.Write($"Worktree changes lookup failed ({ex.GetType().Name}).");
             await OnUiAsync(() =>
             {
-                if (generation == Volatile.Read(ref worktreeChangesRequestGeneration)
-                    && IsWorktreeChangesOpen
-                    && IsCurrentOwner(owner))
+                lock (worktreeChangesRequestGate)
                 {
-                    WorktreeChanges.ShowUnavailable(
-                        IsJapaneseUi ? "Git の変更を読み取れませんでした。" : "Git could not read the worktree changes.",
-                        markdown);
+                    if (IsCurrentWorktreeChangesRequest(owner, threadId, generation))
+                    {
+                        WorktreeChanges.ShowUnavailable(
+                            IsJapaneseUi ? "Git の変更を読み取れませんでした。" : "Git could not read the worktree changes.",
+                            markdown);
+                    }
                 }
             }).ConfigureAwait(false);
         }
@@ -211,34 +226,67 @@ public sealed partial class ChatViewModel
     }
 
     internal bool TryBeginWorktreeChangesRequest(out int generation, out CancellationTokenSource cancellation)
+        => TryBeginWorktreeChangesRequest(
+            captureScope: false,
+            out _,
+            out _,
+            out generation,
+            out cancellation);
+
+    private bool TryBeginWorktreeChangesRequest(
+        out OwnerSnapshot owner,
+        out string? threadId,
+        out int generation,
+        out CancellationTokenSource cancellation)
+        => TryBeginWorktreeChangesRequest(
+            captureScope: true,
+            out owner,
+            out threadId,
+            out generation,
+            out cancellation);
+
+    private bool TryBeginWorktreeChangesRequest(
+        bool captureScope,
+        out OwnerSnapshot owner,
+        out string? threadId,
+        out int generation,
+        out CancellationTokenSource cancellation)
     {
+        owner = default;
+        threadId = null;
         generation = 0;
         cancellation = null!;
-        if (Volatile.Read(ref disposed) != 0)
-        {
-            return false;
-        }
-
-        CancellationTokenSource requestCancellation;
-        try
-        {
-            requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-        }
-        catch (ObjectDisposedException)
-        {
-            return false;
-        }
-
         CancellationTokenSource? previous;
         lock (worktreeChangesRequestGate)
         {
+            if (Volatile.Read(ref disposed) != 0)
+            {
+                return false;
+            }
+
+            if (captureScope)
+            {
+                owner = CaptureOwnerSnapshot();
+                threadId = SelectedThread?.Id;
+            }
+
+            CancellationTokenSource requestCancellation;
+            try
+            {
+                requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+
             generation = Interlocked.Increment(ref worktreeChangesRequestGeneration);
             previous = worktreeChangesRequestCancellation;
             worktreeChangesRequestCancellation = requestCancellation;
+            cancellation = requestCancellation;
         }
 
         CancelWorktreeChangesRequest(previous);
-        cancellation = requestCancellation;
         return true;
     }
 
@@ -255,10 +303,11 @@ public sealed partial class ChatViewModel
         requestCancellation.Dispose();
     }
 
-    private bool IsCurrentWorktreeChangesRequest(OwnerSnapshot owner, int generation)
+    private bool IsCurrentWorktreeChangesRequest(OwnerSnapshot owner, string? threadId, int generation)
         => generation == Volatile.Read(ref worktreeChangesRequestGeneration)
             && IsWorktreeChangesOpen
             && IsCurrentOwner(owner)
+            && string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal)
             && CanReadWorktreeChanges();
 
     private static void CancelWorktreeChangesRequest(CancellationTokenSource? requestCancellation)
@@ -294,9 +343,12 @@ public sealed partial class ChatViewModel
         {
             await OnUiAsync(() =>
             {
-                if (generation == Volatile.Read(ref worktreeChangesRequestGeneration))
+                lock (worktreeChangesRequestGate)
                 {
-                    WorktreeChanges.Clear(IsJapaneseUi ? "変更はまだ確認されていません。" : "Worktree changes have not been checked.");
+                    if (generation == Volatile.Read(ref worktreeChangesRequestGeneration))
+                    {
+                        WorktreeChanges.Clear(IsJapaneseUi ? "変更はまだ確認されていません。" : "Worktree changes have not been checked.");
+                    }
                 }
             }).ConfigureAwait(false);
         }
@@ -422,23 +474,27 @@ public sealed class WorktreeChangesPresentation : ObservableObject
         bool japanese,
         Func<WorktreeChangePresentationItem, Task> select)
     {
-        ClearGroups();
         if (result.Availability == WorktreeChangesAvailability.Unavailable)
         {
             ShowUnavailable(result.UnavailableReason ?? (japanese ? "Worktree の変更を利用できません。" : "Worktree changes are unavailable."), markdown);
             return;
         }
 
-        foreach (WorktreeChangeItem change in result.Changes)
-        {
-            var item = new WorktreeChangePresentationItem(change, markdown, select, japanese);
-            CollectionFor(change.Category).Add(item);
-        }
+        ReplaceGroup(Staged, result.Changes.Where(change => change.Category == WorktreeChangeCategory.Staged), markdown, select, japanese);
+        ReplaceGroup(Unstaged, result.Changes.Where(change => change.Category == WorktreeChangeCategory.Unstaged), markdown, select, japanese);
+        ReplaceGroup(Untracked, result.Changes.Where(change => change.Category == WorktreeChangeCategory.Untracked), markdown, select, japanese);
 
         string count = result.Changes.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         StatusText = result.Availability == WorktreeChangesAvailability.Empty
             ? japanese ? "Worktree に未コミットの変更はありません。" : "There are no worktree changes."
             : japanese ? $"{count} 件の変更" : $"{count} worktree changes.";
+        if (result.TotalCount > result.Changes.Count)
+        {
+            StatusText = japanese
+                ? $"{result.TotalCount} 件の変更のうち先頭 {count} 件を表示"
+                : $"Showing the first {count} of {result.TotalCount} changes.";
+        }
+
         bool hasSelectedPath = result.SelectedRelativePath is not null;
         SelectedPathText = hasSelectedPath ? SafeMarkdownService.ToSafeLiteralText(result.SelectedRelativePath!) : string.Empty;
         SelectedDiffText = !hasSelectedPath
@@ -484,6 +540,37 @@ public sealed class WorktreeChangesPresentation : ObservableObject
         Untracked.Clear();
     }
 
+    private static void ReplaceGroup(
+        ObservableCollection<WorktreeChangePresentationItem> target,
+        IEnumerable<WorktreeChangeItem> changes,
+        SafeMarkdownService markdown,
+        Func<WorktreeChangePresentationItem, Task> select,
+        bool japanese)
+    {
+        WorktreeChangeItem[] items = changes.ToArray();
+        bool unchanged = target.Count == items.Length;
+        for (int index = 0; unchanged && index < items.Length; index++)
+        {
+            WorktreeChangePresentationItem current = target[index];
+            WorktreeChangeItem next = items[index];
+            unchanged = current.Category == next.Category
+                && current.RelativePath == next.RelativePath
+                && current.PreviousRelativePath == next.PreviousRelativePath
+                && current.ChangeText == markdown.ToSafeText(next.ChangeKind).Trim();
+        }
+
+        if (unchanged)
+        {
+            return;
+        }
+
+        target.Clear();
+        foreach (WorktreeChangeItem item in items)
+        {
+            target.Add(new WorktreeChangePresentationItem(item, markdown, select, japanese));
+        }
+    }
+
     private ObservableCollection<WorktreeChangePresentationItem> CollectionFor(WorktreeChangeCategory category)
         => category switch
         {
@@ -507,6 +594,7 @@ public sealed class WorktreeChangePresentationItem
     {
         Category = item.Category;
         RelativePath = item.RelativePath;
+        PreviousRelativePath = item.PreviousRelativePath;
         string path = SafeMarkdownService.ToSafeLiteralText(item.RelativePath);
         string previousPath = SafeMarkdownService.ToSafeLiteralText(item.PreviousRelativePath ?? string.Empty);
         string location = previousPath.Length > 0 ? $"{previousPath} → {path}" : path;
@@ -522,6 +610,8 @@ public sealed class WorktreeChangePresentationItem
 
     [DataMember]
     public string RelativePath { get; }
+
+    internal string? PreviousRelativePath { get; }
 
     [DataMember]
     public string ChangeText { get; }

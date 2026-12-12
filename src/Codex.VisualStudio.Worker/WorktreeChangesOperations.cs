@@ -34,7 +34,10 @@ public sealed partial class CodexSessionService
             ThreadSummary thread = await ReadThreadAsync(request.ThreadId, cancellationToken).ConfigureAwait(false);
             EnsureCurrent(context);
             ValidateDailyUseOwner(request, context);
-            if (!IsSafeLocalWorkingDirectory(thread.Cwd))
+            if (!LocalPath.TryCreate(options.WorkingDirectory, out LocalPath root)
+                || !LocalPath.TryCreate(thread.Cwd ?? string.Empty, out LocalPath cwd)
+                || !localPathBoundary.IsWithinRoot(root, cwd)
+                || !IsSafeLocalWorkingDirectory(thread.Cwd))
             {
                 return new WorktreeChangesResult
                 {
@@ -43,7 +46,7 @@ public sealed partial class CodexSessionService
                 };
             }
 
-            workingDirectory = thread.Cwd!;
+            workingDirectory = cwd.Value;
         }
         else if (!IsSafeLocalWorkingDirectory(workingDirectory))
         {
