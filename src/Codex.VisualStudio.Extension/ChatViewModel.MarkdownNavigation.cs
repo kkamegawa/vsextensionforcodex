@@ -93,15 +93,16 @@ public sealed partial class ChatViewModel
 
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         long generation = Interlocked.Increment(ref markdownNavigationGeneration);
+        string? selectedThreadId = SelectedThread?.Id;
         try
         {
             if (action.Kind == MarkdownActionKind.Conversation)
             {
-                await OpenConversationLinkAsync(action.Target, owner, generation).ConfigureAwait(false);
+                await OpenConversationLinkAsync(action.Target, owner, generation, selectedThreadId).ConfigureAwait(false);
             }
             else if (action.Kind == MarkdownActionKind.FileCitation)
             {
-                await OpenFileCitationAsync(action, owner, sourceThreadId, sourceCwd).ConfigureAwait(false);
+                await OpenFileCitationAsync(action, owner, sourceThreadId, sourceCwd, selectedThreadId, generation).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
@@ -113,7 +114,7 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private async Task OpenConversationLinkAsync(string threadId, OwnerSnapshot owner, long generation)
+    private async Task OpenConversationLinkAsync(string threadId, OwnerSnapshot owner, long generation, string? selectedThreadId)
     {
         if (!MarkdownNavigationParser.TryParseConversationTarget($"codex://threads/{threadId}", out string validatedId))
         {
@@ -169,6 +170,7 @@ public sealed partial class ChatViewModel
         await OnUiAsync(() =>
         {
             if (!IsCurrentOwner(owner)
+                || !string.Equals(SelectedThread?.Id, selectedThreadId, StringComparison.Ordinal)
                 || generation != Volatile.Read(ref markdownNavigationGeneration))
             {
                 return;
@@ -190,10 +192,12 @@ public sealed partial class ChatViewModel
 
                 if (existingIndex < 0)
                 {
+                    summary.Archived = FindThreadRow(summary.Id)?.Thread.Archived ?? summary.Archived;
                     Threads.Insert(0, summary);
                 }
                 else
                 {
+                    summary.Archived = Threads[existingIndex].Archived;
                     Threads[existingIndex] = summary;
                 }
             }
@@ -207,7 +211,9 @@ public sealed partial class ChatViewModel
         MarkdownActionDescriptor action,
         OwnerSnapshot owner,
         string? sourceThreadId,
-        string? sourceCwd)
+        string? sourceCwd,
+        string? selectedThreadId,
+        long generation)
     {
         if (action.StartLine <= 0 || action.EndLine < action.StartLine || !IsCurrentOwner(owner)
             || !TryResolveCitationPath(action.Target, sourceThreadId, sourceCwd, out LocalPath localRoot, out LocalPath localPath))
@@ -215,34 +221,13 @@ public sealed partial class ChatViewModel
             return;
         }
 
-        // ArtifactFileActions rechecks that the existing file and its resolved physical path are
-        // still inside the current local root before Visual Studio opens it.
-        await artifactFileActions.OpenAsync(
-            new ArtifactActionResult { Success = true, LocalPath = localPath.Value },
-            localRoot,
-            lifetime.Token).ConfigureAwait(false);
-
-        if (!IsCurrentOwner(owner))
-        {
-            return;
-        }
-
-        string[] lines;
-        try
-        {
-            lines = await File.ReadAllLinesAsync(localPath.Value, lifetime.Token).ConfigureAwait(false);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            return;
-        }
-
-        if (action.StartLine > lines.Length || action.EndLine > lines.Length)
-        {
-            return;
-        }
-
-        if (!IsCurrentOwner(owner))
+        var file = new ArtifactActionResult { Success = true, LocalPath = localPath.Value };
+        var uri = new Uri(ArtifactFileActions.ValidateResultPath(file, localRoot), UriKind.Absolute);
+        var document = await extensibility!.Documents().OpenTextDocumentAsync(uri, lifetime.Token).ConfigureAwait(false);
+        if (!IsCurrentOwner(owner)
+            || generation != Volatile.Read(ref markdownNavigationGeneration)
+            || !string.Equals(SelectedThread?.Id, selectedThreadId, StringComparison.Ordinal)
+            || action.EndLine > document.Lines.Count)
         {
             return;
         }
@@ -251,7 +236,7 @@ public sealed partial class ChatViewModel
             action.StartLine - 1,
             0,
             action.EndLine - 1,
-            lines[action.EndLine - 1].Length);
+            document.Lines[action.EndLine - 1].Text.Length);
         var options = new OpenDocumentOptions(
             selection,
             selection,
@@ -262,7 +247,7 @@ public sealed partial class ChatViewModel
             projectId: null,
             editorType: null);
         await extensibility!.Documents().OpenTextDocumentAsync(
-            new Uri(localPath.Value, UriKind.Absolute),
+            new Uri(ArtifactFileActions.ValidateResultPath(file, localRoot), UriKind.Absolute),
             options,
             lifetime.Token).ConfigureAwait(false);
     }
@@ -306,10 +291,10 @@ public sealed partial class ChatViewModel
             {
                 ServerPath baseDirectory = serverRoot;
                 string? threadCwd = sourceCwd ?? ResolveThreadCwd(sourceThreadId) ?? SelectedThread?.Cwd;
-                if (ServerPath.TryCreate(threadCwd, out ServerPath threadDirectory)
-                    && mapper.TryMapServerToLocal(threadDirectory, out _))
+                if (LocalPath.TryCreate(threadCwd, out LocalPath threadDirectory)
+                    && mapper.TryMapLocalToServer(threadDirectory, out ServerPath mappedThreadDirectory))
                 {
-                    baseDirectory = threadDirectory;
+                    baseDirectory = mappedThreadDirectory;
                 }
 
                 if (!TryCombineServerPath(baseDirectory, citationPath, out serverPath))

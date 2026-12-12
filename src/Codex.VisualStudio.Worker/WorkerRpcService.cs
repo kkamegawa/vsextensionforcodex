@@ -376,13 +376,21 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+            await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
             {
-                await SetStatusAsync(
-                    WorkerConnectionState.Degraded,
-                    LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
-                    CancellationToken.None,
-                    WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+                {
+                    await SetStatusAsync(
+                        WorkerConnectionState.Degraded,
+                        LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
+                        CancellationToken.None,
+                        WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseTransitionGate();
             }
 
             // CompleteManagedStartupLoginAsync owns and disposes the exact helper it captured.
@@ -392,13 +400,21 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
         catch (ManagedStartupSignInCanceledException)
         {
-            if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+            await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
             {
-                return await SetStatusAsync(
-                    WorkerConnectionState.Degraded,
-                    LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
-                    CancellationToken.None,
-                    WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+                {
+                    return await SetStatusAsync(
+                        WorkerConnectionState.Degraded,
+                        LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
+                        CancellationToken.None,
+                        WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseTransitionGate();
             }
 
             return CloneStatus();
@@ -406,13 +422,21 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         catch (Exception exception)
         {
             WorkerDiagnostics.Write("managed configuration sign-in failed", exception);
-            if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+            await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
             {
-                return await SetStatusAsync(
-                    WorkerConnectionState.Degraded,
-                    redactor.Redact(exception.Message),
-                    CancellationToken.None,
-                    exception is TimeoutException ? WorkerRecoveryFailureKind.Cancelled : WorkerRecoveryFailureKind.Unknown).ConfigureAwait(false);
+                if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+                {
+                    return await SetStatusAsync(
+                        WorkerConnectionState.Degraded,
+                        redactor.Redact(exception.Message),
+                        CancellationToken.None,
+                        exception is TimeoutException ? WorkerRecoveryFailureKind.Cancelled : WorkerRecoveryFailureKind.Unknown).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseTransitionGate();
             }
 
             return CloneStatus();
@@ -424,13 +448,21 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+            await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
             {
-                await SetStatusAsync(
-                    WorkerConnectionState.Degraded,
-                    LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
-                    CancellationToken.None,
-                    WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+                {
+                    await SetStatusAsync(
+                        WorkerConnectionState.Degraded,
+                        LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
+                        CancellationToken.None,
+                        WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseTransitionGate();
             }
 
             throw;
@@ -2277,6 +2309,8 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
                 State = state,
                 Message = message,
                 ThreadId = session.ActiveThreadId,
+                ModelProviderId = session.ActiveModelProviderId,
+                ModelProviderName = session.ActiveModelProviderName,
                 TurnId = session.ActiveTurnId,
                 ProcessId = targetSnapshot.Kind == ConnectionTargetKind.Local ? processHost.ProcessId : null,
                 CodexVersion = ShouldIncludeCodexVersion(state) ? session.CodexVersion : null,
@@ -2906,6 +2940,8 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     private void UpdateSessionIds()
     {
         status.ThreadId = session.ActiveThreadId;
+        status.ModelProviderId = session.ActiveModelProviderId;
+        status.ModelProviderName = session.ActiveModelProviderName;
         status.TurnId = session.ActiveTurnId;
         status.ProcessId = OwnedProcessId();
         status.CodexVersion = ShouldIncludeCodexVersion(status.State) ? session.CodexVersion : null;
@@ -2927,6 +2963,8 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         State = status.State,
         Message = status.Message,
         ThreadId = status.ThreadId,
+        ModelProviderId = status.ModelProviderId,
+        ModelProviderName = status.ModelProviderName,
         TurnId = status.TurnId,
         ProcessId = status.ProcessId,
         CodexVersion = status.CodexVersion,

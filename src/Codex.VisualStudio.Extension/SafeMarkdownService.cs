@@ -243,6 +243,12 @@ public sealed partial class SafeMarkdownService
                     break;
                 case CodeInline code:
                     builder.Append(code.Content);
+                    if (allowPlainCitations)
+                    {
+                        // Inline code is visible text, but it must not join adjacent plain
+                        // text into a file citation.
+                        citationText.Append(' ');
+                    }
                     break;
                 case LineBreakInline lineBreak:
                     builder.Append(lineBreak.IsHard ? '\n' : ' ');
@@ -257,7 +263,15 @@ public sealed partial class SafeMarkdownService
                     {
                         actions.Add(action);
                     }
+                    if (allowPlainCitations)
+                    {
+                        citationText.Append(' ');
+                    }
                     AppendInlineText(link.FirstChild, builder, citationText, actions, allowPlainCitations: false);
+                    if (allowPlainCitations)
+                    {
+                        citationText.Append(' ');
+                    }
                     break;
                 case ContainerInline container:
                     AppendInlineText(container.FirstChild, builder, citationText, actions, allowPlainCitations);

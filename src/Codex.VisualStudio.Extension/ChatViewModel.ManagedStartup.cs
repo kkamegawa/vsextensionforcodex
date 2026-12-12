@@ -57,14 +57,25 @@ public sealed partial class ChatViewModel
             WorkerStatus result = await bridge.StartManagedStartupLoginAsync(
                 CreateManagedStartupRequest(owner),
                 lifetime.Token).ConfigureAwait(false);
+            bool ready = false;
             await OnUiAsync(() =>
             {
-                if (IsCurrentOwner(owner))
+                if (IsCurrentOwner(owner) && CanApplyStatusSnapshot(result))
                 {
                     ManagedStartupErrorText = string.Empty;
                     Status = result;
+                    if (result.State == WorkerConnectionState.Ready)
+                    {
+                        unavailableSlashCommands.Clear();
+                        initialized = true;
+                        ready = true;
+                    }
                 }
             }).ConfigureAwait(false);
+            if (ready && IsCurrentOwner(owner))
+            {
+                await RefreshReadyStateAsync(reloadThreads: true).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
@@ -89,14 +100,25 @@ public sealed partial class ChatViewModel
             WorkerStatus result = await bridge.CancelManagedStartupLoginAsync(
                 CreateManagedStartupRequest(owner),
                 lifetime.Token).ConfigureAwait(false);
+            bool ready = false;
             await OnUiAsync(() =>
             {
-                if (IsCurrentOwner(owner))
+                if (IsCurrentOwner(owner) && CanApplyStatusSnapshot(result))
                 {
                     ManagedStartupErrorText = string.Empty;
                     Status = result;
+                    if (result.State == WorkerConnectionState.Ready)
+                    {
+                        unavailableSlashCommands.Clear();
+                        initialized = true;
+                        ready = true;
+                    }
                 }
             }).ConfigureAwait(false);
+            if (ready && IsCurrentOwner(owner))
+            {
+                await RefreshReadyStateAsync(reloadThreads: true).ConfigureAwait(false);
+            }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {

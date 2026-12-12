@@ -277,6 +277,12 @@ public sealed class UsagePresentation : ObservableObject
                 return exact[0].Value;
             }
 
+            if (result.RateLimits is { } singular
+                && string.Equals(singular.LimitId, activeProviderId, StringComparison.OrdinalIgnoreCase))
+            {
+                return singular;
+            }
+
             if (IsCodexProvider(activeProviderId))
             {
                 KeyValuePair<string, RateLimitInfo>[] codexFallback = result.RateLimitsByLimitId
@@ -289,7 +295,9 @@ public sealed class UsagePresentation : ObservableObject
                 }
             }
 
-            return IsCodexProvider(activeProviderId) ? result.RateLimits : null;
+            return IsCodexProvider(activeProviderId)
+                && (string.IsNullOrEmpty(result.RateLimits?.LimitId) || IsCodexProvider(result.RateLimits.LimitId))
+                ? result.RateLimits : null;
         }
 
         if (HasReportedUsage(result.RateLimits) || result.RateLimits?.Credits is not null)

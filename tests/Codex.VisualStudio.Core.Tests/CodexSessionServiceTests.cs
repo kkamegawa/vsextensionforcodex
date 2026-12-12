@@ -9,6 +9,16 @@ namespace Codex.VisualStudio.Core.Tests;
 [TestClass]
 public sealed partial class CodexSessionServiceTests
 {
+    [TestMethod]
+    [DataRow("codex-cli 0.170.2", true)]
+    [DataRow("codex-cli 0.173.0", true)]
+    [DataRow("codex-cli 0.174.0", false)]
+    [DataRow("unknown", false)]
+    public void LegacyStartupDetectionUsesKnownCliVersions(string output, bool expected)
+    {
+        Assert.AreEqual(expected, CodexProcessHost.IsLegacyStartupVersion(output));
+    }
+
     private static readonly JsonSerializerOptions WireJsonOptions = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
