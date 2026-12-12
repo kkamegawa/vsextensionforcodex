@@ -34,7 +34,7 @@
    [Environment]::SetEnvironmentVariable('CODEX_PATH', (Join-Path $codexRoot 'bin\codex.exe'), 'User')
    ```
 
-   先に進む前に、表示された SHA-256 をリリースページのそのアセットの値と照合してください。CI は各固定版の完全な Windows x64 package を取得し、`packageSha256` とアーカイブの SHA-256 を照合してから安全に展開し、`sha256` と package 内 CLI entrypoint の SHA-256 を `app-server-contract.json` と照合します。最新安定版の smoke test では公開 release metadata を使って両方の digest を確認します。スキーマ生成と app-server smoke test では package 内 entrypoint を実行します。x64 と Arm64 の package が公開する app-server 契約は同じです。
+   先に進む前に、表示された SHA-256 をリリースページの該当アセットの値と照合してください。CI では固定した各パッケージのアーカイブと展開後の CLI 実行ファイルの SHA-256 を使用前に検証します。
 
 2. Visual Studio を再起動し、実行ファイルが 0.174.0 を報告することを確認します。
 
@@ -94,7 +94,7 @@
   未実装の場合、`Skills` グループにはカタログが利用できない旨が表示され、そのセッションの間は組み込み
   コマンドのみでスラッシュメニューが動作します。`interface.iconSmall` で宣言されたスキルアイコンは
   描画されず、すべての行が固定グリフを使用します。スキル固有の承認要求は許可せず拒否します。
-- app-server 契約の対象は 0.174.0、回帰確認版は 0.171.0、0.172.0、0.173.0 です。CI は 0.171.0 の正式な最低境界と安定版 0.170.0 の互換境界について、`codex app-server` の起動と `initialize` 完了を個別に確認します。0.170.x は必須操作との明確な非互換が確認されない限り受け入れます。CI は最新安定版も非ブロッキング smoke test で確認しますが、分かるのは起動と `initialize` の完了までで、契約に一致することではありません。schema 生成とビルドは manifest の固定バージョンを使用します。ローカル実行ファイルは必ず `codex --version` で確認してください。
+- ビルドで使用する app-server 契約は 0.174.0 に固定しています。CI の互換性テストは 0.171.0 と 0.177.3 を対象にし、起動テストでは app-server の `initialize` 完了を確認します。安定版 0.170.x は必須操作との明確な非互換が確認されない限り受け入れます。ローカルの実行ファイルは `codex --version` で確認してください。
 - 本拡張は Windows 上の Visual Studio 専用です。Visual Studio Code 版やクロスプラットフォーム版はありません。
 
 ## FAQ
@@ -206,7 +206,7 @@ dotnet build CodexForVisualStudio.slnx -c Release --no-restore
 pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version 0.174.0 -Surface stable -CodexPath $env:CODEX_PATH
 ```
 
-generator は `CODEX_PATH` を優先し、未設定時は `PATH` 上の `codex` を参照します。固定 schema contract version、安定版 0.170.0 の互換リリース、別管理の正式な最低境界 0.171.0 を受け付けます。CI は `scripts/validate-contract-manifest.ps1` で `app-server-contract.json`（スキーマバージョン 6）を検証します。宣言された各 schema version について、CI は完全な Windows x64 package を取得して `packageSha256` とアーカイブの SHA-256 を照合し、安全に展開してから `sha256` と package 内 CLI entrypoint の SHA-256 を照合し、その entrypoint で stable / experimental schema を生成します。安定版 0.170.0 の互換リリースと 0.171.0 の最低版は、`codex app-server` を起動して `initialize` を完了する smoke test で確認します。0.171.0、0.172.0、0.173.0 の回帰 schema を対象版 0.174.0 と比較します。build と release job は展開済み package の 0.174.0 entrypoint を `CODEX_PATH` として渡します。CI の build job はさらに最新安定版の Windows x64 package を取得し、release metadata の公開 digest でアーカイブと内包 entrypoint を検証してから、`scripts/smoke-app-server.ps1` を使った非ブロッキング確認をその entrypoint に対して実行します。ローカル schema ビルドでは 0.174.0 package の実行ファイルを `CODEX_PATH` に設定してください:
+スキーマ生成では `CODEX_PATH` を優先し、未設定時は `PATH` 上の `codex` を参照します。CI は `scripts/validate-contract-manifest.ps1` で `app-server-contract.json` を検証し、0.171.0 と 0.177.3 の stable と experimental のスキーマをそれぞれ比較します。ビルド用の契約バージョンは互換性テストの対象とは独立して固定しています。ローカル schema ビルドでは 0.174.0 package の実行ファイルを `CODEX_PATH` に設定してください:
 
 ```powershell
 $env:CODEX_PATH = "C:\path\to\codex.exe"

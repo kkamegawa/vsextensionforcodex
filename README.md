@@ -33,7 +33,7 @@ See the detailed [Codex CLI setup and usage guide](doc/codex-cli-setup.md) for i
    [Environment]::SetEnvironmentVariable('CODEX_PATH', (Join-Path $codexRoot 'bin\codex.exe'), 'User')
    ```
 
-   Compare the printed SHA-256 with the value shown for that asset on the release page before you continue. CI downloads the complete x64 package for each pinned version, checks the archive SHA-256 in `packageSha256`, safely extracts it, and checks the packaged CLI entrypoint SHA-256 in `sha256` against `app-server-contract.json`. The latest-release smoke checks both digests using published release metadata. Schema generation and app-server smoke tests run the packaged entrypoint; the x64 and Arm64 packages expose the same app-server contract.
+   Compare the printed SHA-256 with the value shown for that asset on the release page before you continue. CI verifies the SHA-256 of each pinned package archive and its extracted CLI entrypoint before use.
 
 2. Restart Visual Studio and confirm that the executable reports 0.174.0:
 
@@ -92,7 +92,7 @@ Both roots are required: local paths for the working directory and attachments a
   slash menu keeps working with built-in commands only for the rest of the session. Skill icons
   declared by `interface.iconSmall` are not rendered; every row uses a fixed glyph. Skill-specific
   approval requests are declined rather than granted.
-- The app-server contract targets 0.174.0 and is regression-checked against 0.171.0, 0.172.0, and 0.173.0. CI separately checks the 0.171.0 formal minimum and stable 0.170.0 compatibility boundary by starting `codex app-server` and completing `initialize`; 0.170.x remains accepted unless a required operation is demonstrably incompatible. CI also runs a non-blocking smoke test against the latest stable release, which only establishes that it starts and completes `initialize`, not that it matches the contract. Schema generation and builds use the versions in the manifest. Confirm the local executable with `codex --version`.
+- The build pins the app-server contract to 0.174.0. The CI compatibility matrix tests 0.171.0 and 0.177.3. Each startup test checks that the app-server completes `initialize`. Stable 0.170.x remains accepted unless a required operation is demonstrably incompatible. Confirm the local executable with `codex --version`.
 - The extension is Windows-only and targets Visual Studio; there is no Visual Studio Code or cross-platform host.
 
 ## FAQ
@@ -203,7 +203,7 @@ dotnet build CodexForVisualStudio.slnx -c Release --no-restore
 pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version 0.174.0 -Surface stable -CodexPath $env:CODEX_PATH
 ```
 
-The generator prefers `CODEX_PATH` when set and otherwise resolves `codex` from `PATH`. It accepts the pinned schema contract versions, the stable 0.170.0 compatibility release, and the separately declared 0.171.0 formal minimum boundary. CI validates `app-server-contract.json` (schema version 6) with `scripts/validate-contract-manifest.ps1`. For each declared schema version, CI downloads the complete Windows x64 package, checks its archive SHA-256 against `packageSha256`, safely extracts it, checks the packaged CLI entrypoint SHA-256 against `sha256`, then generates stable and experimental schemas for that version. CI smoke-tests the stable 0.170.0 compatibility release and the 0.171.0 minimum by starting `codex app-server` and completing `initialize`, then compares the 0.171.0, 0.172.0, and 0.173.0 regression schemas with the 0.174.0 target. The build and release jobs pass the extracted 0.174.0 package entrypoint as `CODEX_PATH`. The CI build job also downloads the latest stable Windows x64 package, checks its archive and packaged entrypoint digests from release metadata, and runs `scripts/smoke-app-server.ps1` against the packaged entrypoint as a non-blocking check. Set `CODEX_PATH` to the 0.174.0 package entrypoint for local schema builds:
+The generator prefers `CODEX_PATH` and falls back to `codex` on `PATH`. CI validates `app-server-contract.json` with `scripts/validate-contract-manifest.ps1` and compares the stable and experimental schemas of 0.171.0 and 0.177.3. The build uses the pinned contract version independently of the compatibility matrix. Set `CODEX_PATH` to the 0.174.0 package entrypoint for local schema builds:
 
 ```powershell
 $env:CODEX_PATH = "C:\path\to\codex.exe"
