@@ -1,4 +1,27 @@
-﻿# task.md — 実装タスク（フェーズ別チェックリスト）
+﻿## 2026-12-12: Copilot review follow-up for PR #383 (Issues #357–#363)
+
+- [x] Addressed the 18 review threads: guarded managed-login completion, retained startup timing, protected Markdown navigation against stale selection/path changes, corrected provider-scoped usage updates, and ensured failed or interrupted retries show a terminal state. Existing fixes for restrictive markdown actions, slash completion, overlapping status saves, server-confirmed approval state, and safe citation boundaries were verified.
+- [x] Added focused regressions for managed sign-in recovery, remote citation path mapping, archive membership, stale selection, provider usage pushes, and terminal retry errors.
+- [x] Release solution build passed with 0 warnings and 0 errors. Release Core passed 958 tests with 5 environment-dependent skips; Release UI passed 838 tests with 1 environment-dependent skip.
+- [ ] Visual Studio Experimental Instance acceptance and CI results for the review update remain pending. Bedrock/Enterprise live evaluation and Windows-to-Linux live acceptance remain waived and unverified. Remote worktree diff is tracked separately in #392.
+# task.md — 実装タスク（フェーズ別チェックリスト）
+## 2026-12-06: Codex CLI 0.174.0 implementation and Claude review follow-up (Issues #357–#363)
+
+Implementation handoff: [English](codex-cli-0-174-implementation.md) / [日本語](codex-cli-0-174-implementation_ja.md).
+
+- [x] Implement the approved 0.174.0 scope on `codex/357-cli-0174-support`; preserve minimum 0.171.0 and stable 0.170.x compatibility unless a required operation proves incompatible.
+- [x] Incorporated Claude review findings: reset canceled managed sign-in state without touching a newer owner, bounded OAuth output while reading, shared process-stop completion, detected unsupported startup options after process exit, and only reported retry success for explicitly completed turns. UI results are owner-scoped; reasoning-summary save/read failures and busy/owner changes stay visible; usage limits follow the effective provider; thread citations use their source cwd and open with the requested range; provider labels expose the selected name; duplicate slash completions are removed.
+- [x] Script audit found the English/Japanese README and setup guide described rejecting only 0.170 prereleases. Updated both languages and ADR-025 to state that all prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected while stable 0.170.x remains the compatibility exception.
+- [x] Serialized Release solution build (`--no-restore --maxcpucount:1`) passed with .NET SDK 10.0.404, 0 warnings, and 0 errors. Release Core passed 913 tests with 7 environment-dependent symbolic-link skips (920 total); Release UI passed 826 tests with 3 such skips (829 total).
+- [ ] The default parallel solution build exits 1 in this agent session during project-reference evaluation, after `Codex.AppServer.Fake` builds, with no compiler errors or warnings. A diagnostic log identifies the failing nested MSBuild task but no underlying denial or project error. The serialized build and both complete test suites pass; retain this local parallel-build anomaly as an unresolved environment check.
+- [x] Focused managed-startup/Core tests passed 137/137; focused review-regression/UI tests passed 34/34. `git diff --check` and UTF-8 BOM/CRLF checks passed for changed text files.
+- [x] Manifest validation, all ten stable/experimental used-method surfaces from 0.170.0 through 0.174.0, and six expected-difference schema comparisons passed.
+- [ ] Bedrock and Enterprise live evaluation is waived and runtime behavior remains unverified. Windows-to-Linux live acceptance, minimum/compatibility CLI smoke runs, packaged CLI extraction/smoke run, first-use MCP timing, and Visual Studio Experimental Instance screenshots remain outstanding; see Issue #363. Keep the parent and acceptance issue open.
+
+- [x] Merged current `main` (`6756fdd`) into the feature branch, resolving the `CodexProcessHost.cs` conflict while preserving managed OAuth and main-branch lifecycle/diagnostic changes.
+- [x] PR CI run 47845814027 failed at `Find VSIX`: the source Worker contract was v31 while `Test-VsixContents.ps1` still required v30. Updated the verifier to require v31; the local Release VSIX verifier passed.
+- [x] Pushed the verifier correction in commit `84ce06a`. CI run 47923616036 passed all 19 check runs, including Release build, Core/UI suites, schema/version checks, VSIX validation, and latest app-server smoke.
+- [x] Updated Issue #357 Status to In progress and recorded current PR/CI progress. All six acceptance work items remain open pending integrated acceptance under #363.
 
 ## 2026-12-04 Visual Studio 18.12 Stable VSIX installation
 

@@ -1203,6 +1203,10 @@ public sealed partial class CodexSessionService
             "toomanydenials" => "tooManyDenials",
             "policycapacityunavailable" => "policyCapacityUnavailable",
             "sessionbudgetexceeded" => "sessionBudgetExceeded",
+            "apikeyspendlimitexceeded" => "apiKeySpendLimitExceeded",
+            "projectspendlimitexceeded" => "projectSpendLimitExceeded",
+            "organizationspendlimitexceeded" => "organizationSpendLimitExceeded",
+            "ratelimitexceeded" => "rateLimitExceeded",
             "inferencehookdenied" => "inferenceHookDenied",
             "biopolicy" when featureTier >= CodexFeatureTier.Tier171 => "bioPolicy",
             _ => null,
@@ -1215,17 +1219,23 @@ public sealed partial class CodexSessionService
         "tooManyDenials" => LocalizedStrings.Get("Diagnostics.TurnError.TooManyDenials"),
         "policyCapacityUnavailable" => LocalizedStrings.Get("Diagnostics.TurnError.PolicyCapacityUnavailable"),
         "sessionBudgetExceeded" => LocalizedStrings.Get("Diagnostics.TurnError.SessionBudgetExceeded"),
+        "apiKeySpendLimitExceeded" => LocalizedStrings.Get("Diagnostics.TurnError.ApiKeySpendLimitExceeded"),
+        "projectSpendLimitExceeded" => LocalizedStrings.Get("Diagnostics.TurnError.ProjectSpendLimitExceeded"),
+        "organizationSpendLimitExceeded" => LocalizedStrings.Get("Diagnostics.TurnError.OrganizationSpendLimitExceeded"),
+        "rateLimitExceeded" => LocalizedStrings.Get("Diagnostics.TurnError.RateLimitExceeded"),
         "inferenceHookDenied" => LocalizedStrings.Get("Diagnostics.TurnError.InferenceHookDenied"),
         "bioPolicy" => LocalizedStrings.Get("Diagnostics.TurnError.BioPolicy"),
         _ => null,
     };
 
-    private string? BuildTurnErrorText(JsonElement parameters, string? reason)
+    internal string? BuildTurnErrorText(JsonElement parameters, string? reason, bool? willRetry = null)
     {
-        string? guidance = DescribeTurnErrorReason(reason);
-        if (guidance is null)
+        string guidance = DescribeTurnErrorReason(reason)
+            ?? LocalizedStrings.Get("Diagnostics.TurnError.Unknown");
+
+        if (willRetry == true)
         {
-            return null;
+            guidance = $"{guidance}\n{LocalizedStrings.Get("Diagnostics.TurnError.Retrying")}";
         }
 
         string? serverMessage = ReadTurnErrorServerMessage(parameters);

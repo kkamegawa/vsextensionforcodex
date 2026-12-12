@@ -10,6 +10,20 @@ public sealed class UsagePresentation : ObservableObject
     private string limitsSlashStatusText = "Usage data is unavailable.";
 
     [DataMember]
+    public bool HasProvider
+    {
+        get => field;
+        private set => SetProperty(ref field, value);
+    }
+
+    [DataMember]
+    public string ProviderText
+    {
+        get => field;
+        private set => SetProperty(ref field, value);
+    } = string.Empty;
+
+    [DataMember]
     public bool HasThreadUsage
     {
         get => field;
@@ -129,6 +143,8 @@ public sealed class UsagePresentation : ObservableObject
         HasPrimary = false;
         HasSecondary = false;
         HasCredits = false;
+        HasProvider = false;
+        ProviderText = string.Empty;
         IsLoading = false;
         ToolbarText = "Usage";
         AutomationName = "Codex usage";
@@ -168,9 +184,7 @@ public sealed class UsagePresentation : ObservableObject
 
         ThreadUsageText = string.Join("\r\n", lines);
         HasThreadUsage = lines.Count > 0;
-        SlashStatusText = HasThreadUsage
-            ? string.Concat(limitsSlashStatusText, "\r\n", ThreadUsageText)
-            : limitsSlashStatusText;
+        SlashStatusText = FormatSlashStatus();
     }
 
     private static string FormatUsd(long micros)
@@ -179,9 +193,17 @@ public sealed class UsagePresentation : ObservableObject
     private static string FormatMicros(decimal micros)
         => (micros / 1_000_000m).ToString("0.00####", CultureInfo.InvariantCulture);
 
-    public void Update(RateLimitsResult? result, DateTimeOffset refreshedAt, SafeMarkdownService markdown)
+    public void Update(
+        RateLimitsResult? result,
+        DateTimeOffset refreshedAt,
+        SafeMarkdownService markdown,
+        string? activeProviderId = null,
+        string? activeProviderName = null,
+        bool completeLoad = true)
     {
-        RateLimitInfo? rateLimit = SelectRateLimit(result);
+        ProviderText = FormatProviderText(activeProviderId, activeProviderName, markdown);
+        HasProvider = ProviderText.Length > 0;
+        RateLimitInfo? rateLimit = SelectRateLimit(result, activeProviderId);
         int? primaryRemaining = GetRemaining(rateLimit?.Primary);
         int? secondaryRemaining = GetRemaining(rateLimit?.Secondary);
 
@@ -200,30 +222,82 @@ public sealed class UsagePresentation : ObservableObject
         int? summaryRemaining = primaryRemaining ?? secondaryRemaining;
         ToolbarText = summaryRemaining.HasValue ? $"{summaryRemaining.Value}% remaining" : "Usage";
         StatusText = summaryRemaining.HasValue
-            ? ToolbarText
+            ? HasProvider ? $"{ProviderText}: {ToolbarText}" : ToolbarText
             : HasCredits
-                ? "Credit information available."
-                : "Usage data is unavailable.";
+                ? HasProvider ? $"{ProviderText}: credit information available." : "Credit information available."
+                : HasProvider ? $"Usage data is unavailable for {ProviderText}." : "Usage data is unavailable.";
         string[] details = [PrimaryText, SecondaryText, CreditsText];
         limitsSlashStatusText = HasData
             ? string.Join("\r\n", details.Where(value => value.Length > 0))
             : "Usage data is unavailable.";
-        SlashStatusText = HasThreadUsage
-            ? string.Concat(limitsSlashStatusText, "\r\n", ThreadUsageText)
-            : limitsSlashStatusText;
+        SlashStatusText = FormatSlashStatus();
         AutomationName = HasData ? $"Codex usage, {StatusText}" : "Codex usage";
         AutomationHelpText = HasData
-            ? string.Join(" ", details.Where(value => value.Length > 0))
-            : "Usage data is unavailable.";
+            ? string.Join(" ", new[] { ProviderText, string.Join(" ", details.Where(value => value.Length > 0)) }.Where(value => value.Length > 0))
+            : HasProvider ? $"Usage data is unavailable for {ProviderText}." : "Usage data is unavailable.";
         UpdatedText = $"Updated {refreshedAt.ToUniversalTime().ToString("MMM d, yyyy HH:mm 'UTC'", CultureInfo.InvariantCulture)}";
-        IsLoading = false;
+        if (completeLoad)
+        {
+            IsLoading = false;
+        }
     }
 
-    private static RateLimitInfo? SelectRateLimit(RateLimitsResult? result)
+    private string FormatSlashStatus()
+    {
+        var lines = new List<string>();
+        if (HasProvider)
+        {
+            lines.Add($"Provider: {ProviderText}");
+        }
+
+        lines.Add(limitsSlashStatusText);
+        if (HasThreadUsage)
+        {
+            lines.Add(ThreadUsageText);
+        }
+
+        return string.Join("\r\n", lines);
+    }
+
+    private static RateLimitInfo? SelectRateLimit(RateLimitsResult? result, string? activeProviderId)
     {
         if (result is null || !result.IsSupported)
         {
             return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(activeProviderId))
+        {
+            KeyValuePair<string, RateLimitInfo>[] exact = result.RateLimitsByLimitId
+                .Where(pair => string.Equals(pair.Key, activeProviderId, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(pair.Value.LimitId, activeProviderId, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (exact.Length == 1)
+            {
+                return exact[0].Value;
+            }
+
+            if (result.RateLimits is { } singular
+                && string.Equals(singular.LimitId, activeProviderId, StringComparison.OrdinalIgnoreCase))
+            {
+                return singular;
+            }
+
+            if (IsCodexProvider(activeProviderId))
+            {
+                KeyValuePair<string, RateLimitInfo>[] codexFallback = result.RateLimitsByLimitId
+                    .Where(pair => string.Equals(pair.Key, "codex", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(pair.Value.LimitId, "codex", StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+                if (codexFallback.Length == 1)
+                {
+                    return codexFallback[0].Value;
+                }
+            }
+
+            return IsCodexProvider(activeProviderId)
+                && (string.IsNullOrEmpty(result.RateLimits?.LimitId) || IsCodexProvider(result.RateLimits.LimitId))
+                ? result.RateLimits : null;
         }
 
         if (HasReportedUsage(result.RateLimits) || result.RateLimits?.Credits is not null)
@@ -243,6 +317,18 @@ public sealed class UsagePresentation : ObservableObject
         return result.RateLimitsByLimitId.Count == 1
             ? result.RateLimitsByLimitId.Values.Single()
             : null;
+    }
+
+    internal static bool IsCodexProvider(string? providerId)
+        => string.Equals(providerId, "codex", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(providerId, "openai", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(providerId, "openai-codex", StringComparison.OrdinalIgnoreCase);
+
+    private static string FormatProviderText(string? providerId, string? providerName, SafeMarkdownService markdown)
+    {
+        string value = string.IsNullOrWhiteSpace(providerName) ? providerId ?? string.Empty : providerName;
+        value = markdown.ToSafeText(value).Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return value.Length > 80 ? value[..80] : value;
     }
 
     private static bool HasReportedUsage(RateLimitInfo? value)

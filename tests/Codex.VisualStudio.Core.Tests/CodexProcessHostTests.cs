@@ -409,6 +409,23 @@ public sealed class CodexProcessHostTests
     }
 
     [TestMethod]
+    public void CreateCommandStartInfoSupportsTheDedicatedStartupOAuthPipe()
+    {
+        ProcessStartInfo info = CodexProcessHost.CreateCommandStartInfo(
+            @"C:\tools\codex.exe",
+            Path.GetTempPath(),
+            ["app-server", "--startup-oauth"],
+            WindowsSandboxBackendPreference.RequireMxc);
+
+        CollectionAssert.AreEqual(
+            new[] { "app-server", "--startup-oauth", "-c", "windows.sandbox=mxc" },
+            info.ArgumentList.ToArray());
+        Assert.IsTrue(info.RedirectStandardInput);
+        Assert.IsTrue(info.RedirectStandardOutput);
+        Assert.IsTrue(info.RedirectStandardError);
+    }
+
+    [TestMethod]
     [DataRow(WindowsSandboxBackendPreference.PreferMxc, "features.prefer_mxc=true")]
     [DataRow(WindowsSandboxBackendPreference.RequireMxc, "windows.sandbox=mxc")]
     [DataRow(WindowsSandboxBackendPreference.DisableMxc, "windows.allow_mxc=false")]

@@ -15,6 +15,7 @@ New-Item -ItemType Directory -Force -Path $outputRoot, $schemaRoot, $cliRoot | O
 $manifestPath = Join-Path $outputRoot 'release-validation.json'
 $manifestDefinition = Get-Content -LiteralPath (Join-Path $root 'app-server-contract.json') -Raw | ConvertFrom-Json
 $minimumBoundaryVersion = [string]$manifestDefinition.minimumBoundary.version
+$compatibilityVersions = @($manifestDefinition.compatibilityVersions | ForEach-Object { [string]$_ })
 $schemaVersions = @(Get-CodexSchemaVersions -Manifest $manifestDefinition)
 $configurations = if ($Configuration -eq 'Both') { @('Debug', 'Release') } else { @($Configuration) }
 $manifest = [ordered]@{
@@ -118,7 +119,7 @@ try {
             $cliPaths[$versionCopy] = $versionCliPath
             $manifest.codex.assets.Add([ordered]@{
                 version = $versionCopy
-                role = if ($versionCopy -eq $minimumBoundaryVersion) { 'minimum-boundary' } elseif ($versionCopy -eq [string]$manifestDefinition.targetVersion) { 'target' } else { 'regression' }
+                role = if ($versionCopy -eq $minimumBoundaryVersion) { 'minimum-boundary' } elseif ($versionCopy -in $compatibilityVersions) { 'compatibility-exception' } elseif ($versionCopy -eq [string]$manifestDefinition.targetVersion) { 'target' } else { 'regression' }
                 executableSha256 = $versionAsset.sha256
                 packageAsset = $versionAsset.packageAsset
                 packageSha256 = $versionAsset.packageSha256
@@ -129,7 +130,7 @@ try {
             $allCliInstalled = $false
             $manifest.codex.assets.Add([ordered]@{
                 version = $versionCopy
-                role = if ($versionCopy -eq $minimumBoundaryVersion) { 'minimum-boundary' } elseif ($versionCopy -eq [string]$manifestDefinition.targetVersion) { 'target' } else { 'regression' }
+                role = if ($versionCopy -eq $minimumBoundaryVersion) { 'minimum-boundary' } elseif ($versionCopy -in $compatibilityVersions) { 'compatibility-exception' } elseif ($versionCopy -eq [string]$manifestDefinition.targetVersion) { 'target' } else { 'regression' }
                 executableSha256 = $versionAsset.sha256
                 packageAsset = $versionAsset.packageAsset
                 packageSha256 = $versionAsset.packageSha256
@@ -211,15 +212,6 @@ try {
                         -BaselineVersion $baselineCopy -TargetVersion $targetVersion -Surface $surfaceCopy
                 } "schema/compare-$baselineCopy-to-$targetVersion-$surfaceCopy.log")
             }
-        }
-        foreach ($surface in @('stable', 'experimental')) {
-            $surfaceCopy = $surface
-            $minimumVersionCopy = $minimumBoundaryVersion
-            $equivalentVersionCopy = [string]$manifestDefinition.minimumBoundary.schemaEquivalentVersion
-            $equivalencePassed = Add-Scenario "schema.minimum-boundary-equivalence.$surfaceCopy" "compare-schemas.ps1 -BaselineVersion $minimumVersionCopy -TargetVersion $equivalentVersionCopy -Surface $surfaceCopy -AssertMinimumBoundaryEquivalent" {
-                & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'compare-schemas.ps1') -BaselineDirectory (Join-Path $schemaRoot "$minimumVersionCopy/$surfaceCopy") -TargetDirectory (Join-Path $schemaRoot "$equivalentVersionCopy/$surfaceCopy") -BaselineVersion $minimumVersionCopy -TargetVersion $equivalentVersionCopy -Surface $surfaceCopy -AssertMinimumBoundaryEquivalent
-            } "schema/minimum-boundary-equivalence-$surfaceCopy.log"
-            if (-not $equivalencePassed) { $schemaGenerationOk = $false }
         }
         foreach ($version in $schemaVersions) {
             foreach ($surface in @('stable', 'experimental')) {

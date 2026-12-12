@@ -557,7 +557,7 @@ The approved [design and plan](app-server-0-162-1-plan.md) ([日本語](app-serv
 
 ## Current Codex App Server support
 
-[The 0.171 support design](app-server-0-171-design.md) ([日本語](app-server-0-171-design_ja.md)) defines the current version policy and protocol changes.
+[ADR-025](adr/ADR-025-codex-cli-0-174-target.md) ([日本語](adr/ADR-025-codex-cli-0-174-target_ja.md)) and the [0.174 support design](app-server-0-174-design.md) ([日本語](app-server-0-174-design_ja.md)) define the current version policy, compatibility exception, and protocol changes. The 0.171 and earlier designs are historical snapshots.
 
 ## 19. Visual Studio SDK 18.12 search UI
 
@@ -565,4 +565,4 @@ The approved [design and plan](app-server-0-162-1-plan.md) ([日本語](app-serv
 
 ## Historical Codex App Server 0.169 feature phase
 
-The [0.169 feature design](app-server-0-169-design.md) ([日本語](app-server-0-169-design_ja.md)) records the historical Phase 4 scope and its version policy as approved on 2026-11-16. That old minimum and tier table are superseded by current [ADR-024](adr/ADR-024-codex-cli-0-169-minimum.md) and the [0.171 support design](app-server-0-171-design.md). The four feature groups remain tracked in #272 and #302–#305.
+The [0.169 feature design](app-server-0-169-design.md) ([日本語](app-server-0-169-design_ja.md)) records the historical Phase 4 scope and its version policy as approved on 2026-11-16. That old minimum and tier table are superseded by current [ADR-025](adr/ADR-025-codex-cli-0-174-target.md) ([日本語](adr/ADR-025-codex-cli-0-174-target_ja.md)) and the [0.174 support design](app-server-0-174-design.md). The four feature groups remain tracked in #272 and #302–#305.

@@ -4840,6 +4840,7 @@ public sealed partial class ViewModelTests
             Kind = ConversationEventKind.TurnCompleted,
             ThreadId = threadId,
             TurnId = turnId,
+            CompletionStatus = TurnCompletionStatus.Completed,
         });
 
         ChatItemViewModel first = vm.Items.Single(item => item.ItemId == "history-show");
@@ -5184,6 +5185,7 @@ public sealed partial class ViewModelTests
             Kind = ConversationEventKind.TurnCompleted,
             ThreadId = threadId,
             TurnId = turnId,
+            CompletionStatus = TurnCompletionStatus.Completed,
         });
 
         UserInputViewModel firstPrompt = vm.ActiveUserInput
@@ -7181,6 +7183,38 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_EffectiveApprovalModePrefersCurrentServerStateAndUsesHistorySnapshot()
+    {
+        const string threadId = "thread-effective-approval";
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        {
+            SelectedThread = new ThreadSummary
+            {
+                Id = threadId,
+                EffectiveApprovalState = new EffectiveApprovalState { ActivePermissionProfile = "cached-profile" },
+            },
+        };
+
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            ThreadId = threadId,
+            EffectiveApprovalState = new EffectiveApprovalState { ActivePermissionProfile = "server-profile" },
+        });
+
+        Assert.AreEqual("Permission profile: server-profile", vm.EffectiveApprovalModeText);
+
+        vm.SelectedThread = new ThreadSummary
+        {
+            Id = "history-thread",
+            EffectiveApprovalState = new EffectiveApprovalState { ActivePermissionProfile = "cached-history-profile" },
+        };
+
+        Assert.AreEqual("Permission profile: cached-history-profile", vm.EffectiveApprovalModeText);
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_FullAccessRequiresConfirmationBeforePersistence()
     {
         var store = new MemorySettingsStore(new ExtensionSettings());
@@ -8986,11 +9020,135 @@ public sealed partial class ViewModelTests
                 ThreadId = threadId,
                 TurnId = "turn-capacity",
                 ErrorReason = "policyCapacityUnavailable",
-                Text = errorText,
+                Text = kind == ConversationEventKind.Error ? errorText : "Generic failure",
             });
         }
 
         Assert.AreEqual(1, vm.Items.Count(item => item.Kind == ConversationEventKind.Error && item.Text == errorText));
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_RetryingTurnErrorStaysActiveAndReconcilesInOneRow()
+    {
+        const string threadId = "thread-retrying-error";
+        const string turnId = "turn-retrying-error";
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = threadId });
+        vm.SelectedThread = new ThreadSummary { Id = threadId };
+        await RunCommandAsync(vm.JoinThreadCommand);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = threadId, TurnId = turnId });
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.Error,
+            ThreadId = threadId,
+            TurnId = turnId,
+            ErrorReason = "rateLimitExceeded",
+            WillRetry = true,
+            Text = "The service rate limit was reached.\nThe app-server is retrying this turn.",
+        });
+
+        ChatItemViewModel retryItem = vm.Items.Single(item => item.ItemId == "turn-error-turn-retrying-error");
+        Assert.IsTrue(retryItem.IsRetryingTurnError);
+        Assert.IsTrue(vm.IsTurnActive, "An error notification with willRetry must not end the active turn.");
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnCompleted,
+            ThreadId = threadId,
+            TurnId = turnId,
+            CompletionStatus = TurnCompletionStatus.Completed,
+        });
+
+        Assert.AreEqual(LocalizedStrings.Get("Diagnostics.TurnError.RetrySucceeded"), retryItem.Text);
+        Assert.IsFalse(retryItem.IsRetryingTurnError);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = threadId });
+        Assert.IsFalse(vm.IsTurnActive);
+
+        const string terminalText = "The project spend limit was reached. No retry was started.";
+        foreach (ConversationEventKind kind in new[] { ConversationEventKind.Error, ConversationEventKind.TurnCompleted })
+        {
+            await bridge.PublishConversationEventAsync(new ConversationEvent
+            {
+                Kind = kind,
+                ThreadId = threadId,
+                TurnId = turnId,
+                ErrorReason = "projectSpendLimitExceeded",
+                Text = terminalText,
+            });
+        }
+
+        Assert.AreEqual(1, vm.Items.Count(item => item.ItemId == "turn-error-turn-retrying-error"));
+        Assert.AreEqual(terminalText, retryItem.Text);
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.Error,
+            ThreadId = threadId,
+            TurnId = "turn-retrying-failed",
+            ErrorReason = "rateLimitExceeded",
+            WillRetry = true,
+            Text = "A retry is in progress.",
+        });
+        ChatItemViewModel failedRetryItem = vm.Items.Single(item => item.ItemId == "turn-error-turn-retrying-failed");
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnCompleted,
+            ThreadId = threadId,
+            TurnId = "turn-retrying-failed",
+            CompletionStatus = TurnCompletionStatus.Failed,
+            ErrorReason = "projectSpendLimitExceeded",
+            Text = terminalText,
+        });
+
+        Assert.AreEqual(
+            $"{terminalText}\r\n{LocalizedStrings.Get("Diagnostics.TurnError.RetryEnded")}",
+            failedRetryItem.Text);
+        Assert.IsFalse(failedRetryItem.IsRetryingTurnError);
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.Error,
+            ThreadId = threadId,
+            TurnId = "retry-unknown-terminal",
+            WillRetry = true,
+            Text = "A retry is in progress.",
+        });
+        ChatItemViewModel unknownRetryItem = vm.Items.Single(item => item.ItemId == "turn-error-retry-unknown-terminal");
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnCompleted,
+            ThreadId = threadId,
+            TurnId = "retry-unknown-terminal",
+            CompletionStatus = TurnCompletionStatus.Failed,
+            Text = LocalizedStrings.Get("Diagnostics.TurnError.Unknown"),
+        });
+        Assert.IsFalse(unknownRetryItem.IsRetryingTurnError);
+        Assert.AreEqual(
+            $"{LocalizedStrings.Get("Diagnostics.TurnError.Unknown")}\r\n{LocalizedStrings.Get("Diagnostics.TurnError.RetryEnded")}",
+            unknownRetryItem.Text);
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.Error,
+            ThreadId = threadId,
+            TurnId = "interrupted",
+            WillRetry = true,
+            Text = "Detailed failure.\n" + LocalizedStrings.Get("Diagnostics.TurnError.Retrying"),
+        });
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnCompleted,
+            ThreadId = threadId,
+            TurnId = "interrupted",
+            CompletionStatus = TurnCompletionStatus.Interrupted,
+        });
+        ChatItemViewModel interrupted = vm.Items.Single(item => item.ItemId == "turn-error-interrupted");
+        Assert.IsFalse(interrupted.IsRetryingTurnError);
+        Assert.AreEqual(
+            $"Detailed failure.\r\n{LocalizedStrings.Get("Diagnostics.TurnError.RetryEnded")}",
+            interrupted.Text);
     }
 
     [TestMethod]
@@ -9089,6 +9247,9 @@ public sealed partial class ViewModelTests
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         Assert.AreEqual(1, bridge.RateLimitCallCount);
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Busy });
+        vm.Usage.SetLoading(true);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Busy, ModelProviderId = "codex" });
+        Assert.IsTrue(vm.Usage.IsLoading, "Replaying cached usage for a provider status change must not finish an in-flight refresh.");
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         Assert.AreEqual(1, bridge.RateLimitCallCount);
 
@@ -9096,6 +9257,85 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(vm.Usage.HasData);
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         Assert.AreEqual(2, bridge.RateLimitCallCount);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ReasoningSummaryRemainsVisibleWhileBusyAndRestoresFailedSave()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            CodexVersion = SupportedCodexVersions.Tier174,
+        });
+
+        Assert.IsTrue(vm.IsReasoningSummaryAvailable);
+        Assert.IsTrue(vm.IsReasoningSummaryEditable);
+        vm.SelectedReasoningSummaryId = "detailed";
+        await WaitForAsync(() => vm.ReasoningSummaryStatusText == LocalizedStrings.Get("ReasoningSummary.Status.SaveFailed"));
+        Assert.AreEqual("auto", vm.SelectedReasoningSummaryId, "A failed save must restore the last server-confirmed selection.");
+
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Busy,
+            CodexVersion = SupportedCodexVersions.Tier174,
+        });
+        Assert.IsTrue(vm.IsReasoningSummaryAvailable, "The selector must remain visible during an active turn.");
+        Assert.IsFalse(vm.IsReasoningSummaryEditable, "Changing a setting must be disabled during an active turn.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ManagedStartupCommandsTrackStatusAndShowErrors()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        Assert.IsFalse(vm.ManagedStartupSignInCommand.CanExecute);
+
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.ManagedStartupSignInRequired,
+            RequiresManagedStartupSignIn = true,
+            CanStartManagedStartupSignIn = true,
+        });
+        Assert.IsTrue(vm.ManagedStartupSignInCommand.CanExecute);
+        Assert.IsTrue(vm.ManagedStartupCancelCommand.CanExecute);
+        vm.ManagedStartupSignInCommand.Execute(null);
+        await WaitForAsync(() => vm.HasManagedStartupError);
+
+        Assert.IsFalse(vm.ManagedStartupErrorText.Contains('<'));
+        Assert.IsFalse(vm.ManagedStartupErrorText.Contains('>'));
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ManagedStartupSuccessFinalizesThePendingConnection()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "codex-managed-startup-root");
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(new WorkerStatus
+            {
+                State = WorkerConnectionState.ManagedStartupSignInRequired,
+                RequiresManagedStartupSignIn = true,
+                CanStartManagedStartupSignIn = true,
+            }),
+            StartManagedStartupLoginHandler = (_, _) => Task.FromResult(new WorkerStatus
+            {
+                State = WorkerConnectionState.Ready,
+            }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+
+        Assert.IsFalse(await ConnectDirectlyAsync(vm, root));
+        Assert.AreEqual(WorkerConnectionState.ManagedStartupSignInRequired, vm.Status.State);
+
+        await RunCommandAsync(vm.ManagedStartupSignInCommand);
+
+        Assert.AreEqual(WorkerConnectionState.Ready, vm.Status.State);
+        Assert.AreEqual(root, typeof(ChatViewModel).GetField("workingDirectory", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(vm));
+        Assert.IsTrue(bridge.ModelListCallCount > 0, "The successful login must load the model catalog.");
+        Assert.IsTrue(bridge.ListThreadsCallCount > 0, "The successful login must reload conversation history.");
     }
 
     [TestMethod]
@@ -9245,6 +9485,44 @@ public sealed partial class ViewModelTests
         await ready;
 
         Assert.AreEqual("30% remaining", vm.Usage.ToolbarText);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_UsagePushMergesByProviderLimitId()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            RateLimitsResult = new RateLimitsResult
+            {
+                IsSupported = true,
+                RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+                {
+                    ["codex"] = new() { LimitId = "codex", Primary = new() { UsedPercent = 10 } },
+                    ["azure"] = new() { LimitId = "azure", Primary = new() { UsedPercent = 40 } },
+                },
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        vm.Threads.Add(new ThreadSummary { Id = "thread-azure-usage", ModelProviderId = "azure" });
+        vm.SelectedThread = vm.Threads.Single();
+        await vm.RefreshUsageAsync(force: true);
+        Assert.AreEqual("60% remaining", vm.Usage.ToolbarText);
+
+        await bridge.PublishRateLimitsAsync(new RateLimitsResult
+        {
+            IsSupported = true,
+            RateLimits = new RateLimitInfo { LimitId = "codex", Primary = new() { UsedPercent = 90 } },
+        });
+        Assert.AreEqual("60% remaining", vm.Usage.ToolbarText, "A Codex push must not replace the Azure snapshot or display Codex limits.");
+
+        await bridge.PublishRateLimitsAsync(new RateLimitsResult
+        {
+            IsSupported = true,
+            RateLimits = new RateLimitInfo { LimitId = "azure", Primary = new() { UsedPercent = 70 } },
+        });
+        Assert.AreEqual("30% remaining", vm.Usage.ToolbarText, "A provider push must update only the matching snapshot.");
     }
 
     [TestMethod]
@@ -9756,6 +10034,121 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("/reasoning", builtIns[0].CommandName);
         Assert.AreEqual("/review", builtIns[1].CommandName);
         Assert.AreEqual("/presets", builtIns[2].CommandName, "Substring matches rank after prefix matches.");
+    }
+
+    [TestMethod]
+    public void ChatViewModel_GoalArgumentCompletion_HasOneShowOption()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false)
+        {
+            ComposerText = "/goal ",
+        };
+
+        SlashCommandSuggestionViewModel[] showOptions = vm.SlashCommands.Suggestions
+            .Where(static item => item.IsArgumentCompletion && item.Description == "Show the current goal.")
+            .ToArray();
+        Assert.HasCount(1, showOptions);
+        Assert.AreEqual("get", showOptions[0].CommandName);
+    }
+
+    [TestMethod]
+    [DataRow("/goal", "pa", "pause")]
+    [DataRow("/review", "cus", "custom")]
+    [DataRow("/review --new-thread", "cus", "custom")]
+    [DataRow("/review  --NEW-THREAD\t", "ba", "base")]
+    [DataRow("/approve", "au", "auto")]
+    public async Task ChatViewModel_SlashCommandArgumentCompletion_ReplacesOnlyTheTargetArgument(
+        string command,
+        string prefix,
+        string completionValue)
+    {
+        string original = $"{command} {prefix} preserve the rest of this objective";
+        string completed = $"{command} {completionValue} preserve the rest of this objective";
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false)
+        {
+            ComposerText = original,
+        };
+
+        Assert.IsTrue(vm.SlashCommands.IsSuggestionOpen);
+        SlashCommandSuggestionViewModel completion = vm.SlashCommands.Suggestions.Single(
+            suggestion => suggestion.CommandName == completionValue);
+
+        completion.UseCommand.Execute(null);
+        await WaitForAsync(() => vm.ComposerText == completed);
+
+        Assert.IsFalse(vm.SlashCommands.IsSuggestionOpen);
+        Assert.AreEqual(completed, vm.ComposerText);
+    }
+
+    [TestMethod]
+    [DataRow("/goal explain the tests")]
+    [DataRow("/review review the patch")]
+    public void ChatViewModel_FreeTextArgumentsDoNotAnnounceMissingChoices(string text)
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false) { ComposerText = text };
+        Assert.IsFalse(vm.SlashCommands.IsSuggestionOpen);
+        Assert.AreNotEqual(LocalizedStrings.Get("SlashCommand.ArgumentNoMatches"), vm.SlashCommands.StatusAnnouncement);
+    }
+
+    [TestMethod]
+    public void ChatViewModel_SlashCommandArgumentCompletion_AnnouncesWhenNoOptionsMatch()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false)
+        {
+            ComposerText = "/approve xyz",
+        };
+
+        Assert.IsFalse(vm.SlashCommands.IsSuggestionOpen);
+        Assert.IsTrue(vm.SlashCommands.HasStatusAnnouncement);
+        Assert.AreEqual(
+            LocalizedStrings.Get("SlashCommand.ArgumentNoMatches"),
+            vm.SlashCommands.StatusAnnouncement);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_SlashCommandArgumentCompletion_IgnoresStaleSelection()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false)
+        {
+            ComposerText = "/goal pa preserve objective",
+        };
+        SlashCommandSuggestionViewModel staleCompletion = vm.SlashCommands.Suggestions.Single(
+            static suggestion => suggestion.CommandName == "pause");
+
+        vm.ComposerText = "/goal re preserve objective";
+        staleCompletion.UseCommand.Execute(null);
+        await WaitForAsync(() => vm.SlashCommands.StatusAnnouncement == LocalizedStrings.Get("SlashCommand.ArgumentChanged"));
+
+        Assert.AreEqual("/goal re preserve objective", vm.ComposerText);
+        Assert.IsTrue(vm.SlashCommands.IsSuggestionOpen);
+        Assert.IsTrue(vm.SlashCommands.Suggestions.Any(static suggestion => suggestion.CommandName == "resume"));
+    }
+
+    [TestMethod]
+    public void ChatViewModel_ComposerPreservesMultilinePasteWithoutStartingTurn()
+    {
+        const string pastedText = "Review the changes:\r\n  first item\r\n    nested item\r\n\tfinal item";
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        {
+            ComposerText = pastedText,
+        };
+
+        Assert.AreEqual(pastedText, vm.ComposerText, "Pasted line breaks and indentation must be retained exactly.");
+        Assert.AreEqual(0, bridge.StartTurnCallCount, "Pasting text must not submit the conversation.");
+
+        const string resourceName = "Codex.VisualStudio.Extension.ToolWindows.ChatToolWindowContent.xaml";
+        using Stream? stream = typeof(ChatViewModel).Assembly.GetManifestResourceStream(resourceName);
+        Assert.IsNotNull(stream);
+        XDocument document = XDocument.Load(stream);
+        XNamespace presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XElement composer = document.Descendants(presentation + "TextBox")
+            .Single(value => (value.Attribute("Text")?.Value ?? string.Empty).Contains("ComposerText", StringComparison.Ordinal));
+        Assert.AreEqual("True", composer.Attribute("AcceptsReturn")?.Value);
+        Assert.IsTrue(composer.Element(presentation + "TextBox.InputBindings")?.Elements(presentation + "KeyBinding")
+            .Any(value => value.Attribute("Key")?.Value == "Return"
+                && value.Attribute("Modifiers")?.Value == "Control"
+                && value.Attribute("Command")?.Value == "{Binding SendKeyCommand}") == true);
     }
 
     [TestMethod]
@@ -12231,6 +12624,12 @@ public sealed partial class ViewModelTests
 
         // When set, supplies the connect result (it may throw or wait).
         public Func<Task<WorkerStatus>>? ConnectHandler { get; set; }
+
+        public Func<ManagedStartupRequest, CancellationToken, Task<WorkerStatus>>? StartManagedStartupLoginHandler { get; set; }
+
+        public Task<WorkerStatus> StartManagedStartupLoginAsync(ManagedStartupRequest request, CancellationToken cancellationToken)
+            => StartManagedStartupLoginHandler?.Invoke(request, cancellationToken)
+                ?? Task.FromException<WorkerStatus>(new NotSupportedException("Managed startup sign-in is not configured in this fake."));
 
         public Task<WorkerStatus> ConnectAsync(string workingDirectory, bool experimentalApi, CancellationToken cancellationToken)
         {

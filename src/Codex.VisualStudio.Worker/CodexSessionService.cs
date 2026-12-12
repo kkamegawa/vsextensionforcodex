@@ -122,6 +122,8 @@ public partial interface ICodexSessionService : IAsyncDisposable
     event Func<ThreadAttachmentUpdatedEvent, CancellationToken, Task>? ThreadAttachmentUpdated;
 
     string? ActiveThreadId { get; }
+    string? ActiveModelProviderId => null;
+    string? ActiveModelProviderName => null;
 
     string? EffectiveModelId => null;
 
@@ -267,6 +269,10 @@ public partial interface ICodexSessionService : IAsyncDisposable
 
     Task<RateLimitsResult> GetRateLimitsAsync(CancellationToken cancellationToken);
 
+    Task<ReasoningSummarySettingResult> ReadReasoningSummaryAsync(CancellationToken cancellationToken);
+
+    Task<ReasoningSummarySettingResult> SetReasoningSummaryAsync(string mode, CancellationToken cancellationToken);
+
     Task<ThreadUsageResult> GetThreadUsageAsync(string threadId, CancellationToken cancellationToken);
 
     Task<NetworkDiagnosticsResult> RunNetworkDiagnosticsAsync(CancellationToken cancellationToken);
@@ -392,7 +398,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     }
 
     private readonly record struct AccountStatusReadLease(ConnectionContext? Context, long Generation);
-    private readonly record struct McpStartupRuntimeStatusSnapshot(McpRuntimeStatus Status, DateTimeOffset UpdatedAt);
+    private readonly record struct McpStartupRuntimeStatusSnapshot(McpRuntimeStatus? Status, DateTimeOffset UpdatedAt, long? DurationMs);
 
     // skills/list has no pagination cursor (unlike model/list and permissionProfile/list), so the
     // array is server-supplied and unbounded. Cap it instead of trusting the server to be small.
@@ -547,6 +553,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     public event Func<ThreadAttachmentUpdatedEvent, CancellationToken, Task>? ThreadAttachmentUpdated;
 
     public string? ActiveThreadId { get; private set; }
+    private ThreadSummary? activeProviderThread;
+    public string? ActiveModelProviderId => activeProviderThread?.Id == ActiveThreadId ? activeProviderThread?.ModelProviderId : null;
+    public string? ActiveModelProviderName => activeProviderThread?.Id == ActiveThreadId ? activeProviderThread?.ModelProviderName : null;
 
     public string? EffectiveModelId => effectiveThreadModelId;
 
@@ -1960,6 +1969,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         lock (turnStateLock)
         {
             ResetTurnStateForThread(summary.Id);
+            activeProviderThread = summary;
             ActiveThreadId = summary.Id;
         }
         effectiveThreadModelId = summary.EffectiveModelId ?? ReadEffectiveModelId(result);
@@ -2384,6 +2394,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         lock (turnStateLock)
         {
             ResetTurnStateForThread(summary.Id);
+            activeProviderThread = summary;
             ActiveThreadId = summary.Id;
         }
         effectiveThreadModelId = summary.EffectiveModelId ?? ReadEffectiveModelId(result);
@@ -3403,6 +3414,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             if (thread?.Id is { } forkedThreadId)
             {
                 ResetTurnStateForThread(forkedThreadId);
+                activeProviderThread = thread;
                 ActiveThreadId = forkedThreadId;
             }
 
@@ -5540,6 +5552,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         var output = new ConversationEvent
         {
             Kind = kind,
+            CompletionStatus = method == "turn/completed"
+                ? ReadTurnCompletionStatus(parameters)
+                : TurnCompletionStatus.Unknown,
             ThreadId = threadId,
             TurnId = turnId,
             ItemId = itemId
@@ -5564,7 +5579,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         if (method == "error")
         {
             output.ErrorReason = ReadTurnErrorReason(parameters, context.FeatureTier);
-            output.Text = BuildTurnErrorText(parameters, output.ErrorReason);
+            output.WillRetry = GetBoolean(parameters, "willRetry");
+            output.Text = BuildTurnErrorText(parameters, output.ErrorReason, output.WillRetry);
             output.PayloadJson = null;
         }
         else if (method == "thread/closed")
@@ -5572,11 +5588,15 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             output.Kind = ConversationEventKind.ThreadClosed;
             output.Text = "The conversation was closed by the app-server and can be joined again.";
         }
-        else if (method == "turn/completed"
-            && ReadTurnErrorReason(parameters, context.FeatureTier) is { } turnErrorReason)
+        else if (method == "turn/completed")
         {
-            output.ErrorReason = turnErrorReason;
-            output.Text = BuildTurnErrorText(parameters, turnErrorReason);
+            string? turnErrorReason = ReadTurnErrorReason(parameters, context.FeatureTier);
+            if (turnErrorReason is not null
+                || ReadTurnCompletionStatus(parameters) is TurnCompletionStatus.Failed or TurnCompletionStatus.Interrupted)
+            {
+                output.ErrorReason = turnErrorReason;
+                output.Text = BuildTurnErrorText(parameters, turnErrorReason);
+            }
         }
         string? delta = GetString(parameters, "delta") ?? GetString(parameters, "text");
         if (delta is not null && streamingBuffer is not null)
@@ -5686,6 +5706,23 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             ? InteractionAuthState.Authenticated
             : MapGatewayOAuthState(required: true, status, error is null ? null : "error"), context.GatewayOAuthMessage);
         await EmitInteractionAuthStatusAsync(context, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static TurnCompletionStatus ReadTurnCompletionStatus(JsonElement parameters)
+    {
+        if (!parameters.TryGetProperty("turn", out JsonElement turn)
+            || turn.ValueKind != JsonValueKind.Object)
+        {
+            return TurnCompletionStatus.Unknown;
+        }
+
+        return GetString(turn, "status") switch
+        {
+            "completed" => TurnCompletionStatus.Completed,
+            "interrupted" => TurnCompletionStatus.Interrupted,
+            "failed" => TurnCompletionStatus.Failed,
+            _ => TurnCompletionStatus.Unknown,
+        };
     }
 
     private async Task HandleMcpOAuthCompletedAsync(
@@ -5956,6 +5993,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         string? rawName = GetString(parameters, "name");
         string? threadId = GetString(parameters, "threadId");
         string? wireStatus = GetString(parameters, "status");
+        long? durationMs = GetInt64(parameters, "durationMs") is long elapsed && elapsed >= 0 ? elapsed : null;
         if (string.IsNullOrWhiteSpace(rawName)
             || !IsValidOptionalMcpIdentityComponent(rawName)
             || !IsValidOptionalMcpIdentityComponent(threadId)
@@ -6028,7 +6066,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             {
                 context.McpStartupRuntimeStatuses[registrationKey] = new McpStartupRuntimeStatusSnapshot(
                     runtimeStatus,
-                    timeProvider.GetUtcNow());
+                    timeProvider.GetUtcNow(),
+                    durationMs);
             }
 
             TryStoreMcpAuthStatus(context, registrationKey, new McpServerAuthStatus
@@ -7852,6 +7891,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             ModelProviderId = ReadModelProviderId(thread),
             ModelProviderName = ReadModelProviderName(thread),
             LinkedParentThreadId = GetBoundedString(thread, "attachedToThreadId", 256),
+            ParentThreadId = NestedThreadMetadataParser.ReadParentThreadId(thread),
             Archived = GetBoolean(thread, "archived") == true,
             SectionId = sectionId,
             SectionName = sectionName,
@@ -8512,6 +8552,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
             bool hasRuntimeStatus = server.TryGetProperty("runtimeStatus", out _);
             McpRuntimeStatus runtimeStatus = ReadMcpRuntimeStatus(server);
+            long? startupDurationMs = GetInt64(server, "durationMs") is long reportedDuration && reportedDuration >= 0
+                ? reportedDuration
+                : null;
             if (context is not null
                 && TryResolveMcpRegistrationKey(
                     context,
@@ -8523,14 +8566,27 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             {
                 lock (context.McpOAuthCompletionLock)
                 {
-                    if (hasRuntimeStatus)
+                    if (TryGetMcpStartupRuntimeStatus(context, registrationKey, out McpStartupRuntimeStatusSnapshot snapshot))
                     {
-                        // The authoritative inventory has superseded the startup notification.
-                        context.McpStartupRuntimeStatuses.TryRemove(registrationKey, out _);
-                    }
-                    else if (TryGetMcpStartupRuntimeStatus(context, registrationKey, out McpRuntimeStatus startupStatus))
-                    {
-                        runtimeStatus = startupStatus;
+                        if (!hasRuntimeStatus && snapshot.Status is McpRuntimeStatus startupStatus)
+                        {
+                            runtimeStatus = startupStatus;
+                        }
+                        startupDurationMs = snapshot.DurationMs ?? startupDurationMs;
+                        if (hasRuntimeStatus)
+                        {
+                            if (startupDurationMs is not null && GetInt64(server, "durationMs") is null)
+                            {
+                                // Inventory runtimeStatus is authoritative, but 0.174 does not
+                                // return durationMs. Keep only the bounded notification duration
+                                // so later inventory reads do not lose the measured startup time.
+                                context.McpStartupRuntimeStatuses[registrationKey] = snapshot with { Status = null };
+                            }
+                            else
+                            {
+                                context.McpStartupRuntimeStatuses.TryRemove(registrationKey, out _);
+                            }
+                        }
                     }
                 }
             }
@@ -8551,6 +8607,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 HasRuntimeDetails = true,
                 RuntimeStatus = runtimeStatus,
                 ToolCount = tools.Count,
+                StartupDurationMs = startupDurationMs,
                 ToolsError = ReadMcpToolsError(server),
             });
         }
@@ -8637,24 +8694,21 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private bool TryGetMcpStartupRuntimeStatus(
         ConnectionContext context,
         McpRegistrationKey registrationKey,
-        out McpRuntimeStatus runtimeStatus)
+        out McpStartupRuntimeStatusSnapshot snapshot)
     {
-        runtimeStatus = McpRuntimeStatus.NotStarted;
-        if (!context.McpStartupRuntimeStatuses.TryGetValue(registrationKey, out McpStartupRuntimeStatusSnapshot snapshot))
+        snapshot = default;
+        if (!context.McpStartupRuntimeStatuses.TryGetValue(registrationKey, out snapshot))
         {
             return false;
         }
 
         if (timeProvider.GetUtcNow() - snapshot.UpdatedAt > McpStartupRuntimeStatusLifetime)
         {
-            context.McpStartupRuntimeStatuses[registrationKey] = new McpStartupRuntimeStatusSnapshot(
-                McpRuntimeStatus.Unknown,
-                timeProvider.GetUtcNow());
-            runtimeStatus = McpRuntimeStatus.Unknown;
+            snapshot = new McpStartupRuntimeStatusSnapshot(McpRuntimeStatus.Unknown, timeProvider.GetUtcNow(), null);
+            context.McpStartupRuntimeStatuses[registrationKey] = snapshot;
             return true;
         }
 
-        runtimeStatus = snapshot.Status;
         return true;
     }
 

@@ -13,6 +13,9 @@ public sealed partial class ViewModelTests
     private static readonly string[] ConfiguredDefaultModelIds = ["configured-default-model"];
     private static readonly string[] OpenAiModelIds = ["openai-model"];
     private static readonly string[] BuiltInFallbackModelIds = ["gpt-5-codex", "gpt-5"];
+    private static readonly string[] ReasoningSummaryModeIds = ["auto", "concise", "detailed", "none"];
+    private static readonly string[] EnglishReasoningSummaryModeLabels = ["Auto", "Concise", "Detailed", "None"];
+    private static readonly string[] JapaneseReasoningSummaryModeLabels = ["自動", "簡潔", "詳細", "なし"];
     private static readonly string[] RequiredModelProviderStringKeys =
     [
         "Provider.DisplayNameDefault",
@@ -78,6 +81,34 @@ public sealed partial class ViewModelTests
                 Assert.AreEqual(expected, LocalizedStrings.Get(key), $"Japanese localization missing for {key}.");
                 Assert.IsFalse(string.Equals(key, expected, StringComparison.Ordinal), $"Japanese localization must not fall back to the key {key}.");
             }
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = previousCulture;
+        }
+    }
+
+    [TestMethod]
+    [DoNotParallelize]
+    public void ReasoningSummaryModesAreClosedAndLocalizedForCurrentUiCulture()
+    {
+        CultureInfo previousCulture = CultureInfo.CurrentUICulture;
+        try
+        {
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("en-US");
+            using var english = new ChatViewModel(
+                new FakeWorkerBridge(),
+                autoConnect: false,
+                settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+            CollectionAssert.AreEqual(ReasoningSummaryModeIds, english.ReasoningSummaryModes.Select(mode => mode.Id).ToArray());
+            CollectionAssert.AreEqual(EnglishReasoningSummaryModeLabels, english.ReasoningSummaryModes.Select(mode => mode.DisplayText).ToArray());
+
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("ja-JP");
+            using var japanese = new ChatViewModel(
+                new FakeWorkerBridge(),
+                autoConnect: false,
+                settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+            CollectionAssert.AreEqual(JapaneseReasoningSummaryModeLabels, japanese.ReasoningSummaryModes.Select(mode => mode.DisplayText).ToArray());
         }
         finally
         {

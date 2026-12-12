@@ -1,4 +1,10 @@
-﻿# task_ja.md — 日本語作業記録
+﻿## 2026-12-12: PR #383 Copilotレビュー対応（Issue #357–#363）
+
+- [x] 18件のレビュー指摘を確認し、管理サインイン完了処理、起動時間の保持、Markdownナビゲーションの選択状態・パス再検証、provider別利用量更新、失敗・中断した再試行の終了表示を修正しました。制限時のMarkdown action無効化、slash補完、状態保存の直列化、app-server確認済み承認状態、安全な引用境界は現行実装とテストで確認しました。
+- [x] 管理サインイン後の復旧、リモート引用パス、アーカイブ状態、古い選択結果、provider利用量push、再試行終了の回帰テストを追加しました。
+- [x] Releaseソリューションビルドは警告0・エラー0。Release Coreは958件成功、環境依存スキップ5件。Release UIは838件成功、環境依存スキップ1件。
+- [ ] Visual Studio Experimental Instanceでの受け入れ確認とレビュー更新後のCI結果は未確認です。Bedrock/Enterpriseの実環境評価とWindowsからLinuxへの実接続評価は免除・未検証です。リモート差分表示は #392 で別途追跡します。
+# task_ja.md — 日本語作業記録
 
 ## 2026-12-02: Visual Studio SDK 18.12 SearchBox統合（Issue #369–#372）
 
