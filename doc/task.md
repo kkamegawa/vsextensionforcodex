@@ -4,7 +4,8 @@
 - [x] Added focused regressions for managed sign-in recovery, remote citation path mapping, archive membership, stale selection, provider usage pushes, and terminal retry errors.
 - [x] Reproduced and fixed the PR #383 CI failure in `UnknownTurnErrorsUseBoundedRedactedFallbackAndShowRetryOnlyWhenActive`: the complete localized error, retry guidance, server-message label, and server text now fit a 2,048-character budget. Regression coverage checks both en-US and ja-JP and fails on the pre-fix English output.
 - [x] Release solution build passed with 0 warnings and 0 errors. Release Core passed 958 tests with 5 environment-dependent skips; Release UI passed 838 tests with 1 environment-dependent skip.
-- [ ] Visual Studio Experimental Instance acceptance and CI results for the review update remain pending. Bedrock/Enterprise live evaluation and Windows-to-Linux live acceptance remain waived and unverified. Remote worktree diff is tracked separately in #392.
+- [x] GitHub Actions CI run #503 passed contract-manifest, 0.171.0/0.177.3 schema generation and verification, Release build, and Core/UI tests for this review update.
+- [ ] Visual Studio Experimental Instance acceptance remains pending. Bedrock/Enterprise live evaluation and Windows-to-Linux live acceptance remain waived and unverified. Remote worktree diff is tracked separately in #392.
 # task.md — 実装タスク（フェーズ別チェックリスト）
 ## 2026-12-06: Codex CLI 0.174.0 implementation and Claude review follow-up (Issues #357–#363)
 

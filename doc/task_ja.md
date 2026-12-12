@@ -4,7 +4,8 @@
 - [x] 管理サインイン後の復旧、リモート引用パス、アーカイブ状態、古い選択結果、provider利用量push、再試行終了の回帰テストを追加しました。
 - [x] `UnknownTurnErrorsUseBoundedRedactedFallbackAndShowRetryOnlyWhenActive`のPR #383 CI失敗を再現して修正しました。ローカライズされたエラー案内・再試行案内・サーバーメッセージのラベルと本文を合わせて2,048文字以内に収めます。en-USとja-JPの両方を検証し、修正前の英語出力で失敗する回帰テストにしました。
 - [x] Releaseソリューションビルドは警告0・エラー0。Release Coreは958件成功、環境依存スキップ5件。Release UIは838件成功、環境依存スキップ1件。
-- [ ] Visual Studio Experimental Instanceでの受け入れ確認とレビュー更新後のCI結果は未確認です。Bedrock/Enterpriseの実環境評価とWindowsからLinuxへの実接続評価は免除・未検証です。リモート差分表示は #392 で別途追跡します。
+- [x] GitHub Actions CI run #503でcontract-manifest、0.171.0/0.177.3のスキーマ生成・検証、Releaseビルド、Core/UIテストが成功しました。
+- [ ] Visual Studio Experimental Instanceでの受け入れ確認は未完了です。Bedrock/Enterpriseの実環境評価とWindowsからLinuxへの実接続評価は免除・未検証です。リモート差分表示は #392 で別途追跡します。
 # task_ja.md — 日本語作業記録
 
 ## 2026-12-02: Visual Studio SDK 18.12 SearchBox統合（Issue #369–#372）
