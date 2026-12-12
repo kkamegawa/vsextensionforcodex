@@ -2484,7 +2484,7 @@ public sealed class InteractionAuthenticationTests
             await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.StartTurnAsync(
                 new StartTurnRequest { ThreadId = "thread", Text = "must be blocked" },
                 CancellationToken.None));
-            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.GetRateLimitsAsync(CancellationToken.None));
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.GetRateLimitsAsync(null, CancellationToken.None));
             Assert.IsFalse(connection.Requests.Any(request => request.Method == "turn/start"));
             Assert.IsFalse(connection.Requests.Any(request => request.Method == "skills/list"));
             Assert.IsFalse(connection.Requests.Any(request => request.Method == "account/rateLimits/read"));
@@ -2549,12 +2549,12 @@ public sealed class InteractionAuthenticationTests
             providerId = "provider",
             status = "succeeded",
         });
-        await service.GetRateLimitsAsync(CancellationToken.None);
+        await service.GetRateLimitsAsync(null, CancellationToken.None);
         Assert.IsTrue(connection.Requests.Any(request => request.Method == "account/rateLimits/read"));
 
         finishLogin.TrySetResult(JsonSerializer.SerializeToElement(new { }));
         await Task.Delay(50);
-        await service.GetRateLimitsAsync(CancellationToken.None);
+        await service.GetRateLimitsAsync(null, CancellationToken.None);
         Assert.AreEqual(2, connection.Requests.Count(request => request.Method == "account/rateLimits/read"));
 
         Task<JsonElement> StartPendingLoginAsync()

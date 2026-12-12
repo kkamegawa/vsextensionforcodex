@@ -21,9 +21,7 @@ function Get-CodexCiTestVersions {
 
     $minimum = [string]$Manifest.minimumBoundary.version
     $maximum = [string]$Manifest.ciMaximumVersion
-    if ([string]::IsNullOrWhiteSpace($maximum)) {
-        throw 'The Codex contract manifest must define ciMaximumVersion.'
-    }
+    if ([string]::IsNullOrWhiteSpace($maximum)) { throw 'The Codex contract manifest must define ciMaximumVersion.' }
     return @(($minimum, $maximum) | Select-Object -Unique)
 }
 

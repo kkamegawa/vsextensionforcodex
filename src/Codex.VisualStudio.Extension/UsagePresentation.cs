@@ -66,6 +66,20 @@ public sealed class UsagePresentation : ObservableObject
     }
 
     [DataMember]
+    public bool HasMonthlySpend
+    {
+        get => field;
+        private set => SetProperty(ref field, value);
+    }
+
+    [DataMember]
+    public string MonthlySpendText
+    {
+        get => field;
+        private set => SetProperty(ref field, value);
+    } = string.Empty;
+
+    [DataMember]
     public bool IsLoading
     {
         get => field;
@@ -143,6 +157,8 @@ public sealed class UsagePresentation : ObservableObject
         HasPrimary = false;
         HasSecondary = false;
         HasCredits = false;
+        HasMonthlySpend = false;
+        MonthlySpendText = string.Empty;
         HasProvider = false;
         ProviderText = string.Empty;
         IsLoading = false;
@@ -203,7 +219,9 @@ public sealed class UsagePresentation : ObservableObject
     {
         ProviderText = FormatProviderText(activeProviderId, activeProviderName, markdown);
         HasProvider = ProviderText.Length > 0;
-        RateLimitInfo? rateLimit = SelectRateLimit(result, activeProviderId);
+        RateLimitInfo? rateLimit = result?.UsageUnavailable == true
+            ? null
+            : SelectRateLimit(result, activeProviderId);
         int? primaryRemaining = GetRemaining(rateLimit?.Primary);
         int? secondaryRemaining = GetRemaining(rateLimit?.Secondary);
 
@@ -218,16 +236,26 @@ public sealed class UsagePresentation : ObservableObject
 
         CreditsText = FormatCredits(rateLimit?.Credits, markdown);
         HasCredits = CreditsText.Length > 0;
-        HasData = HasPrimary || HasSecondary || HasCredits;
+        MonthlySpendText = FormatIndividualLimit(rateLimit?.IndividualLimit);
+        HasMonthlySpend = MonthlySpendText.Length > 0;
+        HasData = HasPrimary || HasSecondary || HasCredits || HasMonthlySpend;
         int? summaryRemaining = primaryRemaining ?? secondaryRemaining;
         ToolbarText = summaryRemaining.HasValue ? $"{summaryRemaining.Value}% remaining" : "Usage";
-        StatusText = summaryRemaining.HasValue
+        StatusText = result?.UsageUnavailable == true
+            ? HasProvider ? $"Usage is unavailable for {ProviderText}." : "Usage is unavailable."
+            : rateLimit?.SpendControlReached == true
+                ? HasProvider ? $"Monthly spend limit reached for {ProviderText}." : "Monthly spend limit reached."
+                : summaryRemaining.HasValue
             ? HasProvider ? $"{ProviderText}: {ToolbarText}" : ToolbarText
             : HasCredits
                 ? HasProvider ? $"{ProviderText}: credit information available." : "Credit information available."
-                : HasProvider ? $"Usage data is unavailable for {ProviderText}." : "Usage data is unavailable.";
-        string[] details = [PrimaryText, SecondaryText, CreditsText];
-        limitsSlashStatusText = HasData
+                : HasMonthlySpend
+                    ? HasProvider ? $"{ProviderText}: monthly spend information available." : "Monthly spend information available."
+                    : HasProvider ? $"Usage data is unavailable for {ProviderText}." : "Usage data is unavailable.";
+        string[] details = [PrimaryText, SecondaryText, CreditsText, MonthlySpendText];
+        limitsSlashStatusText = result?.UsageUnavailable == true
+            ? "Usage data is unavailable."
+            : HasData
             ? string.Join("\r\n", details.Where(value => value.Length > 0))
             : "Usage data is unavailable.";
         SlashStatusText = FormatSlashStatus();
@@ -319,7 +347,7 @@ public sealed class UsagePresentation : ObservableObject
             : null;
     }
 
-    private static bool IsCodexProvider(string providerId)
+    internal static bool IsCodexProvider(string providerId)
         => string.Equals(providerId, "codex", StringComparison.OrdinalIgnoreCase)
             || string.Equals(providerId, "openai", StringComparison.OrdinalIgnoreCase)
             || string.Equals(providerId, "openai-codex", StringComparison.OrdinalIgnoreCase);
@@ -399,5 +427,121 @@ public sealed class UsagePresentation : ObservableObject
         }
 
         return safeBalance.Length == 0 ? "Credits: unavailable" : $"Credits: {safeBalance}";
+    }
+
+    private static string FormatIndividualLimit(IndividualRateLimitInfo? individualLimit)
+    {
+        if (individualLimit is null)
+        {
+            return string.Empty;
+        }
+
+        string unit = individualLimit.Unit switch
+        {
+            "usd" => "usd",
+            "credit" or null or "" => "credit",
+            _ => string.Empty,
+        };
+        if (unit.Length == 0)
+        {
+            return string.Empty;
+        }
+
+        string? used = FormatSpendValue(individualLimit.Used, unit);
+        string? limit = individualLimit.Limit == "unlimited"
+            ? "unlimited"
+            : FormatSpendValue(individualLimit.Limit, unit);
+        if (used is null && limit is null)
+        {
+            return string.Empty;
+        }
+
+        string amount = used is not null && limit is not null
+            ? $"{used} of {limit}"
+            : used is not null ? used : $"Limit {limit}";
+        var details = new List<string> { $"Monthly spend: {amount}" };
+        if (individualLimit.Limit != "unlimited" && individualLimit.RemainingPercent is int remaining)
+        {
+            details.Add($"{Math.Clamp(remaining, 0, 100)}% remaining");
+        }
+
+        string reset = FormatReset(individualLimit.ResetsAt);
+        if (reset.Length > 0)
+        {
+            details.Add(reset);
+        }
+
+        return string.Join(" · ", details);
+    }
+
+    private static string? FormatSpendValue(string? value, string unit)
+    {
+        string? normalized = NormalizeSpendValue(value);
+        if (normalized is null)
+        {
+            return null;
+        }
+
+        return unit == "usd" ? $"${normalized}" : $"{normalized} credits";
+    }
+
+    private static string? NormalizeSpendValue(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > 64)
+        {
+            return null;
+        }
+
+        int exponentIndex = value.IndexOfAny(['e', 'E']);
+        string mantissa = exponentIndex < 0 ? value : value[..exponentIndex];
+        int exponent = 0;
+        if (exponentIndex >= 0
+            && (value.IndexOfAny(['e', 'E'], exponentIndex + 1) >= 0
+                || !int.TryParse(value[(exponentIndex + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out exponent)
+                || Math.Abs((long)exponent) > 64))
+        {
+            return null;
+        }
+
+        int decimalIndex = mantissa.IndexOf('.');
+        if (decimalIndex >= 0 && mantissa.IndexOf('.', decimalIndex + 1) >= 0)
+        {
+            return null;
+        }
+
+        string digits = decimalIndex < 0 ? mantissa : string.Concat(mantissa.AsSpan(0, decimalIndex), mantissa.AsSpan(decimalIndex + 1));
+        if (digits.Length == 0 || digits.Any(character => !char.IsAsciiDigit(character)))
+        {
+            return null;
+        }
+
+        int originalDecimalIndex = decimalIndex < 0 ? digits.Length : decimalIndex;
+        int normalizedDecimalIndex = originalDecimalIndex + exponent;
+        string integerPart;
+        string fractionalPart;
+        if (normalizedDecimalIndex <= 0)
+        {
+            integerPart = "0";
+            fractionalPart = new string('0', -normalizedDecimalIndex) + digits;
+        }
+        else if (normalizedDecimalIndex >= digits.Length)
+        {
+            integerPart = digits + new string('0', normalizedDecimalIndex - digits.Length);
+            fractionalPart = string.Empty;
+        }
+        else
+        {
+            integerPart = digits[..normalizedDecimalIndex];
+            fractionalPart = digits[normalizedDecimalIndex..];
+        }
+
+        integerPart = integerPart.TrimStart('0');
+        if (integerPart.Length == 0)
+        {
+            integerPart = "0";
+        }
+
+        string normalized = fractionalPart.Length == 0 ? integerPart : $"{integerPart}.{fractionalPart}";
+        return normalized.Length <= 64 ? normalized : null;
     }
 }

@@ -315,6 +315,10 @@ public sealed class WindowsSandboxReadinessResult : AppServerOperationResult
     // implementation; see RequirementsKnown for whether the policy could be read at all.
     public bool RequirementsKnown { get; set; }
 
+    // configRequirements/read: effective managed local-execution policy. Omitted by an older
+    // server or absent managed requirements means allowed; null means the value is unknown.
+    public bool? AllowLocal { get; set; }
+
     public List<string>? AllowedImplementations { get; set; }
 
     public bool? AllowLocalBinding { get; set; }

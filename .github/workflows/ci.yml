@@ -12,6 +12,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      versions: ${{ steps.contract.outputs.versions }}
       target: ${{ steps.contract.outputs.target }}
       ciTestVersions: ${{ steps.contract.outputs.ciTestVersions }}
     steps:
@@ -42,6 +43,7 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/install-codex.ps1 `
             -Version $env:CODEX_VERSION `
+            -Architecture x64 `
             -OutputDirectory (Join-Path $env:RUNNER_TEMP "codex-cli-$env:CODEX_VERSION") `
             -GitHubEnvironment
       - name: Generate schema surface
@@ -52,7 +54,14 @@ jobs:
       - name: Smoke test each supported CI endpoint
         if: matrix.surface == 'stable'
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/smoke-app-server.ps1 -CodexPath "$env:CODEX_PATH"
+        run: |
+          foreach ($backend in @('none', 'prefer-mxc', 'require-mxc', 'disable-mxc')) {
+            pwsh -NoProfile -File scripts/smoke-app-server.ps1 -CodexPath "$env:CODEX_PATH" -SandboxBackend $backend
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::error::Codex ${{ matrix.version }} app-server smoke failed for sandbox backend '$backend'."
+              exit $LASTEXITCODE
+            }
+          }
       - name: Verify schema cache contract
         if: matrix.surface == 'stable'
         shell: pwsh
@@ -89,16 +98,16 @@ jobs:
           $testVersions = @($env:CONTRACT_CI_TEST_VERSIONS | ConvertFrom-Json)
           $baseline = $testVersions[0]
           $target = $testVersions[-1]
-          foreach ($surface in @('stable', 'experimental')) {
-            pwsh -NoProfile -File scripts/compare-schemas.ps1 `
-              -BaselineDirectory "schemas/$baseline/$surface" `
-              -TargetDirectory "schemas/$target/$surface" `
-              -BaselineVersion $baseline -TargetVersion $target -Surface $surface `
-              -ReportPath (Join-Path $reportDirectory "schema-diff-$baseline-to-$target-$surface.txt")
-            if ($LASTEXITCODE -ne 0) {
-              Write-Output "::error::Schema comparison failed for $baseline to $target ($surface)."
-              exit $LASTEXITCODE
-            }
+            foreach ($surface in @('stable', 'experimental')) {
+              pwsh -NoProfile -File scripts/compare-schemas.ps1 `
+                -BaselineDirectory "schemas/$baseline/$surface" `
+                -TargetDirectory "schemas/$target/$surface" `
+                -BaselineVersion $baseline -TargetVersion $target -Surface $surface `
+                -ReportPath (Join-Path $reportDirectory "schema-diff-$baseline-to-$target-$surface.txt")
+              if ($LASTEXITCODE -ne 0) {
+                Write-Output "::error::Schema comparison failed for $baseline to $target ($surface)."
+                exit $LASTEXITCODE
+              }
           }
       - name: Verify supported methods at each CI endpoint
         shell: pwsh
@@ -160,10 +169,11 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/install-codex.ps1 `
             -Version $env:CODEX_VERSION `
+            -Architecture x64 `
             -OutputDirectory (Join-Path $env:RUNNER_TEMP "codex-cli-$env:CODEX_VERSION") `
             -GitHubOutput
 
-      - name: Generate pinned target schemas for the extension build
+      - name: Generate pinned target schema for extension build
         env:
           CODEX_PATH: ${{ steps.install_pinned_codex.outputs.codex_path }}
         run: pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version '${{ needs.contract-manifest.outputs.target }}' -Surface stable -CodexPath "$env:CODEX_PATH"
@@ -226,3 +236,32 @@ jobs:
             schemas/
           if-no-files-found: warn
           retention-days: 30
+
+  smoke-arm64:
+    runs-on: windows-11-arm
+    needs: contract-manifest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Download pinned Codex CLI
+        shell: pwsh
+        env:
+          CODEX_VERSION: ${{ fromJSON(needs.contract-manifest.outputs.ciTestVersions)[1] }}
+        run: |
+          pwsh -NoProfile -File scripts/install-codex.ps1 `
+            -Version $env:CODEX_VERSION `
+            -Architecture arm64 `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP "codex-cli-arm64-$env:CODEX_VERSION") `
+            -GitHubEnvironment
+      - name: Smoke test supported Arm64 sandbox backends
+        shell: pwsh
+        run: |
+          foreach ($backend in @('none', 'prefer-mxc', 'require-mxc', 'disable-mxc')) {
+            pwsh -NoProfile -File scripts/smoke-app-server.ps1 -CodexPath "$env:CODEX_PATH" -SandboxBackend $backend
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::error::Codex ${{ fromJSON(needs.contract-manifest.outputs.ciTestVersions)[1] }} Arm64 app-server smoke failed for sandbox backend '$backend'."
+              exit $LASTEXITCODE
+            }
+          }

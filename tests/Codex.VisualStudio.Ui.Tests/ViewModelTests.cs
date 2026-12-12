@@ -9293,7 +9293,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_TurnCompleted_RefreshFailurePreservesSnapshotAndRetries()
+    public async Task ChatViewModel_TurnCompleted_RefreshFailureShowsUnavailableAndRetries()
     {
         var bridge = new FakeWorkerBridge
         {
@@ -9310,7 +9310,8 @@ public sealed partial class ViewModelTests
 
         await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted });
         Assert.AreEqual(2, bridge.RateLimitCallCount);
-        Assert.AreEqual("80% remaining", vm.Usage.ToolbarText);
+        Assert.AreEqual("Usage", vm.Usage.ToolbarText);
+        Assert.AreEqual("Usage is unavailable.", vm.Usage.StatusText);
 
         await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted });
         Assert.AreEqual(3, bridge.RateLimitCallCount);
@@ -9400,6 +9401,107 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_RateLimitsAreThreadScopedAndOldThreadResponseIsRejected()
+    {
+        using var releaseRead = new SemaphoreSlim(0, 1);
+        var bridge = new FakeWorkerBridge
+        {
+            RateLimitHandler = async call =>
+            {
+                if (call == 1)
+                {
+                    await releaseRead.WaitAsync();
+                    return UsageResult(10);
+                }
+
+                return UsageResult(60);
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        Task ready = Task.Run(() => bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready }));
+        await WaitForAsync(() => bridge.RateLimitCallCount == 1);
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-new", ModelProviderId = "codex", ModelProviderName = "Codex" };
+        releaseRead.Release();
+        await ready;
+
+        Assert.IsFalse(vm.Usage.HasData, "The first thread's delayed response cannot populate the selected thread.");
+        await vm.RefreshUsageAsync(force: true);
+
+        Assert.AreEqual("thread-new", bridge.RateLimitRequests.Last().ThreadId);
+        Assert.AreEqual("40% remaining", vm.Usage.ToolbarText);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_RateLimitsResponseForOldProviderIsRejected()
+    {
+        using var releaseRead = new SemaphoreSlim(0, 1);
+        var bridge = new FakeWorkerBridge
+        {
+            RateLimitHandler = async call =>
+            {
+                if (call == 1)
+                {
+                    await releaseRead.WaitAsync();
+                    return UsageResult(10);
+                }
+
+                return UsageResult(60);
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-provider", ModelProviderId = "codex", ModelProviderName = "Codex" };
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        Task ready = Task.Run(() => bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready }));
+        await WaitForAsync(() => bridge.RateLimitCallCount == 1);
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-provider", ModelProviderId = "bedrock", ModelProviderName = "Bedrock" };
+        releaseRead.Release();
+        await ready;
+
+        Assert.IsFalse(vm.Usage.HasData, "The old provider's delayed response cannot populate the new selection.");
+        await vm.RefreshUsageAsync(force: true);
+        Assert.AreEqual("Bedrock", vm.Usage.ProviderText);
+        Assert.IsFalse(vm.Usage.HasData, "The selected provider must not fall back to the Codex limits in the result.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_PartialRateLimitPushPreservesOtherWindowsAndValidReset()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        vm.ModelProviders.Add(new ModelProviderInfo { Id = "azure", Name = "Azure" });
+        vm.SelectedModelProviderId = "azure";
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+
+        await bridge.PublishRateLimitsAsync(new RateLimitsResult
+        {
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["azure"] = new()
+                {
+                    LimitId = "azure",
+                    Primary = new() { UsedPercent = 10, ResetsAt = DateTimeOffset.UtcNow.AddHours(2).ToUnixTimeSeconds(), WindowDurationMinutes = 300 },
+                    Secondary = new() { UsedPercent = 25, ResetsAt = DateTimeOffset.UtcNow.AddDays(2).ToUnixTimeSeconds(), WindowDurationMinutes = 10_080 },
+                },
+            },
+        });
+        await bridge.PublishRateLimitsAsync(new RateLimitsResult
+        {
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["azure"] = new() { LimitId = "azure", Primary = new() { UsedPercent = 20 } },
+            },
+        });
+
+        StringAssert.StartsWith(vm.Usage.PrimaryText, "5-hour limit: 80% remaining");
+        Assert.IsTrue(vm.Usage.PrimaryText.Contains("Resets", StringComparison.Ordinal));
+        Assert.IsTrue(vm.Usage.SecondaryText.StartsWith("Weekly limit: 75% remaining", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_OldGenerationPushCannotOverwriteReconnect()
     {
         var bridge = new FakeWorkerBridge { RateLimitsResult = UsageResult(20) };
@@ -9422,30 +9524,60 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_UsageRefreshFailurePreservesSnapshotAndCanRetry()
+    public async Task ChatViewModel_UsageRefreshFailureShowsUnavailableAndCanRetry()
     {
         var timeProvider = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
         var bridge = new FakeWorkerBridge
         {
             RateLimitHandler = call => call switch
             {
-                1 => Task.FromResult(UsageResult(20)),
+                1 => Task.FromResult(new RateLimitsResult
+                {
+                    RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+                    {
+                        ["azure"] = new()
+                        {
+                            LimitId = "azure",
+                            Primary = new() { UsedPercent = 20, WindowDurationMinutes = 300 },
+                            Secondary = new() { UsedPercent = 30, WindowDurationMinutes = 10_080 },
+                        },
+                    },
+                }),
                 2 => Task.FromException<RateLimitsResult>(new InvalidOperationException("transient")),
-                _ => Task.FromResult(UsageResult(60)),
+                _ => Task.FromResult(new RateLimitsResult
+                {
+                    RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+                    {
+                        ["azure"] = new()
+                        {
+                            LimitId = "azure",
+                            Primary = new() { UsedPercent = 60, WindowDurationMinutes = 300 },
+                        },
+                    },
+                }),
             },
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false, timeProvider: timeProvider);
+        vm.ModelProviders.Add(new ModelProviderInfo { Id = "azure", Name = "Azure" });
+        vm.ModelProviders.Add(new ModelProviderInfo { Id = "bedrock", Name = "Bedrock" });
+        vm.SelectedModelProviderId = "azure";
         await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
 
         timeProvider.Advance(TimeSpan.FromSeconds(61));
         await vm.RefreshUsageAsync(force: false);
-        Assert.AreEqual("80% remaining", vm.Usage.ToolbarText);
+        Assert.AreEqual("Usage", vm.Usage.ToolbarText);
+        Assert.AreEqual("Usage is unavailable.", vm.Usage.StatusText);
+        Assert.IsFalse(vm.Usage.HasData, "Stale limits must be hidden while a refresh fails.");
         Assert.AreEqual(2, bridge.RateLimitCallCount);
 
         await vm.RefreshUsageAsync(force: false);
         Assert.AreEqual("40% remaining", vm.Usage.ToolbarText);
+        Assert.IsFalse(vm.Usage.HasSecondary, "A complete read replaces windows that the server no longer reports.");
         Assert.AreEqual(3, bridge.RateLimitCallCount, "A failed refresh must remain immediately retryable.");
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-bedrock", ModelProviderId = "bedrock", ModelProviderName = "Bedrock" };
+        Assert.IsFalse(vm.Usage.HasData, "Changing providers must clear the previous provider's cached limits.");
     }
 
     [TestMethod]
@@ -12334,6 +12466,23 @@ public sealed partial class ViewModelTests
 
         public Func<int, Task<RateLimitsResult>>? RateLimitHandler { get; set; }
 
+        public Func<GetWorktreeChangesRequest, CancellationToken, Task<WorktreeChangesResult>>? WorktreeChangesHandler { get; set; }
+
+        public System.Collections.Concurrent.ConcurrentQueue<GetWorktreeChangesRequest> WorktreeChangesRequests { get; } = new();
+
+        public Task<WorktreeChangesResult> GetWorktreeChangesAsync(
+            GetWorktreeChangesRequest request,
+            CancellationToken cancellationToken)
+        {
+            WorktreeChangesRequests.Enqueue(request);
+            return WorktreeChangesHandler?.Invoke(request, cancellationToken)
+                ?? Task.FromResult(new WorktreeChangesResult
+                {
+                    Availability = WorktreeChangesAvailability.Unavailable,
+                    UnavailableReason = "Worktree changes are unavailable for this test connection.",
+                });
+        }
+
         public Func<string?, CancellationToken, Task<ThreadPage>>? ListThreadsHandler { get; set; }
 
         public Func<ListThreadsRequest, CancellationToken, Task<ThreadPage>>? ListThreadsRequestHandler { get; set; }
@@ -13020,8 +13169,11 @@ public sealed partial class ViewModelTests
         public Task<RateLimitsResult> GetRateLimitsAsync(GetRateLimitsRequest request, CancellationToken cancellationToken)
         {
             RateLimitCallCount++;
+            RateLimitRequests.Add(request);
             return RateLimitHandler?.Invoke(RateLimitCallCount) ?? Task.FromResult(RateLimitsResult);
         }
+
+        public List<GetRateLimitsRequest> RateLimitRequests { get; } = [];
 
         public NetworkDiagnosticsResult NetworkDiagnosticsResult { get; set; } = new();
 

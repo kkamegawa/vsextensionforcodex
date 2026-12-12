@@ -71,6 +71,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private int catalogAccountReadPendingCount;
     private readonly TimeProvider timeProvider;
     private readonly ReentrantSemaphore usageRefreshGate = ExtensionConcurrency.CreateSemaphore();
+    private readonly object usageScopeGate = new();
     private int reviewThreadStartInFlight;
     private string? usageThreadId;
     private readonly ExtensionSettings settings;
@@ -135,9 +136,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private long observedOwnerGeneration;
     private bool usageConnectionActive;
     private long usageConnectionGeneration;
+    private long usageScopeGeneration;
     private long usageFetchedGeneration = -1;
     private long rateLimitPushVersion;
     private DateTimeOffset? latestRateLimitsAt;
+    private string? usageRateLimitsThreadId;
+    private string? usageRateLimitsProviderId;
     private bool ideContextEnabled = true;
     private string? selectedModel;
     private string selectedReasoningEffortId = ReasoningEffortCatalog.DefaultId;
@@ -2121,7 +2125,17 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         set
         {
             string? previousModelProviderId = CurrentModelProviderId;
-            if (SetProperty(ref selectedThread, value))
+            bool selectionChanged;
+            lock (usageScopeGate)
+            {
+                selectionChanged = SetProperty(ref selectedThread, value);
+                if (selectionChanged)
+                {
+                    InvalidateUsageForSelectionCore();
+                }
+            }
+
+            if (selectionChanged)
             {
                 historyRowSelectionCleared = false;
                 OnManagedSelectedThreadChanged();
@@ -2138,6 +2152,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
 
                 OnSelectedThreadProviderChanged(previousModelProviderId);
+                ResetWorktreeChanges();
+                if (IsWorktreeChangesOpen)
+                {
+                    _ = RefreshWorktreeChangesAsync();
+                }
 
                 OnPropertyChanged(nameof(PlanModeEnabled));
                 ThreadReadStateStatusText = string.Empty;
@@ -2448,6 +2467,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(IsUsageOpen));
         }
 
+        if (keep != nameof(IsWorktreeChangesOpen) && isWorktreeChangesOpen)
+        {
+            IsWorktreeChangesOpen = false;
+        }
+
         if (keep != nameof(IsConnectionTargetOpen) && isConnectionTargetOpen)
         {
             isConnectionTargetOpen = false;
@@ -2457,7 +2481,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     [DataMember]
     public bool IsUsageAvailable
-        => Account.IsSignedIn && IsConnectedState(Status.State);
+        => IsConnectedState(Status.State)
+            && (Account.IsSignedIn || CurrentModelProviderId is { Length: > 0 } provider && !UsagePresentation.IsCodexProvider(provider));
 
     [DataMember]
     public UsagePresentation Usage { get; } = new();
@@ -3196,6 +3221,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(ConnectionTargetAutomationName));
         OnPropertyChanged(nameof(ShowWindowsSandboxSetup));
         OnPropertyChanged(nameof(ShowWindowsSandboxPanel));
+        OnPropertyChanged(nameof(ShowRemoteManagedPolicyPanel));
         SyncTranscriptSandboxHeaderPresence();
     }
 
@@ -3603,7 +3629,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (IsCurrentOwner(owner))
             {
                 UpdateAccountIfRevision(accountStatus, accountStatusRevision);
-                isSignedIn = Account.IsSignedIn;
+                isSignedIn = IsUsageAvailable;
             }
         }).ConfigureAwait(false);
         if (!IsCurrentOwner(owner))
@@ -3677,12 +3703,20 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             RememberCreatedThreadProviderFallback(thread, defaultProviderId, defaultProviderName);
 
             ResetTranscriptSearchForThreadChange();
-            lock (threadHistoryStateGate)
+            string? previousProviderId = CurrentModelProviderId;
+            lock (usageScopeGate)
             {
-                selectedThread = thread;
-                selectedThreadGeneration++;
+                lock (threadHistoryStateGate)
+                {
+                    selectedThread = thread;
+                    selectedThreadGeneration++;
+                }
+
+                InvalidateUsageForSelectionCore();
             }
 
+            OnSelectedThreadProviderChanged(previousProviderId);
+            ResetWorktreeChanges();
             OnPropertyChanged(nameof(PlanModeEnabled));
             OnGoalThreadChanged(thread.Id);
             IsThreadJoined = true;
@@ -8012,12 +8046,20 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
 
             ResetTranscriptSearchForThreadChange();
-            lock (threadHistoryStateGate)
+            string? previousProviderId = CurrentModelProviderId;
+            lock (usageScopeGate)
             {
-                selectedThread = thread;
-                selectedThreadGeneration++;
+                lock (threadHistoryStateGate)
+                {
+                    selectedThread = thread;
+                    selectedThreadGeneration++;
+                }
+
+                InvalidateUsageForSelectionCore();
             }
 
+            OnSelectedThreadProviderChanged(previousProviderId);
+            ResetWorktreeChanges();
             OnPropertyChanged(nameof(PlanModeEnabled));
             OnGoalThreadChanged(thread.Id);
             IsThreadJoined = true;
@@ -9183,7 +9225,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (applied
             && IsNotificationCurrent(notification)
             && value.State == WorkerConnectionState.Ready
-            && Account.IsSignedIn
+            && IsUsageAvailable
             && usageFetchedGeneration != usageConnectionGeneration)
         {
             await RefreshUsageAsync(force: false).ConfigureAwait(false);
@@ -9309,26 +9351,49 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (IsNotificationCurrent(notification))
             {
                 long generation = Volatile.Read(ref usageConnectionGeneration);
-                long pushVersion = Interlocked.Increment(ref rateLimitPushVersion);
-                ApplyRateLimitsPush(notification.Value, generation, pushVersion);
+                lock (usageScopeGate)
+                {
+                    ApplyRateLimitsPush(notification.Value, generation, Volatile.Read(ref rateLimitPushVersion));
+                }
             }
         });
 
     private void ApplyRateLimitsPush(RateLimitsResult value, long generation, long pushVersion)
     {
-        if (!IsUsageAvailable
-            || generation != Volatile.Read(ref usageConnectionGeneration)
-            || pushVersion != Volatile.Read(ref rateLimitPushVersion))
+        if (!IsUsageAvailable || pushVersion != rateLimitPushVersion
+            || generation != Volatile.Read(ref usageConnectionGeneration))
         {
             return;
         }
 
         DateTimeOffset refreshedAt = timeProvider.GetUtcNow();
-        latestRateLimits = value;
-        latestRateLimitsAt = refreshedAt;
-        // Push notifications do not establish freshness for a full account read.
+        string? threadId = SelectedThread?.Id;
+        string? providerId = CurrentModelProviderId;
+        string? pushedId = value.RateLimits?.LimitId;
+        if (!string.IsNullOrEmpty(providerId)
+            && !string.Equals(providerId, pushedId, StringComparison.OrdinalIgnoreCase)
+            && !value.RateLimitsByLimitId.ContainsKey(providerId)
+            && !(string.Equals(providerId, "openai", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(pushedId, "codex", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (IsUsageOpen && string.IsNullOrEmpty(pushedId))
+            {
+                _ = RefreshUsageAsync(force: true);
+            }
+
+            return;
+        }
+
+        Interlocked.Increment(ref rateLimitPushVersion);
+        bool sameScopeSnapshot = latestRateLimits is not null
+            && string.Equals(usageRateLimitsThreadId, threadId, StringComparison.Ordinal)
+            && string.Equals(usageRateLimitsProviderId, providerId, StringComparison.Ordinal);
+        latestRateLimits = MergeRateLimits(sameScopeSnapshot ? latestRateLimits : null, value, refreshedAt);
+        // A push is partial and cannot replace a thread-scoped read or extend its cache lifetime.
+        usageRateLimitsThreadId = threadId;
+        usageRateLimitsProviderId = providerId;
         usageFetchedGeneration = -1;
-        Usage.Update(value, refreshedAt, markdown, CurrentModelProviderId ?? Status.ModelProviderId, CurrentModelProviderName);
+        Usage.Update(latestRateLimits, refreshedAt, markdown, providerId, CurrentModelProviderName);
     }
 
     private async Task OnConversationEventAsync(WorkerNotification<ConversationEvent> notification)
@@ -10979,9 +11044,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     }
 
     // A failed read only clears the amounts, so stale values never stay beside a new conversation.
-    private async Task RefreshThreadUsageAsync(long generation, OwnerSnapshot owner)
+    private async Task RefreshThreadUsageAsync(long generation, long scopeGeneration, string? threadId, OwnerSnapshot owner)
     {
-        string? threadId = SelectedThread?.Id;
         ThreadUsageResult? result = null;
         if (threadId is not null)
         {
@@ -11003,12 +11067,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         await OnUiAsync(() =>
         {
-            if (generation == Volatile.Read(ref usageConnectionGeneration)
-                && IsCurrentOwner(owner)
-                && string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal))
+            lock (usageScopeGate)
             {
-                usageThreadId = threadId;
-                Usage.UpdateThreadUsage(result);
+                if (generation == Volatile.Read(ref usageConnectionGeneration)
+                    && scopeGeneration == usageScopeGeneration
+                    && IsCurrentOwner(owner)
+                    && string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal))
+                {
+                    usageThreadId = threadId;
+                    Usage.UpdateThreadUsage(result);
+                }
             }
         }).ConfigureAwait(false);
     }
@@ -11020,6 +11088,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             await usageRefreshGate.ExecuteAsync(async () =>
             {
                 long generation = Volatile.Read(ref usageConnectionGeneration);
+                long scopeGeneration = Volatile.Read(ref usageScopeGeneration);
                 try
                 {
                     if (!IsUsageAvailable)
@@ -11028,17 +11097,27 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     }
 
                     generation = Volatile.Read(ref usageConnectionGeneration);
-                    DateTimeOffset requestedAt = timeProvider.GetUtcNow();
                     OwnerSnapshot usageOwner = CaptureOwnerSnapshot();
+                    string? threadId;
+                    string? providerId;
+                    lock (usageScopeGate)
+                    {
+                        scopeGeneration = usageScopeGeneration;
+                        threadId = SelectedThread?.Id;
+                        providerId = CurrentModelProviderId;
+                    }
+                    DateTimeOffset requestedAt = timeProvider.GetUtcNow();
                     if (!force
                         && usageFetchedGeneration == generation
+                        && string.Equals(usageRateLimitsThreadId, threadId, StringComparison.Ordinal)
+                        && string.Equals(usageRateLimitsProviderId, providerId, StringComparison.Ordinal)
                         && latestRateLimitsAt.HasValue
                         && requestedAt - latestRateLimitsAt.Value < TimeSpan.FromSeconds(60))
                     {
                         // Account limits may be cached, but amounts belong to one conversation.
                         if (!string.Equals(usageThreadId, SelectedThread?.Id, StringComparison.Ordinal))
                         {
-                            await RefreshThreadUsageAsync(generation, usageOwner).ConfigureAwait(false);
+                            await RefreshThreadUsageAsync(generation, scopeGeneration, threadId, usageOwner).ConfigureAwait(false);
                         }
 
                         return;
@@ -11047,15 +11126,21 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     long pushVersion = Volatile.Read(ref rateLimitPushVersion);
                     await OnUiAsync(() =>
                     {
-                        if (generation == Volatile.Read(ref usageConnectionGeneration) && IsUsageAvailable)
+                        lock (usageScopeGate)
                         {
-                            Usage.SetLoading(true);
+                            if (generation == Volatile.Read(ref usageConnectionGeneration)
+                                && scopeGeneration == usageScopeGeneration
+                                && IsUsageAvailable)
+                            {
+                                Usage.SetLoading(true);
+                            }
                         }
                     }).ConfigureAwait(false);
                     RateLimitsResult result;
                     try
                     {
-                        result = await bridge.GetRateLimitsAsync(StampOwner(new GetRateLimitsRequest(), usageOwner), lifetime.Token).ConfigureAwait(false);
+                        result = await bridge.GetRateLimitsAsync(
+                            StampOwner(new GetRateLimitsRequest { ThreadId = threadId }, usageOwner), lifetime.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
                     {
@@ -11064,31 +11149,58 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     catch (Exception ex)
                     {
                         ExtensionDiagnostics.Write($"Usage lookup failed ({ex.GetType().Name}).");
+                        await OnUiAsync(() =>
+                        {
+                            lock (usageScopeGate)
+                            {
+                                if (generation == Volatile.Read(ref usageConnectionGeneration)
+                                    && scopeGeneration == usageScopeGeneration
+                                    && pushVersion == Volatile.Read(ref rateLimitPushVersion)
+                                    && IsCurrentOwner(usageOwner)
+                                    && string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal)
+                                    && string.Equals(CurrentModelProviderId, providerId, StringComparison.Ordinal))
+                                {
+                                    InvalidateRateLimitsCacheCore();
+                                    Usage.Update(new RateLimitsResult { UsageUnavailable = true }, timeProvider.GetUtcNow(), markdown,
+                                        providerId, CurrentModelProviderName);
+                                }
+                            }
+                        }).ConfigureAwait(false);
                         return;
                     }
 
                     await OnUiAsync(() =>
                     {
-                        if (generation != Volatile.Read(ref usageConnectionGeneration)
-                            || !IsUsageAvailable
-                            || pushVersion != Volatile.Read(ref rateLimitPushVersion))
+                        lock (usageScopeGate)
                         {
-                            return;
-                        }
+                            if (generation != Volatile.Read(ref usageConnectionGeneration)
+                                || scopeGeneration != usageScopeGeneration
+                                || !IsUsageAvailable
+                                || pushVersion != Volatile.Read(ref rateLimitPushVersion)
+                                || !IsCurrentOwner(usageOwner)
+                                || !string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal)
+                                || !string.Equals(CurrentModelProviderId, providerId, StringComparison.Ordinal))
+                            {
+                                return;
+                            }
 
-                        DateTimeOffset refreshedAt = timeProvider.GetUtcNow();
-                        latestRateLimits = result;
-                        latestRateLimitsAt = refreshedAt;
-                        usageFetchedGeneration = generation;
-                        Usage.Update(result, refreshedAt, markdown, Status.ModelProviderId, Status.ModelProviderName);
+                            DateTimeOffset refreshedAt = timeProvider.GetUtcNow();
+                            latestRateLimits = result;
+                            latestRateLimitsAt = refreshedAt;
+                            usageRateLimitsThreadId = threadId;
+                            usageRateLimitsProviderId = providerId;
+                            usageFetchedGeneration = generation;
+                            Usage.Update(latestRateLimits, refreshedAt, markdown, providerId, CurrentModelProviderName);
+                        }
                     }).ConfigureAwait(false);
-                    await RefreshThreadUsageAsync(generation, usageOwner).ConfigureAwait(false);
+                    await RefreshThreadUsageAsync(generation, scopeGeneration, threadId, usageOwner).ConfigureAwait(false);
                 }
                 finally
                 {
                     await OnUiAsync(() =>
                     {
-                        if (generation == Volatile.Read(ref usageConnectionGeneration))
+                        if (generation == Volatile.Read(ref usageConnectionGeneration)
+                            && scopeGeneration == Volatile.Read(ref usageScopeGeneration))
                         {
                             Usage.SetLoading(false);
                         }
@@ -11114,6 +11226,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             usageFetchedGeneration = -1;
             latestRateLimits = null;
             latestRateLimitsAt = null;
+            usageRateLimitsThreadId = null;
+            usageRateLimitsProviderId = null;
             Usage.Clear();
         }
         else if (!isConnected && usageConnectionActive)
@@ -11126,12 +11240,147 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void InvalidateUsage()
     {
+        lock (usageScopeGate)
+        {
+            InvalidateUsageForSelectionCore();
+        }
+
+        IsUsageOpen = false;
+        Usage.Clear();
+    }
+
+    private void InvalidateUsageForSelection()
+    {
+        lock (usageScopeGate)
+        {
+            InvalidateUsageForSelectionCore();
+        }
+
+        Usage.Clear();
+    }
+
+    private void InvalidateRateLimitsCache()
+    {
+        lock (usageScopeGate)
+        {
+            InvalidateRateLimitsCacheCore();
+        }
+    }
+
+    private void InvalidateUsageForSelectionCore()
+    {
+        usageScopeGeneration++;
+        InvalidateRateLimitsCacheCore();
+        usageThreadId = null;
+        Usage.Clear();
+    }
+
+    private void InvalidateRateLimitsCacheCore()
+    {
         usageFetchedGeneration = -1;
         latestRateLimits = null;
         latestRateLimitsAt = null;
+        usageRateLimitsThreadId = null;
+        usageRateLimitsProviderId = null;
         Interlocked.Increment(ref rateLimitPushVersion);
-        IsUsageOpen = false;
-        Usage.Clear();
+    }
+
+    private static RateLimitsResult MergeRateLimits(RateLimitsResult? previous, RateLimitsResult incoming, DateTimeOffset now)
+    {
+        if (previous is null || incoming.UsageUnavailable)
+        {
+            return incoming;
+        }
+
+        var byLimitId = new Dictionary<string, RateLimitInfo>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in previous.RateLimitsByLimitId)
+        {
+            byLimitId.TryAdd(pair.Key, pair.Value);
+        }
+
+        if (incoming.RateLimits?.LimitId is { Length: > 0 } id)
+        {
+            byLimitId[id] = MergeRateLimit(byLimitId.GetValueOrDefault(id), incoming.RateLimits, now);
+        }
+
+        foreach ((string key, RateLimitInfo value) in incoming.RateLimitsByLimitId)
+        {
+            byLimitId[key] = MergeRateLimit(byLimitId.GetValueOrDefault(key), value, now);
+        }
+
+        return new RateLimitsResult
+        {
+            IsSupported = incoming.IsSupported,
+            UnavailableReason = incoming.UnavailableReason,
+            UsageUnavailable = incoming.UsageUnavailable,
+            RateLimits = incoming.RateLimits is null
+                ? previous.RateLimits
+                : MergeRateLimit(previous.RateLimits, incoming.RateLimits, now),
+            RateLimitsByLimitId = byLimitId,
+        };
+    }
+
+    private static RateLimitInfo MergeRateLimit(RateLimitInfo? previous, RateLimitInfo incoming, DateTimeOffset now)
+    {
+        if (previous is null || !string.Equals(previous.LimitId, incoming.LimitId, StringComparison.OrdinalIgnoreCase))
+        {
+            return incoming;
+        }
+
+        return new RateLimitInfo
+        {
+            LimitId = incoming.LimitId ?? previous.LimitId,
+            LimitName = incoming.LimitName ?? previous.LimitName,
+            PlanType = incoming.PlanType ?? previous.PlanType,
+            ReachedType = incoming.ReachedType ?? previous.ReachedType,
+            Primary = MergeWindow(previous.Primary, incoming.Primary, now),
+            Secondary = MergeWindow(previous.Secondary, incoming.Secondary, now),
+            Credits = incoming.Credits ?? previous.Credits,
+            SpendControlReached = incoming.SpendControlReached ?? previous.SpendControlReached,
+            IndividualLimit = MergeIndividualLimit(previous.IndividualLimit, incoming.IndividualLimit),
+        };
+    }
+
+    private static RateLimitWindowInfo? MergeWindow(RateLimitWindowInfo? previous, RateLimitWindowInfo? incoming, DateTimeOffset now)
+    {
+        if (incoming is null)
+        {
+            return previous;
+        }
+
+        long? reset = incoming.ResetsAt;
+        long? windowDuration = incoming.WindowDurationMinutes ?? previous?.WindowDurationMinutes;
+        if (!reset.HasValue
+            && previous?.ResetsAt is long previousReset
+            && previousReset > now.ToUnixTimeSeconds()
+            && windowDuration == previous.WindowDurationMinutes)
+        {
+            reset = previousReset;
+        }
+
+        return new RateLimitWindowInfo
+        {
+            UsedPercent = incoming.UsedPercent ?? previous?.UsedPercent,
+            ResetsAt = reset,
+            WindowDurationMinutes = windowDuration,
+        };
+    }
+
+    private static IndividualRateLimitInfo? MergeIndividualLimit(IndividualRateLimitInfo? previous, IndividualRateLimitInfo? incoming)
+    {
+        if (incoming is null)
+        {
+            return previous;
+        }
+
+        return new IndividualRateLimitInfo
+        {
+            Unit = incoming.Unit ?? previous?.Unit,
+            Limit = incoming.Limit ?? previous?.Limit,
+            Used = incoming.Used ?? previous?.Used,
+            RemainingPercent = incoming.RemainingPercent ?? previous?.RemainingPercent,
+            ResetsAt = incoming.ResetsAt ?? previous?.ResetsAt,
+        };
     }
 
     private void UpdateAccount(AccountStatus value)
@@ -11219,7 +11468,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 IsWorkspacePickerOpen = false;
             }
         }
-        if (!Account.IsSignedIn)
+        if (!Account.IsSignedIn && !IsUsageAvailable)
         {
             if (wasSignedIn)
             {

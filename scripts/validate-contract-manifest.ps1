@@ -77,6 +77,14 @@ foreach ($version in $pinned) {
     Assert-Contract ([string]$release.packageSha256 -match '^[0-9a-f]{64}$') "Complete package SHA-256 for $version must be 64 lowercase hex characters."
 }
 
+$targetRelease = Get-CodexReleaseDefinition -Manifest $manifest -Version ([string]$manifest.targetVersion)
+$arm64 = $targetRelease.arm64
+Assert-Contract ($null -ne $arm64) "Target release $($manifest.targetVersion) must define a Windows Arm64 package."
+Assert-Contract ([string]$arm64.asset -eq 'codex-aarch64-pc-windows-msvc.exe') 'Target Arm64 executable asset is missing or incorrect.'
+Assert-Contract ([string]$arm64.sha256 -match '^[0-9a-f]{64}$') 'Target Arm64 executable SHA-256 must be 64 lowercase hex characters.'
+Assert-Contract ([string]$arm64.packageAsset -eq 'codex-package-aarch64-pc-windows-msvc.tar.gz') 'Target Arm64 complete package asset is missing or incorrect.'
+Assert-Contract ([string]$arm64.packageSha256 -match '^[0-9a-f]{64}$') 'Target Arm64 package SHA-256 must be 64 lowercase hex characters.'
+
 foreach ($version in @($manifest.methodsByVersion.psobject.Properties.Name)) {
     Assert-Contract ($schemaVersions -contains $version) "methodsByVersion has an entry for unsupported version $version."
 }
@@ -108,7 +116,6 @@ if ($GitHubOutput) {
     "compatibilityVersions=$(ConvertTo-Json -Compress -InputObject @($compatibilityVersions))" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
     "target=$($manifest.targetVersion)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
     "minimum=$($manifest.minimumVersion)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-    "minimumBoundary=$($boundary.version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
     "ciTestVersions=$(ConvertTo-Json -Compress -InputObject @(Get-CodexCiTestVersions -Manifest $manifest))" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 }
 

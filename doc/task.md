@@ -1422,3 +1422,23 @@ Tracking: [Issue #381](https://github.com/kkamegawa/vsextensionforcodex/issues/3
 - [x] Added regression tests for config discovery deadlines and contention, partial references, inline MCP tables, supported server-name punctuation, UTF-8 query output, short-secret boundaries, output-lease lifetime, disposal, and WebSocket stage classification.
 - [x] Claude's final review found no actionable issues. The Visual Studio extension lifecycle follow-up review also found no remaining disposal race.
 - [x] The final Release solution build completed with 0 warnings and 0 errors. The full Release Core suite passed 903 tests, skipped 5 environment-dependent symbolic-link tests, and had 0 failures.
+
+### 2026-12-12: Codex CLI 0.175.0 support (#384–#389)
+
+Tracking: [Issue #384](https://github.com/kkamegawa/vsextensionforcodex/issues/384) and child issues #385–#389. Approved plan: [Codex CLI 0.175 support](https://github.com/kkamegawa/vsextensionforcodex/wiki/codex-cli-0-175-support).
+
+- [x] Set 0.175.0 as the target and 0.171.0 as the minimum. Keep stable 0.170.x eligible unless a required operation is proven incompatible.
+- [x] Updated the contract manifest, version gates, package hashes, installer pins, CI/release metadata, and English/Japanese setup guidance. x64 app-server startup passed for 0.170.0, 0.171.0, and 0.175.0 with all four configured sandbox modes.
+- [x] Compared stable and experimental schemas for 0.171.0–0.174.0 against 0.175.0 and verified stable/experimental method surfaces for 0.170.0–0.175.0.
+- [x] Added thread-scoped provider usage and monthly spend, informational managed `requirements.allowLocal` diagnostics, and read-only staged/unstaged/untracked worktree changes with bounded diffs.
+- [x] Claude review hardened worktree inspection against repository and submodule content filters, ignored nested untracked repository directories without hiding other changes, corrected rename-path ownership, and fixed request-generation, cancellation, and UI-thread state updates.
+- [x] Final Release solution build passed with 0 warnings and 0 errors. Core tests passed 998 with 5 environment-dependent skips; UI tests passed 844 with 1 environment-dependent skip. Contract manifest validation and diff whitespace checks passed.
+- [x] Bedrock live evaluation and enterprise live evaluation are waived by the user and remain unverified.
+- [ ] Run the native Windows Arm64 startup checks and GitHub CI for the published branch.
+- [ ] Complete Visual Studio Experimental Instance display/accessibility checks and Windows-to-Linux remote-session acceptance. The local process started, but the computer-use interface could not expose its window for screenshots; remote-host acceptance was not run.
+- [ ] Keep #389 and parent #384 open until the remaining integrated acceptance evidence is recorded.
+
+### 2026-12-12: GPT-6.3 Astra on Windows x64
+
+- [x] Verified the official 0.177.1 and 0.177.3 Windows x64 package and executable digests. The PR #390 Worker reached Ready and returned a visible Astra model with each version. Each App Server completed a short Astra text turn using ChatGPT sign-in in an ephemeral thread.
+- [x] Documented the Astra minimum of 0.177.1 and the Windows x64 recommendation of 0.177.3 under the 0.175.0 release validation target tracked by #385. Visual Studio rendering, Windows Arm64 and remote sessions remain unverified for Astra.

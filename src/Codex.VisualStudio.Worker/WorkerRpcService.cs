@@ -2162,7 +2162,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         => ExecuteOwnerScopedAsync(request, () => session.SetReasoningSummaryAsync(request.Mode, cancellationToken), cancellationToken);
 
     public Task<RateLimitsResult> GetRateLimitsAsync(GetRateLimitsRequest request, CancellationToken cancellationToken)
-        => ExecuteOwnerScopedAsync(request, () => session.GetRateLimitsAsync(cancellationToken), cancellationToken);
+        => ExecuteOwnerScopedAsync(request, () => session.GetRateLimitsAsync(request.ThreadId, cancellationToken, request.ModelProviderId), cancellationToken);
 
     public Task<NetworkDiagnosticsResult> RunNetworkDiagnosticsAsync(RunNetworkDiagnosticsRequest request, CancellationToken cancellationToken)
         => ExecuteOwnerScopedAsync(request, () => session.RunNetworkDiagnosticsAsync(cancellationToken), cancellationToken);

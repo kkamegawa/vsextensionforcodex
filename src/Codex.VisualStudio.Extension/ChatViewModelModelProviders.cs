@@ -287,7 +287,18 @@ public sealed partial class ChatViewModel
         }
 
         string? previousActiveProviderId = CurrentModelProviderId;
-        if (!SetProperty(ref selectedModelProviderId, value, nameof(SelectedModelProviderId)))
+        bool selectionChanged;
+        lock (usageScopeGate)
+        {
+            selectionChanged = SetProperty(ref selectedModelProviderId, value, nameof(SelectedModelProviderId));
+            if (selectionChanged
+                && !string.Equals(previousActiveProviderId, CurrentModelProviderId, StringComparison.Ordinal))
+            {
+                InvalidateUsageForSelectionCore();
+            }
+        }
+
+        if (!selectionChanged)
         {
             return;
         }
@@ -295,10 +306,17 @@ public sealed partial class ChatViewModel
         bool activeProviderChanged = !string.Equals(previousActiveProviderId, CurrentModelProviderId, StringComparison.Ordinal);
         if (activeProviderChanged)
         {
+            if (IsUsageOpen)
+            {
+                _ = RefreshUsageAsync(force: false);
+            }
+
             Interlocked.Increment(ref modelProviderSelectionGeneration);
             SetModelProviderStatus(string.Empty);
         }
 
+        OnPropertyChanged(nameof(IsUsageAvailable));
+        ToggleUsageCommand?.RaiseCanExecuteChanged();
         NotifyModelProviderPresentationChanged();
         if (reloadModels && activeProviderChanged && value is not null && SelectedThread is null)
         {
@@ -597,6 +615,14 @@ public sealed partial class ChatViewModel
                 ?? ModelProviders.FirstOrDefault()?.Id;
         SetSelectedModelProviderId(nextSelection, reloadModels: false);
         bool activeProviderChanged = !string.Equals(previousActiveProviderId, CurrentModelProviderId, StringComparison.Ordinal);
+        if (activeProviderChanged)
+        {
+            InvalidateUsageForSelection();
+            if (IsUsageOpen)
+            {
+                _ = RefreshUsageAsync(force: false);
+            }
+        }
 
         string? statusKey = result.DefaultWriteOutcomeUnknown
             ? "Provider.DefaultWriteOutcomeUnknown"

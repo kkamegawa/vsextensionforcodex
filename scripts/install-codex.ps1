@@ -4,6 +4,8 @@ param(
     [ValidatePattern('^(latest|\d+\.\d+\.\d+)$')]
     [string]$Version = 'latest',
     [string]$OutputDirectory = (Join-Path ([IO.Path]::GetTempPath()) 'codex-cli'),
+    [ValidateSet('x64', 'arm64')]
+    [string]$Architecture = 'x64',
     [switch]$GitHubEnvironment,
     [switch]$GitHubOutput
 )
@@ -12,8 +14,9 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'ContractManifest.psm1') -Force -ErrorAction Stop
 
 $repository = 'openai/codex'
-$executableAssetName = 'codex-x86_64-pc-windows-msvc.exe'
-$packageAssetName = 'codex-package-x86_64-pc-windows-msvc.tar.gz'
+$assetArchitecture = if ($Architecture -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+$executableAssetName = "codex-$assetArchitecture.exe"
+$packageAssetName = "codex-package-$assetArchitecture.tar.gz"
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $manifestPath = Join-Path $root 'app-server-contract.json'
 
@@ -43,7 +46,7 @@ function Get-LatestRelease {
     $executableAsset = $assets | Where-Object { $_.name -eq $executableAssetName } | Select-Object -First 1
     $packageAsset = $assets | Where-Object { $_.name -eq $packageAssetName } | Select-Object -First 1
     if ($null -eq $executableAsset -or $null -eq $packageAsset) {
-        throw "The latest Codex release '$($release.tag_name)' does not contain both required Windows x64 MSVC assets."
+        throw "The latest Codex release '$($release.tag_name)' does not contain both required Windows $Architecture MSVC assets."
     }
 
     $version = ([regex]::Match($release.tag_name, '(?<version>\d+\.\d+\.\d+)$')).Groups['version'].Value
@@ -69,14 +72,19 @@ function Get-PinnedRelease([string]$PinnedVersion) {
         throw "The pinned Codex version '$PinnedVersion' is not present in $manifestPath."
     }
 
+    $platformRelease = if ($Architecture -eq 'arm64') { $release.arm64 } else { $release }
+    if ($null -eq $platformRelease) {
+        throw "The pinned Codex version '$PinnedVersion' does not define a Windows $Architecture package."
+    }
+
     return [pscustomobject]@{
         Version = $PinnedVersion
         Tag = $release.tag
-        ExecutableAsset = $release.asset
-        ExecutableDigest = "sha256:$($release.sha256)"
-        PackageAsset = $release.packageAsset
-        PackageUri = "https://github.com/$repository/releases/download/$($release.tag)/$($release.packageAsset)"
-        PackageDigest = "sha256:$($release.packageSha256)"
+        ExecutableAsset = $platformRelease.asset
+        ExecutableDigest = "sha256:$($platformRelease.sha256)"
+        PackageAsset = $platformRelease.packageAsset
+        PackageUri = "https://github.com/$repository/releases/download/$($release.tag)/$($platformRelease.packageAsset)"
+        PackageDigest = "sha256:$($platformRelease.packageSha256)"
     }
 }
 
@@ -145,7 +153,7 @@ function Expand-CodexPackage([string]$ArchivePath, [string]$StagingDirectory) {
 
 $release = if ($Version -eq 'latest') { Get-LatestRelease } else { Get-PinnedRelease $Version }
 if ($release.ExecutableAsset -ne $executableAssetName -or $release.PackageAsset -ne $packageAssetName) {
-    throw "Unexpected Codex release assets. Only the Windows x64 MSVC executable and complete package are supported."
+    throw "Unexpected Codex release assets for Windows $Architecture."
 }
 
 $downloadDirectory = [IO.Path]::GetFullPath($OutputDirectory)
