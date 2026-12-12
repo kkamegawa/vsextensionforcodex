@@ -1,4 +1,5 @@
 ﻿using System.Buffers.Binary;
+using System.Globalization;
 using System.IO.Compression;
 using System.Text.Json;
 using Codex.VisualStudio.Contracts;
@@ -110,19 +111,32 @@ public sealed class DailyUseArtifactStoreTests
             error = new { message = $"{secret}{new string('x', 2_050)}" },
         }));
 
-        string? retrying = service.BuildTurnErrorText(parameters.RootElement, "serverOverloaded", willRetry: true);
-        string? terminal = service.BuildTurnErrorText(parameters.RootElement, "responseStreamDisconnected", willRetry: false);
+        CultureInfo originalUiCulture = CultureInfo.CurrentUICulture;
+        try
+        {
+            foreach (string cultureName in new[] { "en-US", "ja-JP" })
+            {
+                CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(cultureName);
+                string? retrying = service.BuildTurnErrorText(parameters.RootElement, "serverOverloaded", willRetry: true);
+                string? terminal = service.BuildTurnErrorText(parameters.RootElement, "responseStreamDisconnected", willRetry: false);
 
-        Assert.IsNotNull(retrying);
-        Assert.IsTrue(retrying.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Unknown"), StringComparison.Ordinal));
-        Assert.IsTrue(retrying.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), StringComparison.Ordinal));
-        Assert.IsFalse(retrying.Contains(secret, StringComparison.Ordinal));
-        Assert.IsTrue(retrying.Length < 2_200, "The upstream message must be bounded before it reaches the UI.");
+                Assert.IsNotNull(retrying);
+                Assert.IsTrue(retrying.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Unknown"), StringComparison.Ordinal));
+                Assert.IsTrue(retrying.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), StringComparison.Ordinal));
+                Assert.IsFalse(retrying.Contains(secret, StringComparison.Ordinal));
+                Assert.IsTrue(retrying.Length <= 2_048, $"The {cultureName} complete retry message must fit the display limit.");
 
-        Assert.IsNotNull(terminal);
-        Assert.IsTrue(terminal.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Unknown"), StringComparison.Ordinal));
-        Assert.IsFalse(terminal.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), StringComparison.Ordinal));
-        Assert.IsFalse(terminal.Contains(secret, StringComparison.Ordinal));
+                Assert.IsNotNull(terminal);
+                Assert.IsTrue(terminal.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Unknown"), StringComparison.Ordinal));
+                Assert.IsFalse(terminal.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), StringComparison.Ordinal));
+                Assert.IsFalse(terminal.Contains(secret, StringComparison.Ordinal));
+                Assert.IsTrue(terminal.Length <= 2_048, $"The {cultureName} complete terminal message must fit the display limit.");
+            }
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = originalUiCulture;
+        }
     }
 
     [TestMethod]

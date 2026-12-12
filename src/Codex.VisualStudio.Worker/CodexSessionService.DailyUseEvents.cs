@@ -1230,6 +1230,8 @@ public sealed partial class CodexSessionService
 
     internal string? BuildTurnErrorText(JsonElement parameters, string? reason, bool? willRetry = null)
     {
+        const int maximumTextLength = 2_048;
+        const string serverMessageKey = "Diagnostics.ServerMessage";
         string guidance = DescribeTurnErrorReason(reason)
             ?? LocalizedStrings.Get("Diagnostics.TurnError.Unknown");
 
@@ -1239,9 +1241,22 @@ public sealed partial class CodexSessionService
         }
 
         string? serverMessage = ReadTurnErrorServerMessage(parameters);
-        return string.IsNullOrWhiteSpace(serverMessage)
+        if (string.IsNullOrWhiteSpace(serverMessage))
+        {
+            return guidance;
+        }
+
+        string serverMessagePrefix = LocalizedStrings.Format(serverMessageKey, string.Empty);
+        int serverMessageLimit = maximumTextLength - guidance.Length - 1 - serverMessagePrefix.Length;
+        if (serverMessageLimit <= 0)
+        {
+            return guidance;
+        }
+
+        string? boundedServerMessage = RedactAndBoundDisplayText(redactor, serverMessage, serverMessageLimit);
+        return string.IsNullOrWhiteSpace(boundedServerMessage)
             ? guidance
-            : $"{guidance}\n{LocalizedStrings.Format("Diagnostics.ServerMessage", serverMessage)}";
+            : $"{guidance}\n{LocalizedStrings.Format(serverMessageKey, boundedServerMessage)}";
     }
 
     private string? ReadTurnErrorServerMessage(JsonElement parameters)

@@ -2,6 +2,7 @@
 
 - [x] Addressed the 18 review threads: guarded managed-login completion, retained startup timing, protected Markdown navigation against stale selection/path changes, corrected provider-scoped usage updates, and ensured failed or interrupted retries show a terminal state. Existing fixes for restrictive markdown actions, slash completion, overlapping status saves, server-confirmed approval state, and safe citation boundaries were verified.
 - [x] Added focused regressions for managed sign-in recovery, remote citation path mapping, archive membership, stale selection, provider usage pushes, and terminal retry errors.
+- [x] Reproduced and fixed the PR #383 CI failure in `UnknownTurnErrorsUseBoundedRedactedFallbackAndShowRetryOnlyWhenActive`: the complete localized error, retry guidance, server-message label, and server text now fit a 2,048-character budget. Regression coverage checks both en-US and ja-JP and fails on the pre-fix English output.
 - [x] Release solution build passed with 0 warnings and 0 errors. Release Core passed 958 tests with 5 environment-dependent skips; Release UI passed 838 tests with 1 environment-dependent skip.
 - [ ] Visual Studio Experimental Instance acceptance and CI results for the review update remain pending. Bedrock/Enterprise live evaluation and Windows-to-Linux live acceptance remain waived and unverified. Remote worktree diff is tracked separately in #392.
 # task.md — 実装タスク（フェーズ別チェックリスト）
