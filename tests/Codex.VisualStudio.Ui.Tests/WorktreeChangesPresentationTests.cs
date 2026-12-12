@@ -71,6 +71,74 @@ public sealed class WorktreeChangesPresentationTests
     }
 
     [TestMethod]
+    public void Apply_PreservesLiteralDiffAndWhitespace()
+    {
+        const string diff =
+            "diff --git a/HelloWorld.csproj b/HelloWorld.csproj\n" +
+            "--- a/HelloWorld.csproj\n+++ b/HelloWorld.csproj\n@@ -1 +1,6 @@\n" +
+            "-  <TargetFramework>net10.0</TargetFramework>\n" +
+            "+  <Project Sdk=\"Microsoft.NET.Sdk\">\n" +
+            "+\t<TargetFramework>net11.0</TargetFramework>\n" +
+            "+  </Project>\n+\n+  \n+   \n";
+        Assert.AreEqual(diff, PresentDiff(diff).SelectedDiffText);
+    }
+
+    [TestMethod]
+    [DataRow("+<TextBlock x:Name=\"Title\" Text=\"{Binding Title}\" />")]
+    [DataRow("-List<string> names;\r\n+Task<Result<T>> GetAsync<T>();\r\n")]
+    [DataRow("+<div><script>example()</script></div>")]
+    [DataRow("# Heading\n**bold** and `code`  \n\n")]
+    [DataRow("+\ttrailing spaces  ")]
+    public void Apply_DoesNotInterpretCodeOrMarkdown(string diff)
+    {
+        Assert.AreEqual(diff, PresentDiff(diff).SelectedDiffText);
+    }
+
+    [TestMethod]
+    public void Apply_RemovesControlSequencesButPreservesLiteralPathsAndDiff()
+    {
+        const string path = "src/[new](file) _sample_.cs";
+        const string previous = "src/**old** file.cs";
+        var presentation = PresentDiff(
+            "\u001b[32m+\t<List>\u001b[0m\u0000\r\n",
+            path + "\u0007",
+            "\u001b[31m" + previous + "\u001b[0m");
+
+        Assert.AreEqual("+\t<List>\r\n", presentation.SelectedDiffText);
+        Assert.AreEqual(path, presentation.SelectedPathText);
+        Assert.AreEqual($"Renamed: {previous} → {path}", presentation.Staged[0].DisplayText);
+        Assert.AreEqual(path + "\u0007", presentation.Staged[0].RelativePath);
+    }
+
+    private static WorktreeChangesPresentation PresentDiff(
+        string diff, string path = "HelloWorld.csproj", string? previous = null)
+    {
+        var presentation = new WorktreeChangesPresentation();
+        presentation.Apply(
+            new WorktreeChangesResult
+            {
+                Availability = WorktreeChangesAvailability.Available,
+                Changes =
+                [
+                    new WorktreeChangeItem
+                    {
+                        Category = WorktreeChangeCategory.Staged,
+                        RelativePath = path,
+                        PreviousRelativePath = previous,
+                        ChangeKind = previous is null ? "Modified" : "Renamed",
+                    },
+                ],
+                SelectedRelativePath = path,
+                SelectedDiff = diff,
+            },
+            new SafeMarkdownService(),
+            japanese: false,
+            _ => Task.CompletedTask);
+        return presentation;
+    }
+
+
+    [TestMethod]
     public void Apply_EmptyAndUnavailableStatesAreExplicit()
     {
         var presentation = new WorktreeChangesPresentation();
