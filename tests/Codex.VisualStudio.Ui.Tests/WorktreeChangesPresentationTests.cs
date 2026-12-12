@@ -12,6 +12,46 @@ public sealed class WorktreeChangesPresentationTests
     private static readonly XNamespace Presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
 
     [TestMethod]
+    public void Apply_SelectionRefreshPreservesExistingChangeButtons()
+    {
+        var presentation = new WorktreeChangesPresentation();
+        var select = new WorktreeChangeItem
+        {
+            Category = WorktreeChangeCategory.Unstaged,
+            RelativePath = "src/changed.cs",
+            ChangeKind = "Modified",
+        };
+        Action<WorktreeChangesResult> apply = result => presentation.Apply(
+            result,
+            new SafeMarkdownService(),
+            japanese: false,
+            _ => Task.CompletedTask);
+
+        apply(new WorktreeChangesResult
+        {
+            Availability = WorktreeChangesAvailability.Available,
+            Changes = [select],
+        });
+        WorktreeChangePresentationItem original = presentation.Unstaged[0];
+
+        apply(new WorktreeChangesResult
+        {
+            Availability = WorktreeChangesAvailability.Available,
+            Changes = [new WorktreeChangeItem
+            {
+                Category = select.Category,
+                RelativePath = select.RelativePath,
+                ChangeKind = select.ChangeKind,
+            }],
+            SelectedRelativePath = select.RelativePath,
+            SelectedDiff = "diff --git a/src/changed.cs b/src/changed.cs",
+        });
+
+        Assert.AreSame(original, presentation.Unstaged[0]);
+        Assert.IsTrue(presentation.HasSelectedDiff);
+    }
+
+    [TestMethod]
     public async Task Apply_GroupsChangesAndSelectionCommandReportsTheSelectedItem()
     {
         var presentation = new WorktreeChangesPresentation();
@@ -209,6 +249,12 @@ public sealed class WorktreeChangesPresentationTests
             .Any(element => element.Attribute("AutomationProperties.Name")?.Value == "Untracked worktree changes"));
         XElement diff = border.Descendants(Presentation + "TextBox")
             .Single(element => element.Attribute("AutomationProperties.Name")?.Value == "Selected worktree file diff");
+        XElement selectedPath = border.Descendants(Presentation + "TextBlock")
+            .Single(element => element.Attribute("Text")?.Value == "{Binding WorktreeChanges.SelectedPathText}");
+        Assert.AreEqual(
+            "{Binding WorktreeChanges.SelectedPathText}",
+            selectedPath.Attribute("AutomationProperties.Name")?.Value);
+        Assert.AreEqual("Selected worktree file", selectedPath.Attribute("AutomationProperties.HelpText")?.Value);
         Assert.AreEqual("True", diff.Attribute("IsReadOnly")?.Value);
         Assert.IsFalse(border.Descendants(Presentation + "Button")
             .Any(button => button.Attribute("Content")?.Value is "Stage" or "Discard" or "Apply"));

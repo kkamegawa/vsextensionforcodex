@@ -3846,26 +3846,42 @@ public sealed partial class CodexSessionServiceTests
                             limit = "unlimited",
                             remainingPercent = 75,
                             resetsAt = 1_800_000_000L,
-                            spendControlReached = false,
                         },
+                        spendControlReached = true,
                     },
                 })
                 : JsonSerializer.SerializeToElement(new { }),
         };
+        connection.GatewayOAuthReadHandler = (parameters, _) =>
+        {
+            JsonElement request = JsonSerializer.SerializeToElement(parameters);
+            bool isAzure = request.ValueKind == JsonValueKind.Object
+                && request.TryGetProperty("modelProvider", out JsonElement provider)
+                && provider.GetString() == "azure";
+            return Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                providerId = isAzure ? "azure" : "openai",
+                providerName = isAzure ? "Azure" : "OpenAI",
+                required = false,
+                status = (string?)null,
+            }));
+        };
         await using var service = CreateService();
         await service.InitializeAsync(connection, Options(), CancellationToken.None);
 
-        RateLimitsResult result = await service.GetRateLimitsAsync("thread-42", CancellationToken.None);
+        RateLimitsResult result = await service.GetRateLimitsAsync("thread-42", CancellationToken.None, "azure");
         JsonElement parameters = ParametersFor(connection, "account/rateLimits/read");
 
         Assert.AreEqual("thread-42", parameters.GetProperty("threadId").GetString());
+        JsonElement oauthParameters = JsonSerializer.SerializeToElement(connection.Requests.Last(request => request.Method == "account/gatewayOAuth/read").Parameters, WireJsonOptions);
+        Assert.AreEqual("azure", oauthParameters.GetProperty("modelProvider").GetString());
         Assert.IsFalse(result.UsageUnavailable);
         Assert.AreEqual("12345678901234567890.123456789", result.RateLimits?.IndividualLimit?.Used);
         Assert.AreEqual("unlimited", result.RateLimits?.IndividualLimit?.Limit);
         Assert.AreEqual("usd", result.RateLimits?.IndividualLimit?.Unit);
         Assert.AreEqual(75, result.RateLimits?.IndividualLimit?.RemainingPercent);
         Assert.AreEqual(1_800_000_000L, result.RateLimits?.IndividualLimit?.ResetsAt);
-        Assert.AreEqual(false, result.RateLimits?.IndividualLimit?.SpendControlReached);
+        Assert.AreEqual(true, result.RateLimits?.SpendControlReached);
     }
 
     [TestMethod]

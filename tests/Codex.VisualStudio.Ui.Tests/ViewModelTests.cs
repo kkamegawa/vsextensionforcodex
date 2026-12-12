@@ -9556,6 +9556,7 @@ public sealed partial class ViewModelTests
         await vm.RefreshUsageAsync(force: true);
 
         Assert.AreEqual("thread-new", bridge.RateLimitRequests.Last().ThreadId);
+        Assert.AreEqual("codex", bridge.RateLimitRequests.Last().ModelProviderId);
         Assert.AreEqual("40% remaining", vm.Usage.ToolbarText);
     }
 

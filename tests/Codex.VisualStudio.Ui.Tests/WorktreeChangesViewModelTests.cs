@@ -73,6 +73,7 @@ public sealed partial class ViewModelTests
     public async Task ChatViewModel_WorktreeChangesRejectsLateResultAfterThreadSwitch()
     {
         var releaseFirst = new TaskCompletionSource<WorktreeChangesResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource<WorktreeChangesResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         var bridge = new FakeWorkerBridge();
         int requestCount = 0;
         bridge.WorktreeChangesHandler = (request, _) =>
@@ -80,7 +81,7 @@ public sealed partial class ViewModelTests
             int current = Interlocked.Increment(ref requestCount);
             return current == 1
                 ? releaseFirst.Task
-                : Task.FromResult(AvailableChanges("new-thread.cs"));
+                : releaseSecond.Task;
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "thread-old" });
@@ -89,7 +90,11 @@ public sealed partial class ViewModelTests
         Task open = RunCommandAsync(vm.ToggleWorktreeChangesCommand);
         await WaitForAsync(() => bridge.WorktreeChangesRequests.Count == 1);
         vm.SelectedThread = new ThreadSummary { Id = "thread-new" };
-        await WaitForAsync(() => bridge.WorktreeChangesRequests.Count == 2 && vm.WorktreeChanges.Unstaged.Count == 1);
+        await WaitForAsync(() => bridge.WorktreeChangesRequests.Count == 2);
+        Assert.AreEqual(0, vm.WorktreeChanges.Unstaged.Count, "The prior thread's files must be cleared while the new snapshot is loading.");
+
+        releaseSecond.SetResult(AvailableChanges("new-thread.cs"));
+        await WaitForAsync(() => vm.WorktreeChanges.Unstaged.Count == 1);
         Assert.AreEqual("new-thread.cs", vm.WorktreeChanges.Unstaged[0].RelativePath);
 
         releaseFirst.SetResult(AvailableChanges("old-thread.cs"));

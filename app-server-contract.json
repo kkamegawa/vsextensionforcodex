@@ -59,7 +59,13 @@
       "asset": "codex-x86_64-pc-windows-msvc.exe",
       "sha256": "93964f27dbf1e66e88abb933a8dc31e8e8985228ed3a12d001edff8753d082c2",
       "packageAsset": "codex-package-x86_64-pc-windows-msvc.tar.gz",
-      "packageSha256": "e3998128143b607e284d83064d700ed927c6993615d0124207054b93928a64db"
+      "packageSha256": "e3998128143b607e284d83064d700ed927c6993615d0124207054b93928a64db",
+      "arm64": {
+        "asset": "codex-aarch64-pc-windows-msvc.exe",
+        "sha256": "6c349112a1c3e95cabaea1114cb4ef64b9d300a140cf57ccbbc332ebc3a9bd2b",
+        "packageAsset": "codex-package-aarch64-pc-windows-msvc.tar.gz",
+        "packageSha256": "1c18df80213e31280a230e0e99025e48bc4036d7c26d1a25043cb8626855ba9c"
+      }
     }
   },
   "surfaces": {

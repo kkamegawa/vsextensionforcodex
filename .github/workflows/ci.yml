@@ -12,6 +12,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      versions: ${{ steps.contract.outputs.versions }}
       target: ${{ steps.contract.outputs.target }}
       ciTestVersions: ${{ steps.contract.outputs.ciTestVersions }}
     steps:
@@ -50,7 +51,7 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas `
             -Version '${{ matrix.version }}' -Surface '${{ matrix.surface }}' -CodexPath "$env:CODEX_PATH"
-      - name: Smoke test supported CLI sandbox backends
+      - name: Smoke test each supported CI endpoint
         if: matrix.surface == 'stable'
         shell: pwsh
         run: |
@@ -235,3 +236,31 @@ jobs:
             schemas/
           if-no-files-found: warn
           retention-days: 30
+  smoke-arm64:
+    runs-on: windows-11-arm
+    needs: contract-manifest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Download upper-endpoint Codex CLI
+        shell: pwsh
+        env:
+          CODEX_VERSION: ${{ fromJSON(needs.contract-manifest.outputs.ciTestVersions)[1] }}
+        run: |
+          pwsh -NoProfile -File scripts/install-codex.ps1 `
+            -Version $env:CODEX_VERSION `
+            -Architecture arm64 `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP "codex-cli-arm64-$env:CODEX_VERSION") `
+            -GitHubEnvironment
+      - name: Smoke test upper endpoint sandbox backends on Arm64
+        shell: pwsh
+        run: |
+          foreach ($backend in @('none', 'prefer-mxc', 'require-mxc', 'disable-mxc')) {
+            pwsh -NoProfile -File scripts/smoke-app-server.ps1 -CodexPath "$env:CODEX_PATH" -SandboxBackend $backend
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::error::Codex ${{ fromJSON(needs.contract-manifest.outputs.ciTestVersions)[1] }} Arm64 app-server smoke failed for sandbox backend '$backend'."
+              exit $LASTEXITCODE
+            }
+          }

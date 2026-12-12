@@ -142,6 +142,10 @@ public sealed partial class ChatViewModel
         && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Degraded;
 
     [DataMember]
+    public bool ShowRemoteManagedPolicyPanel => connectedProfileName is not null
+        && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Degraded;
+
+    [DataMember]
     public ObservableCollection<WindowsSandboxBackendOption> WindowsSandboxBackends { get; } =
         WindowsSandboxBackendCatalog.CreateCollection();
 
@@ -576,6 +580,7 @@ public sealed partial class ChatViewModel
     {
         OnPropertyChanged(nameof(ShowWindowsSandboxSetup));
         OnPropertyChanged(nameof(ShowWindowsSandboxPanel));
+        OnPropertyChanged(nameof(ShowRemoteManagedPolicyPanel));
         SyncTranscriptSandboxHeaderPresence();
         CheckWindowsSandboxReadinessCommand?.RaiseCanExecuteChanged();
         OnWorktreeChangesStatusChanged(value.State, previousGeneration != value.Target?.Generation);

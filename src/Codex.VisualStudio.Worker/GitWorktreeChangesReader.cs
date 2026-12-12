@@ -76,17 +76,18 @@ internal sealed class GitWorktreeChangesReader
                 return Unavailable("Git filters could not be safely disabled for this worktree.");
             }
 
-            List<WorktreeChangeItem>? changes = await ReadStatusAsync(worktreeRoot, gitDirectory, filterOverrides, cancellationToken).ConfigureAwait(false);
-            if (changes is null)
+            StatusReadResult status = await ReadStatusAsync(worktreeRoot, gitDirectory, filterOverrides, cancellationToken).ConfigureAwait(false);
+            if (status.Changes is null)
             {
-                return Unavailable("Git status is unavailable.");
+                return Unavailable(status.UnavailableReason!);
             }
 
             var result = new WorktreeChangesResult
             {
                 IsSupported = true,
-                Availability = changes.Count == 0 ? WorktreeChangesAvailability.Empty : WorktreeChangesAvailability.Available,
-                Changes = changes,
+                Availability = status.Changes.Count == 0 ? WorktreeChangesAvailability.Empty : WorktreeChangesAvailability.Available,
+                Changes = status.Changes,
+                TotalCount = status.TotalCount,
             };
 
             if (relativePath is null)
@@ -94,7 +95,7 @@ internal sealed class GitWorktreeChangesReader
                 return result;
             }
 
-            WorktreeChangeItem? selected = changes.FirstOrDefault(item =>
+            WorktreeChangeItem? selected = status.Changes.FirstOrDefault(item =>
                 item.Category == category
                 && string.Equals(item.RelativePath, relativePath, StringComparison.Ordinal));
             if (selected is null)
@@ -135,7 +136,11 @@ internal sealed class GitWorktreeChangesReader
     }
 
     internal static IReadOnlyList<WorktreeChangeItem>? ParseStatus(string output)
+        => ParseStatus(output, out _);
+
+    private static List<WorktreeChangeItem>? ParseStatus(string output, out int totalCount)
     {
+        totalCount = 0;
         string[] records = output.Split('\0');
         var changes = new List<WorktreeChangeItem>();
         for (int index = 0; index < records.Length && records[index].Length > 0; index++)
@@ -214,10 +219,12 @@ internal sealed class GitWorktreeChangesReader
 
             if (changes.Count > MaximumChanges)
             {
-                return null;
+                totalCount += changes.Count - MaximumChanges;
+                changes.RemoveRange(MaximumChanges, changes.Count - MaximumChanges);
             }
         }
 
+        totalCount += changes.Count;
         return changes;
     }
 
@@ -225,7 +232,7 @@ internal sealed class GitWorktreeChangesReader
         => BuildScopedArguments(gitDirectory, worktreeRoot,
             ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--find-renames", "--ignore-submodules=all"]);
 
-    private async Task<List<WorktreeChangeItem>?> ReadStatusAsync(
+    private async Task<StatusReadResult> ReadStatusAsync(
         string worktreeRoot,
         string gitDirectory,
         IReadOnlyList<string> filterOverrides,
@@ -236,10 +243,28 @@ internal sealed class GitWorktreeChangesReader
             BuildStatusArguments(gitDirectory, worktreeRoot),
             filterOverrides,
             cancellationToken).ConfigureAwait(false);
-        return status.ExitCode == 0 && !status.TimedOut && status.StandardOutput.Length < MaximumStatusCharacters
-            ? ParseStatus(status.StandardOutput)?.ToList()
-            : null;
+        if (status.TimedOut)
+        {
+            return new(null, "Git status did not respond before the timeout.");
+        }
+
+        if (status.StandardOutput.Length >= MaximumStatusCharacters)
+        {
+            return new(null, "Git status output exceeds the review size limit.");
+        }
+
+        if (status.ExitCode != 0)
+        {
+            return new(null, "Git status is unavailable.");
+        }
+
+        List<WorktreeChangeItem>? changes = ParseStatus(status.StandardOutput, out int totalCount);
+        return changes is null
+            ? new(null, "Git returned invalid worktree status.")
+            : new(changes, null, totalCount);
     }
+
+    private sealed record StatusReadResult(List<WorktreeChangeItem>? Changes, string? UnavailableReason, int TotalCount = 0);
 
     private async Task<BoundedProcessResult> ReadDiffAsync(
         string worktreeRoot,

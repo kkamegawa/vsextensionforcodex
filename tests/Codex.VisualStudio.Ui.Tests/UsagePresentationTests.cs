@@ -179,6 +179,32 @@ public sealed class UsagePresentationTests
     }
 
     [TestMethod]
+    public void Update_UnlimitedMonthlySpendOmitsCompatibilityRemainingPercent()
+    {
+        var presentation = new UsagePresentation();
+        presentation.Update(new RateLimitsResult
+        {
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["azure"] = new()
+                {
+                    LimitId = "azure",
+                    IndividualLimit = new IndividualRateLimitInfo
+                    {
+                        Unit = "usd",
+                        Used = "12.34",
+                        Limit = "unlimited",
+                        RemainingPercent = 100,
+                    },
+                },
+            },
+        }, DateTimeOffset.UnixEpoch, new SafeMarkdownService(), "azure", "Azure");
+
+        Assert.AreEqual("Monthly spend: $12.34 of unlimited", presentation.MonthlySpendText);
+        Assert.IsFalse(presentation.MonthlySpendText.Contains("% remaining", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public void Update_RejectsEmptySpendDecimalAndExpandsScientificNotationExactly()
     {
         var presentation = new UsagePresentation();
