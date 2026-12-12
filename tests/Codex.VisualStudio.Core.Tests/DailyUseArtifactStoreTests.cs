@@ -97,6 +97,35 @@ public sealed class DailyUseArtifactStoreTests
     }
 
     [TestMethod]
+    public void UnknownTurnErrorsUseBoundedRedactedFallbackAndShowRetryOnlyWhenActive()
+    {
+        const string secret = "turn-error-secret-value";
+        var redactor = new SecretRedactor();
+        using IDisposable secretLease = redactor.RegisterSecret(secret);
+        var service = new CodexSessionService(
+            new ApprovalPolicyEngine(new PathAccessPolicy()),
+            redactor);
+        using JsonDocument parameters = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            error = new { message = $"{secret}{new string('x', 2_050)}" },
+        }));
+
+        string? retrying = service.BuildTurnErrorText(parameters.RootElement, "serverOverloaded", willRetry: true);
+        string? terminal = service.BuildTurnErrorText(parameters.RootElement, "responseStreamDisconnected", willRetry: false);
+
+        Assert.IsNotNull(retrying);
+        Assert.IsTrue(retrying.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Unknown"), StringComparison.Ordinal));
+        Assert.IsTrue(retrying.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), StringComparison.Ordinal));
+        Assert.IsFalse(retrying.Contains(secret, StringComparison.Ordinal));
+        Assert.IsTrue(retrying.Length < 2_200, "The upstream message must be bounded before it reaches the UI.");
+
+        Assert.IsNotNull(terminal);
+        Assert.IsTrue(terminal.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Unknown"), StringComparison.Ordinal));
+        Assert.IsFalse(terminal.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), StringComparison.Ordinal));
+        Assert.IsFalse(terminal.Contains(secret, StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     [DataRow("apiKeySpendLimitExceeded", "Diagnostics.TurnError.ApiKeySpendLimitExceeded")]
     [DataRow("projectSpendLimitExceeded", "Diagnostics.TurnError.ProjectSpendLimitExceeded")]
     [DataRow("organizationSpendLimitExceeded", "Diagnostics.TurnError.OrganizationSpendLimitExceeded")]

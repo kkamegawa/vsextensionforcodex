@@ -319,7 +319,7 @@ public sealed class UsagePresentation : ObservableObject
             : null;
     }
 
-    private static bool IsCodexProvider(string providerId)
+    internal static bool IsCodexProvider(string? providerId)
         => string.Equals(providerId, "codex", StringComparison.OrdinalIgnoreCase)
             || string.Equals(providerId, "openai", StringComparison.OrdinalIgnoreCase)
             || string.Equals(providerId, "openai-codex", StringComparison.OrdinalIgnoreCase);

@@ -1,5 +1,7 @@
 ﻿using Microsoft.VisualStudio.TestTools.UnitTesting;
 
+using Codex.VisualStudio.Contracts;
+
 namespace Codex.VisualStudio.Ui.Tests;
 
 [TestClass]
@@ -81,5 +83,27 @@ public sealed class MarkdownNavigationTests
             "C:\\repo\\..\\outside.cs:12", "outside", out _));
         Assert.IsFalse(Codex.VisualStudio.Extension.MarkdownNavigationParser.TryParseLink(
             "src/File.cs#L9-L4", "invalid", out _));
+    }
+
+    [TestMethod]
+    public void RemoteCitationMapsLocalThreadWorkingDirectoryBackToServerAndRejectsOutsidePath()
+    {
+        var localRoot = LocalPath.Create(@"C:\repo");
+        var serverRoot = ServerPath.Create("/workspace");
+        var mapper = new RemotePathMapper(localRoot, serverRoot);
+
+        Assert.IsTrue(Codex.VisualStudio.Extension.ChatViewModel.TryMapRemoteThreadWorkingDirectory(
+            mapper,
+            serverRoot,
+            @"C:\repo\src",
+            out ServerPath mapped));
+        Assert.AreEqual("/workspace/src", mapped.Value);
+
+        Assert.IsFalse(Codex.VisualStudio.Extension.ChatViewModel.TryMapRemoteThreadWorkingDirectory(
+            mapper,
+            serverRoot,
+            @"C:\outside\src",
+            out _),
+            "An unmappable local cwd must not silently fall back to the profile root.");
     }
 }

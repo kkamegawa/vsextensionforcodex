@@ -2665,8 +2665,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         get
         {
-            EffectiveApprovalState? effective = SelectedThread?.EffectiveApprovalState
-                ?? Status.EffectiveApprovalState;
+            EffectiveApprovalState? effective = SelectedThread is { } selected
+                ? string.Equals(Status.ThreadId, selected.Id, StringComparison.Ordinal)
+                    ? Status.EffectiveApprovalState ?? selected.EffectiveApprovalState
+                    : selected.EffectiveApprovalState
+                : Status.EffectiveApprovalState;
             if (effective is null)
             {
                 return "Not reported by the app-server";
@@ -4814,14 +4817,25 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             existing.Text = LocalizedStrings.Get("Diagnostics.TurnError.RetrySucceeded");
         }
-        else if (value.CompletionStatus == TurnCompletionStatus.Failed && !string.IsNullOrWhiteSpace(value.ErrorReason)
-            && !string.IsNullOrWhiteSpace(value.Text))
-        {
-            existing.Text = markdown.ToSafeText(value.Text).Trim();
-        }
         else
         {
-            existing.Text = existing.Text.Replace(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), string.Empty, StringComparison.Ordinal).Trim();
+            string retryingText = LocalizedStrings.Get("Diagnostics.TurnError.Retrying");
+            string detail = value.CompletionStatus == TurnCompletionStatus.Failed && !string.IsNullOrWhiteSpace(value.Text)
+                ? markdown.ToSafeText(value.Text).Trim()
+                : existing.Text.Replace(retryingText, string.Empty, StringComparison.Ordinal).Trim();
+            string terminalText = LocalizedStrings.Get("Diagnostics.TurnError.RetryEnded");
+            if (detail.EndsWith(terminalText, StringComparison.Ordinal))
+            {
+                existing.Text = detail;
+            }
+            else if (detail.Length == 0)
+            {
+                existing.Text = terminalText;
+            }
+            else
+            {
+                existing.Text = string.Concat(detail, "\r\n", terminalText);
+            }
         }
     }
 
@@ -9324,11 +9338,71 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         DateTimeOffset refreshedAt = timeProvider.GetUtcNow();
-        latestRateLimits = value;
+        string? providerId = CurrentModelProviderId ?? Status.ModelProviderId;
+        latestRateLimits = MergeRateLimitsPush(latestRateLimits, value, providerId);
         latestRateLimitsAt = refreshedAt;
         // Push notifications do not establish freshness for a full account read.
         usageFetchedGeneration = -1;
-        Usage.Update(value, refreshedAt, markdown, CurrentModelProviderId ?? Status.ModelProviderId, CurrentModelProviderName);
+        Usage.Update(latestRateLimits, refreshedAt, markdown, providerId, CurrentModelProviderName);
+    }
+
+    private static RateLimitsResult MergeRateLimitsPush(
+        RateLimitsResult? previous,
+        RateLimitsResult push,
+        string? activeProviderId)
+    {
+        var limitsById = new Dictionary<string, RateLimitInfo>(StringComparer.OrdinalIgnoreCase);
+        if (previous is not null)
+        {
+            foreach ((string key, RateLimitInfo limit) in previous.RateLimitsByLimitId)
+            {
+                string? id = string.IsNullOrWhiteSpace(limit.LimitId) ? key : limit.LimitId;
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    limitsById.TryAdd(id, limit);
+                }
+            }
+
+            if (previous.RateLimits is { LimitId: { Length: > 0 } previousId } previousLimit)
+            {
+                limitsById.TryAdd(previousId, previousLimit);
+            }
+        }
+
+        foreach ((string key, RateLimitInfo limit) in push.RateLimitsByLimitId)
+        {
+            string? id = string.IsNullOrWhiteSpace(limit.LimitId) ? key : limit.LimitId;
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                limitsById[id] = limit;
+            }
+        }
+
+        RateLimitInfo? singular = previous?.RateLimits;
+        if (push.RateLimits is { } pushedLimit)
+        {
+            if (!string.IsNullOrWhiteSpace(pushedLimit.LimitId))
+            {
+                limitsById[pushedLimit.LimitId] = pushedLimit;
+                if (singular is null
+                    || string.Equals(singular.LimitId, pushedLimit.LimitId, StringComparison.OrdinalIgnoreCase))
+                {
+                    singular = pushedLimit;
+                }
+            }
+            else if (UsagePresentation.IsCodexProvider(activeProviderId)
+                && (singular?.LimitId is null || UsagePresentation.IsCodexProvider(singular.LimitId)))
+            {
+                singular = pushedLimit;
+            }
+        }
+
+        return new RateLimitsResult
+        {
+            IsSupported = push.IsSupported || previous?.IsSupported == true,
+            RateLimits = singular,
+            RateLimitsByLimitId = limitsById,
+        };
     }
 
     private async Task OnConversationEventAsync(WorkerNotification<ConversationEvent> notification)
@@ -11080,7 +11154,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         latestRateLimits = result;
                         latestRateLimitsAt = refreshedAt;
                         usageFetchedGeneration = generation;
-                        Usage.Update(result, refreshedAt, markdown, Status.ModelProviderId, Status.ModelProviderName);
+                        string? providerId = CurrentModelProviderId ?? Status.ModelProviderId;
+                        string providerName = CurrentModelProviderName;
+                        Usage.Update(
+                            result,
+                            refreshedAt,
+                            markdown,
+                            providerId,
+                            string.IsNullOrWhiteSpace(providerName) ? Status.ModelProviderName : providerName);
                     }).ConfigureAwait(false);
                     await RefreshThreadUsageAsync(generation, usageOwner).ConfigureAwait(false);
                 }

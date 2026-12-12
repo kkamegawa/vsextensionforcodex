@@ -398,7 +398,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     }
 
     private readonly record struct AccountStatusReadLease(ConnectionContext? Context, long Generation);
-    private readonly record struct McpStartupRuntimeStatusSnapshot(McpRuntimeStatus Status, DateTimeOffset UpdatedAt, long? DurationMs);
+    private readonly record struct McpStartupRuntimeStatusSnapshot(McpRuntimeStatus? Status, DateTimeOffset UpdatedAt, long? DurationMs);
 
     // skills/list has no pagination cursor (unlike model/list and permissionProfile/list), so the
     // array is server-supplied and unbounded. Cap it instead of trusting the server to be small.
@@ -8566,20 +8566,26 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             {
                 lock (context.McpOAuthCompletionLock)
                 {
-                    if (TryGetMcpStartupRuntimeStatus(
-                        context,
-                        registrationKey,
-                        out McpRuntimeStatus startupStatus,
-                        out long? measuredDurationMs))
+                    if (TryGetMcpStartupRuntimeStatus(context, registrationKey, out McpStartupRuntimeStatusSnapshot snapshot))
                     {
-                        if (!hasRuntimeStatus)
+                        if (!hasRuntimeStatus && snapshot.Status is McpRuntimeStatus startupStatus)
                         {
                             runtimeStatus = startupStatus;
                         }
-                        startupDurationMs = measuredDurationMs ?? startupDurationMs;
+                        startupDurationMs = snapshot.DurationMs ?? startupDurationMs;
                         if (hasRuntimeStatus)
                         {
-                            context.McpStartupRuntimeStatuses.TryRemove(registrationKey, out _);
+                            if (startupDurationMs is not null && GetInt64(server, "durationMs") is null)
+                            {
+                                // Inventory runtimeStatus is authoritative, but 0.174 does not
+                                // return durationMs. Keep only the bounded notification duration
+                                // so later inventory reads do not lose the measured startup time.
+                                context.McpStartupRuntimeStatuses[registrationKey] = snapshot with { Status = null };
+                            }
+                            else
+                            {
+                                context.McpStartupRuntimeStatuses.TryRemove(registrationKey, out _);
+                            }
                         }
                     }
                 }
@@ -8688,28 +8694,21 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private bool TryGetMcpStartupRuntimeStatus(
         ConnectionContext context,
         McpRegistrationKey registrationKey,
-        out McpRuntimeStatus runtimeStatus,
-        out long? durationMs)
+        out McpStartupRuntimeStatusSnapshot snapshot)
     {
-        runtimeStatus = McpRuntimeStatus.NotStarted;
-        durationMs = null;
-        if (!context.McpStartupRuntimeStatuses.TryGetValue(registrationKey, out McpStartupRuntimeStatusSnapshot snapshot))
+        snapshot = default;
+        if (!context.McpStartupRuntimeStatuses.TryGetValue(registrationKey, out snapshot))
         {
             return false;
         }
 
         if (timeProvider.GetUtcNow() - snapshot.UpdatedAt > McpStartupRuntimeStatusLifetime)
         {
-            context.McpStartupRuntimeStatuses[registrationKey] = new McpStartupRuntimeStatusSnapshot(
-                McpRuntimeStatus.Unknown,
-                timeProvider.GetUtcNow(),
-                null);
-            runtimeStatus = McpRuntimeStatus.Unknown;
+            snapshot = new McpStartupRuntimeStatusSnapshot(McpRuntimeStatus.Unknown, timeProvider.GetUtcNow(), null);
+            context.McpStartupRuntimeStatuses[registrationKey] = snapshot;
             return true;
         }
 
-        runtimeStatus = snapshot.Status;
-        durationMs = snapshot.DurationMs;
         return true;
     }
 

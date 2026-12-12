@@ -1228,7 +1228,7 @@ public sealed partial class CodexSessionService
         _ => null,
     };
 
-    private string? BuildTurnErrorText(JsonElement parameters, string? reason, bool? willRetry = null)
+    internal string? BuildTurnErrorText(JsonElement parameters, string? reason, bool? willRetry = null)
     {
         string guidance = DescribeTurnErrorReason(reason)
             ?? LocalizedStrings.Get("Diagnostics.TurnError.Unknown");

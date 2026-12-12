@@ -600,23 +600,32 @@ public sealed class InteractionAuthenticationTests
 
         await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
         {
-            name = "docs", environmentId = "env-a", status = "ready",
+            name = "docs", environmentId = "env-a", status = "ready", durationMs = 1_250,
         });
-        Assert.AreEqual(
-            McpRuntimeStatus.Connected,
-            (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single().RuntimeStatus);
+        McpServerStatusInfo startupReady = (await service.ListMcpServersAsync(
+            new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
+        Assert.AreEqual(McpRuntimeStatus.Connected, startupReady.RuntimeStatus);
+        Assert.AreEqual(1_250L, startupReady.StartupDurationMs);
 
         inventoryRuntimeStatus = "notStarted";
+        McpServerStatusInfo authoritativeStatus = (await service.ListMcpServersAsync(
+            new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
         Assert.AreEqual(
             McpRuntimeStatus.NotStarted,
-            (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single().RuntimeStatus,
+            authoritativeStatus.RuntimeStatus,
             "An explicit inventory status is authoritative over an earlier startup notification.");
+        Assert.AreEqual(1_250L, authoritativeStatus.StartupDurationMs,
+            "An authoritative runtime status must not discard the independently measured startup duration.");
 
         inventoryRuntimeStatus = null;
+        McpServerStatusInfo laterInventory = (await service.ListMcpServersAsync(
+            new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
         Assert.AreEqual(
             McpRuntimeStatus.NotStarted,
-            (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single().RuntimeStatus,
+            laterInventory.RuntimeStatus,
             "Once superseded, the old startup status must not return when a later inventory omits runtimeStatus.");
+        Assert.AreEqual(1_250L, laterInventory.StartupDurationMs,
+            "Repeated inventory reads must retain the matching duration until it expires.");
     }
 
     [TestMethod]

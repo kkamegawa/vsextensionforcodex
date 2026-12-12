@@ -93,16 +93,17 @@ public sealed partial class ChatViewModel
 
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         long generation = Interlocked.Increment(ref markdownNavigationGeneration);
+        long selectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
         string? selectedThreadId = SelectedThread?.Id;
         try
         {
             if (action.Kind == MarkdownActionKind.Conversation)
             {
-                await OpenConversationLinkAsync(action.Target, owner, generation, selectedThreadId).ConfigureAwait(false);
+                await OpenConversationLinkAsync(action.Target, owner, generation, selectedThreadId, selectionGeneration).ConfigureAwait(false);
             }
             else if (action.Kind == MarkdownActionKind.FileCitation)
             {
-                await OpenFileCitationAsync(action, owner, sourceThreadId, sourceCwd, selectedThreadId, generation).ConfigureAwait(false);
+                await OpenFileCitationAsync(action, owner, sourceThreadId, sourceCwd, selectedThreadId, generation, selectionGeneration).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
@@ -114,7 +115,12 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private async Task OpenConversationLinkAsync(string threadId, OwnerSnapshot owner, long generation, string? selectedThreadId)
+    private async Task OpenConversationLinkAsync(
+        string threadId,
+        OwnerSnapshot owner,
+        long generation,
+        string? selectedThreadId,
+        long selectionGeneration)
     {
         if (!MarkdownNavigationParser.TryParseConversationTarget($"codex://threads/{threadId}", out string validatedId))
         {
@@ -166,11 +172,18 @@ public sealed partial class ChatViewModel
             return;
         }
 
+        HashSet<string>? archivedThreadIds = await ReadArchivedThreadIdsAsync(chain, owner, lifetime.Token).ConfigureAwait(false);
+        if (archivedThreadIds is null || !IsCurrentOwner(owner))
+        {
+            return;
+        }
+
         ThreadSummary target = chain[0];
         await OnUiAsync(() =>
         {
             if (!IsCurrentOwner(owner)
                 || !string.Equals(SelectedThread?.Id, selectedThreadId, StringComparison.Ordinal)
+                || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration)
                 || generation != Volatile.Read(ref markdownNavigationGeneration))
             {
                 return;
@@ -192,12 +205,12 @@ public sealed partial class ChatViewModel
 
                 if (existingIndex < 0)
                 {
-                    summary.Archived = FindThreadRow(summary.Id)?.Thread.Archived ?? summary.Archived;
+                    summary.Archived = archivedThreadIds.Contains(summary.Id);
                     Threads.Insert(0, summary);
                 }
                 else
                 {
-                    summary.Archived = Threads[existingIndex].Archived;
+                    summary.Archived = archivedThreadIds.Contains(summary.Id);
                     Threads[existingIndex] = summary;
                 }
             }
@@ -207,13 +220,64 @@ public sealed partial class ChatViewModel
         }).ConfigureAwait(false);
     }
 
+    private async Task<HashSet<string>?> ReadArchivedThreadIdsAsync(
+        IReadOnlyCollection<ThreadSummary> linkedThreads,
+        OwnerSnapshot owner,
+        CancellationToken cancellationToken)
+    {
+        var linkedIds = linkedThreads
+            .Select(static thread => thread.Id)
+            .Where(static id => !string.IsNullOrWhiteSpace(id))
+            .ToHashSet(StringComparer.Ordinal);
+        var archivedIds = new HashSet<string>(StringComparer.Ordinal);
+        var seenCursors = new HashSet<string>(StringComparer.Ordinal);
+        string? cursor = null;
+
+        // thread/read does not include archive state. Read the bounded archived list so linked
+        // conversations absent from the current history view retain the correct action state.
+        for (int pageNumber = 0; pageNumber < 100; pageNumber++)
+        {
+            ThreadPage page = await bridge.ListThreadsAsync(
+                StampOwner(new ListThreadsRequest { Cursor = cursor, Archived = true }, owner),
+                cancellationToken).ConfigureAwait(false);
+            if (!IsCurrentOwner(owner) || !MatchesOwner(page, owner))
+            {
+                return null;
+            }
+
+            foreach (ThreadSummary archivedThread in page.Threads)
+            {
+                if (linkedIds.Contains(archivedThread.Id))
+                {
+                    archivedIds.Add(archivedThread.Id);
+                }
+            }
+
+            cursor = page.NextCursor;
+            if (string.IsNullOrWhiteSpace(cursor))
+            {
+                return archivedIds;
+            }
+
+            if (!seenCursors.Add(cursor))
+            {
+                return null;
+            }
+        }
+
+        // If pagination is still active, absence from the partial snapshot cannot prove that a
+        // linked thread is not archived. Leave the current conversation untouched in that case.
+        return null;
+    }
+
     private async Task OpenFileCitationAsync(
         MarkdownActionDescriptor action,
         OwnerSnapshot owner,
         string? sourceThreadId,
         string? sourceCwd,
         string? selectedThreadId,
-        long generation)
+        long generation,
+        long selectionGeneration)
     {
         if (action.StartLine <= 0 || action.EndLine < action.StartLine || !IsCurrentOwner(owner)
             || !TryResolveCitationPath(action.Target, sourceThreadId, sourceCwd, out LocalPath localRoot, out LocalPath localPath))
@@ -226,6 +290,7 @@ public sealed partial class ChatViewModel
         var document = await extensibility!.Documents().OpenTextDocumentAsync(uri, lifetime.Token).ConfigureAwait(false);
         if (!IsCurrentOwner(owner)
             || generation != Volatile.Read(ref markdownNavigationGeneration)
+            || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration)
             || !string.Equals(SelectedThread?.Id, selectedThreadId, StringComparison.Ordinal)
             || action.EndLine > document.Lines.Count)
         {
@@ -246,8 +311,19 @@ public sealed partial class ChatViewModel
             logicalView: null,
             projectId: null,
             editorType: null);
+        // Revalidate the physical path immediately before the range-aware open. The document
+        // snapshot above supplies the current editor lines, including unsaved edits.
+        string validatedPath = ArtifactFileActions.ValidateResultPath(file, localRoot);
+        if (!IsCurrentOwner(owner)
+            || generation != Volatile.Read(ref markdownNavigationGeneration)
+            || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration)
+            || !string.Equals(SelectedThread?.Id, selectedThreadId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
         await extensibility!.Documents().OpenTextDocumentAsync(
-            new Uri(ArtifactFileActions.ValidateResultPath(file, localRoot), UriKind.Absolute),
+            new Uri(validatedPath, UriKind.Absolute),
             options,
             lifetime.Token).ConfigureAwait(false);
     }
@@ -289,12 +365,10 @@ public sealed partial class ChatViewModel
             }
             else
             {
-                ServerPath baseDirectory = serverRoot;
                 string? threadCwd = sourceCwd ?? ResolveThreadCwd(sourceThreadId) ?? SelectedThread?.Cwd;
-                if (LocalPath.TryCreate(threadCwd, out LocalPath threadDirectory)
-                    && mapper.TryMapLocalToServer(threadDirectory, out ServerPath mappedThreadDirectory))
+                if (!TryMapRemoteThreadWorkingDirectory(mapper, serverRoot, threadCwd, out ServerPath baseDirectory))
                 {
-                    baseDirectory = mappedThreadDirectory;
+                    return false;
                 }
 
                 if (!TryCombineServerPath(baseDirectory, citationPath, out serverPath))
@@ -346,6 +420,24 @@ public sealed partial class ChatViewModel
 
         var localMapper = new RemotePathMapper(root, ServerPath.Create(root.Value));
         return localMapper.TryMapLocalToServer(localPath, out _);
+    }
+
+    internal static bool TryMapRemoteThreadWorkingDirectory(
+        RemotePathMapper mapper,
+        ServerPath serverRoot,
+        string? threadWorkingDirectory,
+        out ServerPath serverDirectory)
+    {
+        ArgumentNullException.ThrowIfNull(mapper);
+        ArgumentNullException.ThrowIfNull(serverRoot);
+        serverDirectory = serverRoot;
+        if (string.IsNullOrWhiteSpace(threadWorkingDirectory))
+        {
+            return true;
+        }
+
+        return LocalPath.TryCreate(threadWorkingDirectory, out LocalPath localDirectory)
+            && mapper.TryMapLocalToServer(localDirectory, out serverDirectory);
     }
 
     private static bool TryCombineServerPath(ServerPath root, string relativePath, out ServerPath combined)

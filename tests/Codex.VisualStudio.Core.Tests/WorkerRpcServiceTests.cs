@@ -71,6 +71,45 @@ public sealed class WorkerRpcServiceTests
     }
 
     [TestMethod]
+    public async Task CancelManagedStartupSignInCannotDegradeAReplacementConnection()
+    {
+        var cancelStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int prepareCalls = 0;
+        var host = new FakeProcessHost(new StubConnection
+        {
+            Handler = method => method == "initialize"
+                ? JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" })
+                : JsonSerializer.SerializeToElement(new { }),
+        })
+        {
+            OnPrepareManagedStartup = (_, _, _, _) => Task.FromResult(Interlocked.Increment(ref prepareCalls) == 1),
+            OnManagedStartupCancel = async _ =>
+            {
+                cancelStarted.TrySetResult();
+                await releaseCancel.Task;
+            },
+        };
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), host, session);
+        WorkerStatus waiting = await worker.ConnectAsync(Options(), CancellationToken.None);
+        ManagedStartupRequest request = CreateManagedStartupRequest(waiting);
+
+        Task<WorkerStatus> cancel = worker.CancelManagedStartupLoginAsync(request, CancellationToken.None);
+        await cancelStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        WorkerStatus replacement = await worker.ConnectAsync(Options(), CancellationToken.None);
+        releaseCancel.TrySetResult();
+        WorkerStatus canceled = await cancel.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.AreEqual(WorkerConnectionState.Ready, replacement.State);
+        Assert.AreEqual(WorkerConnectionState.Ready, canceled.State,
+            "A delayed result for the old owner must return the replacement status instead of publishing Degraded.");
+        Assert.AreEqual(WorkerConnectionState.Ready, (await worker.GetStatusAsync(CancellationToken.None)).State);
+        Assert.AreEqual(1, host.ManagedStartupCancelCount,
+            "The cancel helper must be invoked exactly once for the pending startup operation.");
+    }
+
+    [TestMethod]
     public async Task ManagedStartupRejectsStaleOwnerTokensBeforeUsingHelper()
     {
         var host = new FakeProcessHost(new StubConnection())
@@ -188,6 +227,40 @@ public sealed class WorkerRpcServiceTests
         WorkerStatus published = await client.TurnIdSeen.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.AreEqual(WorkerConnectionState.Busy, published.State);
         Assert.AreEqual("turn-1", published.TurnId);
+    }
+
+    [TestMethod]
+    public async Task StartThreadStatusPreservesProviderIdentityForStatusAndClones()
+    {
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
+                "thread/start" => JsonSerializer.SerializeToElement(new
+                {
+                    thread = new
+                    {
+                        id = "thread-azure",
+                        modelProvider = new { id = "azure", name = "Azure OpenAI" },
+                    },
+                }),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
+        await using var worker = new WorkerRpcService(new SecretRedactor(), new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        await worker.StartThreadAsync(Scoped(worker, new StartThreadRequest()), CancellationToken.None);
+
+        WorkerStatus status = await worker.GetStatusAsync(CancellationToken.None);
+        Assert.AreEqual("thread-azure", status.ThreadId);
+        Assert.AreEqual("azure", status.ModelProviderId);
+        Assert.AreEqual("Azure OpenAI", status.ModelProviderName);
+        WorkerStatus clone = await worker.GetStatusAsync(CancellationToken.None);
+        Assert.AreEqual("azure", clone.ModelProviderId);
+        Assert.AreEqual("Azure OpenAI", clone.ModelProviderName);
     }
 
     [TestMethod]
@@ -2805,6 +2878,8 @@ public sealed class WorkerRpcServiceTests
 
         public Func<CancellationToken, Task>? OnManagedStartupLogin { get; set; }
 
+        public Func<CancellationToken, Task>? OnManagedStartupCancel { get; set; }
+
         public Action? OnStop { get; init; }
 
         public void EmitStandardError(string text) => standardErrorReceived?.Invoke(this, text);
@@ -2835,7 +2910,7 @@ public sealed class WorkerRpcServiceTests
         public Task CancelManagedStartupLoginAsync(CancellationToken cancellationToken)
         {
             ManagedStartupCancelCount++;
-            return Task.CompletedTask;
+            return OnManagedStartupCancel?.Invoke(cancellationToken) ?? Task.CompletedTask;
         }
 
         public List<WindowsSandboxBackendPreference> LocalSandboxBackends { get; } = [];

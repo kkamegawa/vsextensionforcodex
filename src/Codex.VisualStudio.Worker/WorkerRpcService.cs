@@ -520,13 +520,21 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            if (IsManagedStartupRequestCurrent(request, targetSnapshot, expectedState))
+            await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
             {
-                await SetStatusAsync(
-                    WorkerConnectionState.Degraded,
-                    LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
-                    CancellationToken.None,
-                    WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                if (IsManagedStartupRequestCurrent(request, targetSnapshot, expectedState))
+                {
+                    await SetStatusAsync(
+                        WorkerConnectionState.Degraded,
+                        LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
+                        CancellationToken.None,
+                        WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseTransitionGate();
             }
 
             throw;
@@ -536,16 +544,24 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
             WorkerDiagnostics.Write("managed configuration sign-in cancellation failed", exception);
         }
 
-        if (!IsManagedStartupRequestCurrent(request, targetSnapshot, expectedState))
+        await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
         {
-            return CloneStatus();
-        }
+            if (!IsManagedStartupRequestCurrent(request, targetSnapshot, expectedState))
+            {
+                return CloneStatus();
+            }
 
-        return await SetStatusAsync(
-            WorkerConnectionState.Degraded,
-            LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
-            CancellationToken.None,
-            WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+            return await SetStatusAsync(
+                WorkerConnectionState.Degraded,
+                LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
+                CancellationToken.None,
+                WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseTransitionGate();
+        }
     }
 
     private WorkerOptions ValidateManagedStartupRequest(

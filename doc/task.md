@@ -1,4 +1,10 @@
-﻿# task.md — 実装タスク（フェーズ別チェックリスト）
+﻿## 2026-12-12: Copilot review follow-up for PR #383 (Issues #357–#363)
+
+- [x] Addressed the 18 review threads: guarded managed-login completion, retained startup timing, protected Markdown navigation against stale selection/path changes, corrected provider-scoped usage updates, and ensured failed or interrupted retries show a terminal state. Existing fixes for restrictive markdown actions, slash completion, overlapping status saves, server-confirmed approval state, and safe citation boundaries were verified.
+- [x] Added focused regressions for managed sign-in recovery, remote citation path mapping, archive membership, stale selection, provider usage pushes, and terminal retry errors.
+- [x] Release solution build passed with 0 warnings and 0 errors. Release Core passed 958 tests with 5 environment-dependent skips; Release UI passed 838 tests with 1 environment-dependent skip.
+- [ ] Visual Studio Experimental Instance acceptance and CI results for the review update remain pending. Bedrock/Enterprise live evaluation and Windows-to-Linux live acceptance remain waived and unverified. Remote worktree diff is tracked separately in #392.
+# task.md — 実装タスク（フェーズ別チェックリスト）
 ## 2026-12-06: Codex CLI 0.174.0 implementation and Claude review follow-up (Issues #357–#363)
 
 Implementation handoff: [English](codex-cli-0-174-implementation.md) / [日本語](codex-cli-0-174-implementation_ja.md).

@@ -7183,6 +7183,38 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_EffectiveApprovalModePrefersCurrentServerStateAndUsesHistorySnapshot()
+    {
+        const string threadId = "thread-effective-approval";
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        {
+            SelectedThread = new ThreadSummary
+            {
+                Id = threadId,
+                EffectiveApprovalState = new EffectiveApprovalState { ActivePermissionProfile = "cached-profile" },
+            },
+        };
+
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            ThreadId = threadId,
+            EffectiveApprovalState = new EffectiveApprovalState { ActivePermissionProfile = "server-profile" },
+        });
+
+        Assert.AreEqual("Permission profile: server-profile", vm.EffectiveApprovalModeText);
+
+        vm.SelectedThread = new ThreadSummary
+        {
+            Id = "history-thread",
+            EffectiveApprovalState = new EffectiveApprovalState { ActivePermissionProfile = "cached-history-profile" },
+        };
+
+        Assert.AreEqual("Permission profile: cached-history-profile", vm.EffectiveApprovalModeText);
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_FullAccessRequiresConfirmationBeforePersistence()
     {
         var store = new MemorySettingsStore(new ExtensionSettings());
@@ -9070,8 +9102,32 @@ public sealed partial class ViewModelTests
             Text = terminalText,
         });
 
-        Assert.AreEqual(terminalText, failedRetryItem.Text);
+        Assert.AreEqual(
+            $"{terminalText}\r\n{LocalizedStrings.Get("Diagnostics.TurnError.RetryEnded")}",
+            failedRetryItem.Text);
         Assert.IsFalse(failedRetryItem.IsRetryingTurnError);
+
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.Error,
+            ThreadId = threadId,
+            TurnId = "retry-unknown-terminal",
+            WillRetry = true,
+            Text = "A retry is in progress.",
+        });
+        ChatItemViewModel unknownRetryItem = vm.Items.Single(item => item.ItemId == "turn-error-retry-unknown-terminal");
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnCompleted,
+            ThreadId = threadId,
+            TurnId = "retry-unknown-terminal",
+            CompletionStatus = TurnCompletionStatus.Failed,
+            Text = LocalizedStrings.Get("Diagnostics.TurnError.Unknown"),
+        });
+        Assert.IsFalse(unknownRetryItem.IsRetryingTurnError);
+        Assert.AreEqual(
+            $"{LocalizedStrings.Get("Diagnostics.TurnError.Unknown")}\r\n{LocalizedStrings.Get("Diagnostics.TurnError.RetryEnded")}",
+            unknownRetryItem.Text);
 
         await bridge.PublishConversationEventAsync(new ConversationEvent
         {
@@ -9090,7 +9146,9 @@ public sealed partial class ViewModelTests
         });
         ChatItemViewModel interrupted = vm.Items.Single(item => item.ItemId == "turn-error-interrupted");
         Assert.IsFalse(interrupted.IsRetryingTurnError);
-        Assert.AreEqual("Detailed failure.", interrupted.Text);
+        Assert.AreEqual(
+            $"Detailed failure.\r\n{LocalizedStrings.Get("Diagnostics.TurnError.RetryEnded")}",
+            interrupted.Text);
     }
 
     [TestMethod]
@@ -9251,6 +9309,36 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_ManagedStartupSuccessFinalizesThePendingConnection()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "codex-managed-startup-root");
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(new WorkerStatus
+            {
+                State = WorkerConnectionState.ManagedStartupSignInRequired,
+                RequiresManagedStartupSignIn = true,
+                CanStartManagedStartupSignIn = true,
+            }),
+            StartManagedStartupLoginHandler = (_, _) => Task.FromResult(new WorkerStatus
+            {
+                State = WorkerConnectionState.Ready,
+            }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+
+        Assert.IsFalse(await ConnectDirectlyAsync(vm, root));
+        Assert.AreEqual(WorkerConnectionState.ManagedStartupSignInRequired, vm.Status.State);
+
+        await RunCommandAsync(vm.ManagedStartupSignInCommand);
+
+        Assert.AreEqual(WorkerConnectionState.Ready, vm.Status.State);
+        Assert.AreEqual(root, typeof(ChatViewModel).GetField("workingDirectory", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(vm));
+        Assert.IsTrue(bridge.ModelListCallCount > 0, "The successful login must load the model catalog.");
+        Assert.IsTrue(bridge.ListThreadsCallCount > 0, "The successful login must reload conversation history.");
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_TurnCompleted_ForcesUsageRefreshWithinTtl()
     {
         DateTimeOffset now = new(2026, 8, 12, 1, 0, 30, TimeSpan.Zero);
@@ -9397,6 +9485,44 @@ public sealed partial class ViewModelTests
         await ready;
 
         Assert.AreEqual("30% remaining", vm.Usage.ToolbarText);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_UsagePushMergesByProviderLimitId()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            RateLimitsResult = new RateLimitsResult
+            {
+                IsSupported = true,
+                RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+                {
+                    ["codex"] = new() { LimitId = "codex", Primary = new() { UsedPercent = 10 } },
+                    ["azure"] = new() { LimitId = "azure", Primary = new() { UsedPercent = 40 } },
+                },
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        vm.Threads.Add(new ThreadSummary { Id = "thread-azure-usage", ModelProviderId = "azure" });
+        vm.SelectedThread = vm.Threads.Single();
+        await vm.RefreshUsageAsync(force: true);
+        Assert.AreEqual("60% remaining", vm.Usage.ToolbarText);
+
+        await bridge.PublishRateLimitsAsync(new RateLimitsResult
+        {
+            IsSupported = true,
+            RateLimits = new RateLimitInfo { LimitId = "codex", Primary = new() { UsedPercent = 90 } },
+        });
+        Assert.AreEqual("60% remaining", vm.Usage.ToolbarText, "A Codex push must not replace the Azure snapshot or display Codex limits.");
+
+        await bridge.PublishRateLimitsAsync(new RateLimitsResult
+        {
+            IsSupported = true,
+            RateLimits = new RateLimitInfo { LimitId = "azure", Primary = new() { UsedPercent = 70 } },
+        });
+        Assert.AreEqual("30% remaining", vm.Usage.ToolbarText, "A provider push must update only the matching snapshot.");
     }
 
     [TestMethod]
@@ -12498,6 +12624,12 @@ public sealed partial class ViewModelTests
 
         // When set, supplies the connect result (it may throw or wait).
         public Func<Task<WorkerStatus>>? ConnectHandler { get; set; }
+
+        public Func<ManagedStartupRequest, CancellationToken, Task<WorkerStatus>>? StartManagedStartupLoginHandler { get; set; }
+
+        public Task<WorkerStatus> StartManagedStartupLoginAsync(ManagedStartupRequest request, CancellationToken cancellationToken)
+            => StartManagedStartupLoginHandler?.Invoke(request, cancellationToken)
+                ?? Task.FromException<WorkerStatus>(new NotSupportedException("Managed startup sign-in is not configured in this fake."));
 
         public Task<WorkerStatus> ConnectAsync(string workingDirectory, bool experimentalApi, CancellationToken cancellationToken)
         {
