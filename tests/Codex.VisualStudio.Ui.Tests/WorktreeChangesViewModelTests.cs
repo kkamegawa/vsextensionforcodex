@@ -6,6 +6,37 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed partial class ViewModelTests
 {
     [TestMethod]
+    public async Task ChatViewModel_WorktreeChangesCommandsNotifyRemoteUiOnConnectionChanges()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        var commands = new[] { vm.ToggleWorktreeChangesCommand, vm.RefreshWorktreeChangesCommand };
+        var notified = new HashSet<AsyncCommand>();
+        foreach (var command in commands)
+        {
+            Assert.IsFalse(command.CanExecute);
+            command.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(AsyncCommand.CanExecute))
+                {
+                    notified.Add(command);
+                }
+            };
+        }
+
+        foreach (var state in new[] { WorkerConnectionState.Ready, WorkerConnectionState.Disconnected, WorkerConnectionState.Ready })
+        {
+            notified.Clear();
+            await bridge.PublishStateAsync(new WorkerStatus { State = state });
+            foreach (var command in commands)
+            {
+                Assert.IsTrue(notified.Contains(command), $"Missing CanExecute notification for {state}.");
+                Assert.AreEqual(state == WorkerConnectionState.Ready, command.CanExecute);
+            }
+        }
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_WorktreeChangesUsesSelectedThreadAndDisplaysItsDiff()
     {
         var bridge = new FakeWorkerBridge

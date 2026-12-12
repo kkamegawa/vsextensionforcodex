@@ -308,6 +308,12 @@ public sealed partial class ChatViewModel
 
     private void OnWorktreeChangesStatusChanged(WorkerConnectionState state, bool ownerChanged)
     {
+        if (worktreeChangesWasConnected != IsConnectedState(state))
+        {
+            toggleWorktreeChangesCommand?.RaiseCanExecuteChanged();
+            refreshWorktreeChangesCommand?.RaiseCanExecuteChanged();
+        }
+
         if (ownerChanged)
         {
             worktreeChangesWasConnected = false;
