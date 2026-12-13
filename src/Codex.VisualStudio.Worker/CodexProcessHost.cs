@@ -1011,6 +1011,9 @@ public sealed class CodexProcessHost : ICodexProcessHost
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            StandardInputEncoding = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8,
             WindowStyle = ProcessWindowStyle.Hidden,
         };
 
