@@ -26,6 +26,19 @@ public interface ICodexProcessHost : IAsyncDisposable
         WindowsSandboxBackendPreference sandboxBackend,
         CancellationToken cancellationToken);
 
+    Task<bool> PrepareManagedStartupAsync(
+        string codexPath,
+        string workingDirectory,
+        WindowsSandboxBackendPreference sandboxBackend,
+        CancellationToken cancellationToken)
+        => Task.FromResult(false);
+
+    Task CompleteManagedStartupLoginAsync(CancellationToken cancellationToken)
+        => Task.CompletedTask;
+
+    Task CancelManagedStartupLoginAsync(CancellationToken cancellationToken)
+        => Task.CompletedTask;
+
     Task StartRemoteAsync(RemoteConnectionRequest request, CancellationToken cancellationToken)
         => throw new NotSupportedException("This process host does not support remote connections.");
 
@@ -204,11 +217,14 @@ public sealed class CodexProcessHost : ICodexProcessHost
     private readonly EventDiagnosticsWriter? eventDiagnostics;
     private readonly BearerTokenFileReader tokenReader;
     private readonly RemoteStartupLimits limits;
+    private readonly Action<Uri> openAuthorizationUrl;
+    private readonly object managedStartupGate = new();
     private readonly SemaphoreSlim processLifecycleGate = new(1, 1);
     private readonly List<IDisposable> mcpEnvironmentSecretLeases = [];
     private Process? process;
     private Task? standardErrorReadTask;
     private int? processId;
+    private ManagedStartupOAuthSession? managedStartupSession;
     private bool isDisposed;
 
     // Owned per remote connection: the redaction lease for the token that authenticated it and,
@@ -223,13 +239,15 @@ public sealed class CodexProcessHost : ICodexProcessHost
         WorkerNetworking? networking = null,
         BearerTokenFileReader? tokenReader = null,
         RemoteStartupLimits? limits = null,
-        EventDiagnosticsWriter? eventDiagnostics = null)
+        EventDiagnosticsWriter? eventDiagnostics = null,
+        Action<Uri>? openAuthorizationUrl = null)
     {
         this.redactor = redactor;
         this.networking = networking;
         this.eventDiagnostics = eventDiagnostics;
         this.tokenReader = tokenReader ?? new BearerTokenFileReader();
         this.limits = limits ?? RemoteStartupLimits.Default;
+        this.openAuthorizationUrl = openAuthorizationUrl ?? OpenAuthorizationUrl;
     }
 
     public event EventHandler<string>? StandardErrorReceived;
@@ -332,6 +350,115 @@ public sealed class CodexProcessHost : ICodexProcessHost
         }
 
         eventDiagnostics?.Write("appserver/connection", "local_transport_started", "local");
+    }
+
+    internal static bool IsLegacyStartupVersion(string output)
+    {
+        const string prefix = "codex-cli ";
+        string text = output.Trim();
+        return text.StartsWith(prefix, StringComparison.Ordinal)
+            && CodexCliVersion.TryParse(text[prefix.Length..], out CodexCliVersion? version)
+            && version is { Major: 0, Minor: >= 170 and <= 173 };
+    }
+
+    private static async Task<bool> IsLegacyStartupCliAsync(string path, string workingDirectory, CancellationToken token)
+    {
+        ProcessStartInfo command = CreateCommandStartInfo(path, workingDirectory, ["--version"]);
+        BoundedProcessResult result = await BoundedProcessRunner.RunAsync(
+            command.FileName, command.ArgumentList.ToArray(), command.WorkingDirectory, TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+        return result.ExitCode == 0 && !result.TimedOut && IsLegacyStartupVersion(result.StandardOutput);
+    }
+
+    public async Task<bool> PrepareManagedStartupAsync(
+        string codexPath,
+        string workingDirectory,
+        WindowsSandboxBackendPreference sandboxBackend,
+        CancellationToken cancellationToken)
+    {
+        await processLifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfDisposed();
+            await StopCoreAsync(cancellationToken).ConfigureAwait(false);
+            string resolvedCodexPath = CodexExecutableResolver.Resolve(codexPath);
+            if (await IsLegacyStartupCliAsync(resolvedCodexPath, workingDirectory, cancellationToken).ConfigureAwait(false))
+            {
+                return false;
+            }
+
+            ProcessStartInfo startInfo = CreateCommandStartInfo(
+                resolvedCodexPath,
+                workingDirectory,
+                ["app-server", "--startup-oauth"],
+                sandboxBackend);
+            PopulateChildEnvironment(startInfo.Environment);
+            WorkerDiagnostics.Write("codex managed startup requirements check requested");
+            ManagedStartupOAuthSession? startupSession = await ManagedStartupOAuthSession.TryStartIfRequiredAsync(
+                startInfo,
+                redactor,
+                openAuthorizationUrl,
+                cancellationToken).ConfigureAwait(false);
+            lock (managedStartupGate)
+            {
+                managedStartupSession = startupSession;
+            }
+
+            return startupSession is not null;
+        }
+        finally
+        {
+            processLifecycleGate.Release();
+        }
+    }
+
+    public async Task CompleteManagedStartupLoginAsync(CancellationToken cancellationToken)
+    {
+        ManagedStartupOAuthSession session;
+        lock (managedStartupGate)
+        {
+            session = managedStartupSession
+                ?? throw new InvalidOperationException("No managed configuration sign-in is pending.");
+        }
+
+        try
+        {
+            await session.SignInAsync(cancellationToken).ConfigureAwait(false);
+            WorkerDiagnostics.Write("codex managed startup requirements validated after sign-in");
+        }
+        finally
+        {
+            lock (managedStartupGate)
+            {
+                if (ReferenceEquals(managedStartupSession, session))
+                {
+                    managedStartupSession = null;
+                }
+            }
+
+            await session.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task CancelManagedStartupLoginAsync(CancellationToken cancellationToken)
+    {
+        ManagedStartupOAuthSession? session;
+        lock (managedStartupGate)
+        {
+            session = managedStartupSession;
+            managedStartupSession = null;
+        }
+
+        if (session is not null)
+        {
+            try
+            {
+                await session.CancelAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     public async Task StartRemoteAsync(RemoteConnectionRequest request, CancellationToken cancellationToken)
@@ -489,6 +616,7 @@ public sealed class CodexProcessHost : ICodexProcessHost
 
     private async Task StopCoreAsync(CancellationToken cancellationToken)
     {
+        await DisposeManagedStartupSessionAsync().ConfigureAwait(false);
         if (Connection is not null)
         {
             eventDiagnostics?.Write("appserver/connection", "close_requested", "local");
@@ -861,8 +989,16 @@ public sealed class CodexProcessHost : ICodexProcessHost
         string resolvedCodexPath,
         string workingDirectory,
         WindowsSandboxBackendPreference sandboxBackend = WindowsSandboxBackendPreference.FollowCodexConfig)
+        => CreateCommandStartInfo(resolvedCodexPath, workingDirectory, ["app-server"], sandboxBackend);
+
+    internal static ProcessStartInfo CreateCommandStartInfo(
+        string resolvedCodexPath,
+        string workingDirectory,
+        IReadOnlyList<string> commandArguments,
+        WindowsSandboxBackendPreference sandboxBackend = WindowsSandboxBackendPreference.FollowCodexConfig)
     {
         IReadOnlyList<string> sandboxArguments = GetSandboxBackendArguments(sandboxBackend);
+        string[] arguments = commandArguments.Concat(sandboxArguments).ToArray();
         bool isCommandScript = IsCommandScript(resolvedCodexPath);
         string effectiveWorkingDirectory = Directory.Exists(workingDirectory)
             ? workingDirectory
@@ -884,8 +1020,7 @@ public sealed class CodexProcessHost : ICodexProcessHost
             startInfo.ArgumentList.Add("/d");
             startInfo.ArgumentList.Add("/s");
             startInfo.ArgumentList.Add("/c");
-            string overrides = sandboxArguments.Count == 0 ? string.Empty : " " + string.Join(' ', sandboxArguments);
-            startInfo.ArgumentList.Add($"\"\"{resolvedCodexPath}\" app-server{overrides}\"");
+            startInfo.ArgumentList.Add($"\"\"{resolvedCodexPath}\" {string.Join(' ', arguments)}\"");
 
             // For script launchers (cmd/bat), force cmd.exe to run without creating
             // a visible console window. codex.exe direct launch keeps inherited hidden
@@ -896,8 +1031,7 @@ public sealed class CodexProcessHost : ICodexProcessHost
         else
         {
             startInfo.FileName = resolvedCodexPath;
-            startInfo.ArgumentList.Add("app-server");
-            foreach (string argument in sandboxArguments)
+            foreach (string argument in arguments)
             {
                 startInfo.ArgumentList.Add(argument);
             }
@@ -936,6 +1070,30 @@ public sealed class CodexProcessHost : ICodexProcessHost
                 // Keep draining output even if an observer fails, so secrets remain protected.
             }
         }
+    }
+
+    private async Task DisposeManagedStartupSessionAsync()
+    {
+        ManagedStartupOAuthSession? session;
+        lock (managedStartupGate)
+        {
+            session = managedStartupSession;
+            managedStartupSession = null;
+        }
+
+        if (session is not null)
+        {
+            await session.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private static void OpenAuthorizationUrl(Uri uri)
+    {
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = uri.AbsoluteUri,
+            UseShellExecute = true,
+        });
     }
 
     private void OnExited(object? sender, EventArgs e)

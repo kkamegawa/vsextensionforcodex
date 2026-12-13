@@ -250,7 +250,10 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
             ? $"{message} The local backend selection was \"Require MXC\" (windows.sandbox=mxc). Review the sanitized CLI error and effective configuration or managed policy; this extension cannot identify which rule rejected the setting."
             : message;
 
-    private async Task<WorkerStatus> ConnectLocalCoreAsync(WorkerOptions options, CancellationToken cancellationToken)
+    private async Task<WorkerStatus> ConnectLocalCoreAsync(
+        WorkerOptions options,
+        CancellationToken cancellationToken,
+        bool startupRequirementsAlreadyChecked = false)
     {
         // A managed-policy rejection of the backend stops Codex while it loads its configuration,
         // so only failures before initialize completes can be caused by the backend override.
@@ -259,6 +262,20 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         {
             WorkerDiagnostics.Write("worker starting codex app-server");
             AttachProcessObservers(SnapshotTarget());
+            if (!startupRequirementsAlreadyChecked
+                && await processHost.PrepareManagedStartupAsync(
+                    options.CodexPath,
+                    options.WorkingDirectory,
+                    options.WindowsSandboxBackend,
+                    cancellationToken).ConfigureAwait(false))
+            {
+                WorkerDiagnostics.Write("worker waiting for managed configuration sign-in");
+                return await SetStatusAsync(
+                    WorkerConnectionState.ManagedStartupSignInRequired,
+                    LocalizedStrings.Get("ManagedStartup.SignInRequired"),
+                    cancellationToken).ConfigureAwait(false);
+            }
+
             await processHost.StartAsync(options.CodexPath, options.WorkingDirectory, options.WindowsSandboxBackend, cancellationToken).ConfigureAwait(false);
             BeginSessionOwnerPartition(options, processHost.CredentialFingerprint);
             WorkerDiagnostics.Write("worker initializing codex app-server");
@@ -322,6 +339,266 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
                 cancellationToken,
                 ClassifyRecoveryFailure(ex)).ConfigureAwait(false);
         }
+    }
+
+    public async Task<WorkerStatus> StartManagedStartupLoginAsync(
+        ManagedStartupRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        WorkerOptions boundOptions;
+        ConnectionTargetSnapshot targetSnapshot;
+        Task loginTask;
+        await connectionTransitionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            boundOptions = ValidateManagedStartupRequest(
+                request,
+                WorkerConnectionState.ManagedStartupSignInRequired);
+            targetSnapshot = SnapshotTarget();
+            await SetStatusAsync(
+                WorkerConnectionState.ManagedStartupSigningIn,
+                LocalizedStrings.Get("ManagedStartup.SigningIn"),
+                cancellationToken).ConfigureAwait(false);
+            // Capture and begin the current host's operation under the transition gate. A
+            // concurrent reconnect cannot replace the pending helper between owner validation
+            // and dispatch, while the browser wait itself runs without holding this gate.
+            loginTask = processHost.CompleteManagedStartupLoginAsync(cancellationToken);
+        }
+        finally
+        {
+            ReleaseTransitionGate();
+        }
+
+        try
+        {
+            await loginTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+                {
+                    await SetStatusAsync(
+                        WorkerConnectionState.Degraded,
+                        LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
+                        CancellationToken.None,
+                        WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseTransitionGate();
+            }
+
+            // CompleteManagedStartupLoginAsync owns and disposes the exact helper it captured.
+            // Do not cancel through the host again here: a reconnect may already have installed
+            // a different helper while this request was unwinding.
+            throw;
+        }
+        catch (ManagedStartupSignInCanceledException)
+        {
+            await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+                {
+                    return await SetStatusAsync(
+                        WorkerConnectionState.Degraded,
+                        LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
+                        CancellationToken.None,
+                        WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseTransitionGate();
+            }
+
+            return CloneStatus();
+        }
+        catch (Exception exception)
+        {
+            WorkerDiagnostics.Write("managed configuration sign-in failed", exception);
+            await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+                {
+                    return await SetStatusAsync(
+                        WorkerConnectionState.Degraded,
+                        redactor.Redact(exception.Message),
+                        CancellationToken.None,
+                        exception is TimeoutException ? WorkerRecoveryFailureKind.Cancelled : WorkerRecoveryFailureKind.Unknown).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseTransitionGate();
+            }
+
+            return CloneStatus();
+        }
+
+        try
+        {
+            await connectionTransitionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                if (IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+                {
+                    await SetStatusAsync(
+                        WorkerConnectionState.Degraded,
+                        LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
+                        CancellationToken.None,
+                        WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseTransitionGate();
+            }
+
+            throw;
+        }
+
+        try
+        {
+            if (!IsManagedStartupRequestCurrent(request, targetSnapshot, WorkerConnectionState.ManagedStartupSigningIn))
+            {
+                return CloneStatus();
+            }
+
+            return await ConnectLocalCoreAsync(
+                boundOptions,
+                cancellationToken,
+                startupRequirementsAlreadyChecked: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseTransitionGate();
+        }
+    }
+
+    public async Task<WorkerStatus> CancelManagedStartupLoginAsync(
+        ManagedStartupRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        WorkerConnectionState expectedState;
+        ConnectionTargetSnapshot targetSnapshot;
+        Task cancelTask;
+        await connectionTransitionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            expectedState = status.State;
+            if (expectedState is not (WorkerConnectionState.ManagedStartupSignInRequired or WorkerConnectionState.ManagedStartupSigningIn))
+            {
+                throw Rejected(ConnectionOperationRejectionReason.StaleGeneration);
+            }
+
+            _ = ValidateManagedStartupRequest(request, expectedState);
+            targetSnapshot = SnapshotTarget();
+            // Capture the current helper while transitions are blocked; do not wait on its
+            // shutdown here because StartManagedStartupLoginAsync must be allowed to unwind.
+            cancelTask = processHost.CancelManagedStartupLoginAsync(cancellationToken);
+        }
+        finally
+        {
+            ReleaseTransitionGate();
+        }
+
+        try
+        {
+            await cancelTask.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                if (IsManagedStartupRequestCurrent(request, targetSnapshot, expectedState))
+                {
+                    await SetStatusAsync(
+                        WorkerConnectionState.Degraded,
+                        LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
+                        CancellationToken.None,
+                        WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                ReleaseTransitionGate();
+            }
+
+            throw;
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            WorkerDiagnostics.Write("managed configuration sign-in cancellation failed", exception);
+        }
+
+        await connectionTransitionGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            if (!IsManagedStartupRequestCurrent(request, targetSnapshot, expectedState))
+            {
+                return CloneStatus();
+            }
+
+            return await SetStatusAsync(
+                WorkerConnectionState.Degraded,
+                LocalizedStrings.Get("ManagedStartup.SignInCanceled"),
+                CancellationToken.None,
+                WorkerRecoveryFailureKind.Cancelled).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseTransitionGate();
+        }
+    }
+
+    private WorkerOptions ValidateManagedStartupRequest(
+        ManagedStartupRequest request,
+        WorkerConnectionState expectedState)
+    {
+        WorkerOptions? bound = options;
+        ConnectionTargetSnapshot snapshot = SnapshotTarget();
+        if (bound is null
+            || !string.IsNullOrWhiteSpace(bound.RemoteEndpoint)
+            || snapshot.Kind != ConnectionTargetKind.Local
+            || request.ConnectionGeneration != snapshot.Generation
+            || request.OwnerGeneration != snapshot.OwnerGeneration
+            || string.IsNullOrWhiteSpace(request.StatePartitionFingerprint)
+            || !string.Equals(request.StatePartitionFingerprint, snapshot.StatePartitionFingerprint, StringComparison.Ordinal)
+            || status.State != expectedState)
+        {
+            throw Rejected(ConnectionOperationRejectionReason.StaleGeneration);
+        }
+
+        return bound;
+    }
+
+    private bool IsManagedStartupRequestCurrent(
+        ManagedStartupRequest request,
+        ConnectionTargetSnapshot expectedTarget,
+        WorkerConnectionState expectedState)
+    {
+        ConnectionTargetSnapshot current = SnapshotTarget();
+        return current.Kind == ConnectionTargetKind.Local
+            && current.Generation == expectedTarget.Generation
+            && current.OwnerGeneration == expectedTarget.OwnerGeneration
+            && string.Equals(current.StatePartitionFingerprint, expectedTarget.StatePartitionFingerprint, StringComparison.Ordinal)
+            && request.ConnectionGeneration == current.Generation
+            && request.OwnerGeneration == current.OwnerGeneration
+            && string.Equals(request.StatePartitionFingerprint, current.StatePartitionFingerprint, StringComparison.Ordinal)
+            && status.State == expectedState;
     }
 
     // One monotonic budget covers token read, handshake, initialize, and the startup account
@@ -1890,6 +2167,16 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     public Task<WritePresetResult> WritePresetAsync(WritePresetRequest request, CancellationToken cancellationToken)
         => ExecuteOwnerScopedAsync(request, () => session.WritePresetAsync(request, cancellationToken), cancellationToken);
 
+    public Task<ReasoningSummarySettingResult> ReadReasoningSummaryAsync(
+        ReadReasoningSummaryRequest request,
+        CancellationToken cancellationToken)
+        => ExecuteOwnerScopedAsync(request, () => session.ReadReasoningSummaryAsync(cancellationToken), cancellationToken);
+
+    public Task<ReasoningSummarySettingResult> SetReasoningSummaryAsync(
+        SetReasoningSummaryRequest request,
+        CancellationToken cancellationToken)
+        => ExecuteOwnerScopedAsync(request, () => session.SetReasoningSummaryAsync(request.Mode, cancellationToken), cancellationToken);
+
     public Task<RateLimitsResult> GetRateLimitsAsync(GetRateLimitsRequest request, CancellationToken cancellationToken)
         => ExecuteOwnerScopedAsync(request, () => session.GetRateLimitsAsync(cancellationToken), cancellationToken);
 
@@ -2038,6 +2325,8 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
                 State = state,
                 Message = message,
                 ThreadId = session.ActiveThreadId,
+                ModelProviderId = session.ActiveModelProviderId,
+                ModelProviderName = session.ActiveModelProviderName,
                 TurnId = session.ActiveTurnId,
                 ProcessId = targetSnapshot.Kind == ConnectionTargetKind.Local ? processHost.ProcessId : null,
                 CodexVersion = ShouldIncludeCodexVersion(state) ? session.CodexVersion : null,
@@ -2050,6 +2339,9 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
                 Target = targetSnapshot,
                 RecoveryFailureKind = recoveryFailureKind,
                 GatewayOAuthRequired = session.GatewayOAuthRequired,
+                RequiresManagedStartupSignIn = state is WorkerConnectionState.ManagedStartupSignInRequired or WorkerConnectionState.ManagedStartupSigningIn,
+                IsManagedStartupSignInInProgress = state == WorkerConnectionState.ManagedStartupSigningIn,
+                CanStartManagedStartupSignIn = state == WorkerConnectionState.ManagedStartupSignInRequired,
             };
         }
         if (clientRpc is not null)
@@ -2664,6 +2956,8 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     private void UpdateSessionIds()
     {
         status.ThreadId = session.ActiveThreadId;
+        status.ModelProviderId = session.ActiveModelProviderId;
+        status.ModelProviderName = session.ActiveModelProviderName;
         status.TurnId = session.ActiveTurnId;
         status.ProcessId = OwnedProcessId();
         status.CodexVersion = ShouldIncludeCodexVersion(status.State) ? session.CodexVersion : null;
@@ -2685,6 +2979,8 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         State = status.State,
         Message = status.Message,
         ThreadId = status.ThreadId,
+        ModelProviderId = status.ModelProviderId,
+        ModelProviderName = status.ModelProviderName,
         TurnId = status.TurnId,
         ProcessId = status.ProcessId,
         CodexVersion = status.CodexVersion,
@@ -2697,6 +2993,9 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         Target = status.Target?.Clone(),
         RecoveryFailureKind = status.RecoveryFailureKind,
         GatewayOAuthRequired = status.GatewayOAuthRequired,
+        RequiresManagedStartupSignIn = status.RequiresManagedStartupSignIn,
+        IsManagedStartupSignInInProgress = status.IsManagedStartupSignInInProgress,
+        CanStartManagedStartupSignIn = status.CanStartManagedStartupSignIn,
     };
 
     private static WorkerRecoveryFailureKind ClassifyRecoveryFailure(Exception exception)

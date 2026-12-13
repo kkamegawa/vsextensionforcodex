@@ -11,6 +11,16 @@ public sealed partial class SafeMarkdownService
     private readonly MarkdownPipeline pipeline = new MarkdownPipelineBuilder()
         .DisableHtml()
         .Build();
+    private readonly Func<MarkdownActionDescriptor, MarkdownActionViewModel>? createAction;
+
+    public SafeMarkdownService()
+    {
+    }
+
+    internal SafeMarkdownService(Func<MarkdownActionDescriptor, MarkdownActionViewModel> createAction)
+    {
+        this.createAction = createAction ?? throw new ArgumentNullException(nameof(createAction));
+    }
 
     public string ToSafeText(string value)
     {
@@ -60,21 +70,17 @@ public sealed partial class SafeMarkdownService
         return ControlCharacters().Replace(withoutAnsi, string.Empty);
     }
 
-    private static void AppendBlock(Block block, List<ChatBlockViewModel> blocks, int listDepth, StringBuilder safeTextBuilder)
+    private void AppendBlock(Block block, List<ChatBlockViewModel> blocks, int listDepth, StringBuilder safeTextBuilder)
     {
         switch (block)
         {
             case HeadingBlock heading:
-                AddTextBlock(blocks, ChatBlockViewModel.Heading(
-                    NormalizeText(StripHtmlTags(ExtractInlineText(heading.Inline))),
-                    heading.Level),
-                    safeTextBuilder);
+                AddInlineTextBlock(blocks, heading.Inline, text => ChatBlockViewModel.Heading(text, heading.Level), safeTextBuilder);
                 break;
             case ParagraphBlock paragraph:
-                AddTextBlock(blocks, listDepth > 0
-                    ? ChatBlockViewModel.ListItem(NormalizeText(StripHtmlTags(ExtractInlineText(paragraph.Inline))), "•", listDepth)
-                    : ChatBlockViewModel.Paragraph(NormalizeText(StripHtmlTags(ExtractInlineText(paragraph.Inline)))),
-                    safeTextBuilder);
+                AddInlineTextBlock(blocks, paragraph.Inline, text => listDepth > 0
+                    ? ChatBlockViewModel.ListItem(text, "•", listDepth)
+                    : ChatBlockViewModel.Paragraph(text), safeTextBuilder);
                 break;
             case FencedCodeBlock fenced:
                 AddCodeBlock(blocks, GetCodeText(fenced), fenced.Info, safeTextBuilder);
@@ -98,7 +104,7 @@ public sealed partial class SafeMarkdownService
         }
     }
 
-    private static void AppendList(ListBlock list, List<ChatBlockViewModel> blocks, int listDepth, StringBuilder safeTextBuilder)
+    private void AppendList(ListBlock list, List<ChatBlockViewModel> blocks, int listDepth, StringBuilder safeTextBuilder)
     {
         foreach (Block item in list)
         {
@@ -116,10 +122,10 @@ public sealed partial class SafeMarkdownService
                 {
                     if (child is ParagraphBlock paragraph)
                     {
-                        AddTextBlock(blocks, ChatBlockViewModel.ListItem(
-                            NormalizeText(StripHtmlTags(ExtractInlineText(paragraph.Inline))),
-                            isFirstParagraph ? marker : string.Empty,
-                            listDepth),
+                        AddInlineTextBlock(
+                            blocks,
+                            paragraph.Inline,
+                            text => ChatBlockViewModel.ListItem(text, isFirstParagraph ? marker : string.Empty, listDepth),
                             safeTextBuilder);
                         isFirstParagraph = false;
                     }
@@ -136,13 +142,36 @@ public sealed partial class SafeMarkdownService
         }
     }
 
-    private static void AddTextBlock(List<ChatBlockViewModel> blocks, ChatBlockViewModel block, StringBuilder safeTextBuilder)
+    private void AddInlineTextBlock(
+        List<ChatBlockViewModel> blocks,
+        ContainerInline? inline,
+        Func<string, ChatBlockViewModel> createBlock,
+        StringBuilder safeTextBuilder)
     {
-        if (!string.IsNullOrWhiteSpace(block.Text))
+        var visibleText = new StringBuilder();
+        var citationText = new StringBuilder();
+        var linkActions = new List<MarkdownActionDescriptor>();
+        AppendInlineText(inline?.FirstChild, visibleText, citationText, linkActions);
+        string normalizedText = NormalizeText(StripHtmlTags(visibleText.ToString()));
+        if (string.IsNullOrWhiteSpace(normalizedText))
         {
-            blocks.Add(block);
-            AppendSafeTextSegment(safeTextBuilder, block.Text);
+            return;
         }
+
+        ChatBlockViewModel block = createBlock(normalizedText);
+        foreach (MarkdownActionDescriptor action in linkActions
+                     .Concat(MarkdownNavigationParser.FindFileCitations(citationText.ToString()))
+                     .DistinctBy(static action => (action.Kind, action.Target, action.StartLine, action.EndLine))
+                     .Take(10))
+        {
+            if (createAction is not null)
+            {
+                block.Actions.Add(createAction(action));
+            }
+        }
+
+        blocks.Add(block);
+        AppendSafeTextSegment(safeTextBuilder, block.Text);
     }
 
     private static void AddCodeBlock(List<ChatBlockViewModel> blocks, string code, string? language, StringBuilder safeTextBuilder)
@@ -178,18 +207,6 @@ public sealed partial class SafeMarkdownService
     private static string NormalizeLineEndings(string value)
         => value.Replace("\r\n", "\n").Replace('\r', '\n');
 
-    private static string ExtractInlineText(ContainerInline? inline)
-    {
-        if (inline is null)
-        {
-            return string.Empty;
-        }
-
-        var builder = new StringBuilder();
-        AppendInlineText(inline.FirstChild, builder);
-        return builder.ToString();
-    }
-
     private static void AppendSafeTextSegment(StringBuilder builder, string segment)
     {
         if (builder.Length > 0)
@@ -206,8 +223,66 @@ public sealed partial class SafeMarkdownService
     private static string StripHtmlTags(string value)
         => HtmlTag().Replace(value, string.Empty);
 
-    private static void AppendInlineText(Inline? inline, StringBuilder builder)
+    private static void AppendInlineText(
+        Inline? inline,
+        StringBuilder builder,
+        StringBuilder citationText,
+        List<MarkdownActionDescriptor> actions,
+        bool allowPlainCitations = true)
     {
+        for (Inline? current = inline; current is not null; current = current.NextSibling)
+        {
+            switch (current)
+            {
+                case LiteralInline literal:
+                    builder.Append(literal.Content);
+                    if (allowPlainCitations)
+                    {
+                        citationText.Append(literal.Content);
+                    }
+                    break;
+                case CodeInline code:
+                    builder.Append(code.Content);
+                    if (allowPlainCitations)
+                    {
+                        // Inline code is visible text, but it must not join adjacent plain
+                        // text into a file citation.
+                        citationText.Append(' ');
+                    }
+                    break;
+                case LineBreakInline lineBreak:
+                    builder.Append(lineBreak.IsHard ? '\n' : ' ');
+                    if (allowPlainCitations)
+                    {
+                        citationText.Append(lineBreak.IsHard ? '\n' : ' ');
+                    }
+                    break;
+                case LinkInline link:
+                    if (!link.IsImage
+                        && MarkdownNavigationParser.TryParseLink(link.Url, GetInlinePlainText(link.FirstChild), out MarkdownActionDescriptor action))
+                    {
+                        actions.Add(action);
+                    }
+                    if (allowPlainCitations)
+                    {
+                        citationText.Append(' ');
+                    }
+                    AppendInlineText(link.FirstChild, builder, citationText, actions, allowPlainCitations: false);
+                    if (allowPlainCitations)
+                    {
+                        citationText.Append(' ');
+                    }
+                    break;
+                case ContainerInline container:
+                    AppendInlineText(container.FirstChild, builder, citationText, actions, allowPlainCitations);
+                    break;
+            }
+        }
+    }
+
+    private static string GetInlinePlainText(Inline? inline)
+    {
+        var builder = new StringBuilder();
         for (Inline? current = inline; current is not null; current = current.NextSibling)
         {
             switch (current)
@@ -221,14 +296,13 @@ public sealed partial class SafeMarkdownService
                 case LineBreakInline lineBreak:
                     builder.Append(lineBreak.IsHard ? '\n' : ' ');
                     break;
-                case LinkInline link:
-                    AppendInlineText(link.FirstChild, builder);
-                    break;
                 case ContainerInline container:
-                    AppendInlineText(container.FirstChild, builder);
+                    builder.Append(GetInlinePlainText(container.FirstChild));
                     break;
             }
         }
+
+        return builder.ToString();
     }
 
     [GeneratedRegex(@"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]", RegexOptions.CultureInvariant)]

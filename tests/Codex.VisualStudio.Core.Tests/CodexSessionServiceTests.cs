@@ -9,6 +9,16 @@ namespace Codex.VisualStudio.Core.Tests;
 [TestClass]
 public sealed partial class CodexSessionServiceTests
 {
+    [TestMethod]
+    [DataRow("codex-cli 0.170.2", true)]
+    [DataRow("codex-cli 0.173.0", true)]
+    [DataRow("codex-cli 0.174.0", false)]
+    [DataRow("unknown", false)]
+    public void LegacyStartupDetectionUsesKnownCliVersions(string output, bool expected)
+    {
+        Assert.AreEqual(expected, CodexProcessHost.IsLegacyStartupVersion(output));
+    }
+
     private static readonly JsonSerializerOptions WireJsonOptions = new(JsonSerializerDefaults.Web)
     {
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
@@ -190,8 +200,8 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
-    [DataRow("Codex Desktop/0.169.0 (Windows 10.0.26200; x86_64) xterm-256color (Codex Desktop; 1.0.0)")]
-    [DataRow("codex_vscode/0.169.0 (Windows 10.0.26200; x86_64) vscode/1.99.0")]
+    [DataRow("Codex Desktop/0.174.0 (Windows 10.0.26200; x86_64) xterm-256color (Codex Desktop; 1.0.0)")]
+    [DataRow("codex_vscode/0.174.0 (Windows 10.0.26200; x86_64) vscode/1.99.0")]
     public async Task InitializeReadsVersionWhenTheOriginatorContainsSpaces(string userAgent)
     {
         var connection = new RecordingConnection
@@ -204,8 +214,8 @@ public sealed partial class CodexSessionServiceTests
 
         await service.InitializeAsync(connection, Options(), CancellationToken.None);
 
-        Assert.AreEqual("0.169.0", service.CodexVersion);
-        Assert.AreEqual(CodexFeatureTier.Baseline, service.FeatureTier);
+        Assert.AreEqual("0.174.0", service.CodexVersion);
+        Assert.AreEqual(CodexFeatureTier.Tier174, service.FeatureTier);
     }
 
     [TestMethod]
@@ -297,18 +307,21 @@ public sealed partial class CodexSessionServiceTests
     [DataRow("0.168.0+build.7", CodexFeatureTier.Unsupported, false)]
     [DataRow("0.168.9", CodexFeatureTier.Unsupported, false)]
     [DataRow("0.169.0-alpha.1", CodexFeatureTier.Unsupported, false)]
-    [DataRow("0.169.0+build.7", CodexFeatureTier.Baseline, false)]
-    [DataRow("0.169.0", CodexFeatureTier.Baseline, false)]
-    [DataRow("0.169.1", CodexFeatureTier.Baseline, false)]
-    [DataRow("0.170.0-alpha.1", CodexFeatureTier.Baseline, false)]
+    [DataRow("0.169.0+build.7", CodexFeatureTier.Unsupported, false)]
+    [DataRow("0.169.0", CodexFeatureTier.Unsupported, false)]
+    [DataRow("0.169.1", CodexFeatureTier.Unsupported, false)]
+    [DataRow("0.170.0-alpha.1", CodexFeatureTier.Unsupported, false)]
     [DataRow("0.170.0+build.7", CodexFeatureTier.Tier170, false)]
     [DataRow("0.170.0", CodexFeatureTier.Tier170, false)]
     [DataRow("0.170.1", CodexFeatureTier.Tier170, false)]
-    [DataRow("0.171.0-alpha.1", CodexFeatureTier.Tier170, false)]
+    [DataRow("0.171.0-alpha.1", CodexFeatureTier.Unsupported, false)]
     [DataRow("0.171.0+build.7", CodexFeatureTier.Tier171, false)]
     [DataRow("0.171.0", CodexFeatureTier.Tier171, false)]
-    [DataRow("0.171.1", CodexFeatureTier.Tier171, true)]
-    [DataRow("0.172.0", CodexFeatureTier.Tier171, true)]
+    [DataRow("0.171.1", CodexFeatureTier.Tier171, false)]
+    [DataRow("0.172.0", CodexFeatureTier.Tier172, false)]
+    [DataRow("0.173.0", CodexFeatureTier.Tier173, false)]
+    [DataRow("0.174.0", CodexFeatureTier.Tier174, false)]
+    [DataRow("0.174.1", CodexFeatureTier.Tier174, true)]
     public async Task InitializeAssignsTheFeatureTierOrRejectsTheServer(string version, CodexFeatureTier expected, bool newer)
     {
         var connection = new RecordingConnection
@@ -645,13 +658,13 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
-    public async Task BaselineHistoryKeepsLegacyModeratedAnswerVisible()
+    public async Task SupportedHistoryHidesLegacyModeratedAnswer()
     {
         var connection = new RecordingConnection
         {
             Handler = (method, _) => method switch
             {
-                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex/0.169.0 (Windows; x64)" }),
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex/0.174.0 (Windows; x64)" }),
                 "thread/items/list" => JsonSerializer.SerializeToElement(new
                 {
                     data = new[]
@@ -683,9 +696,10 @@ public sealed partial class CodexSessionServiceTests
         ThreadItemsPage page = await service.ListThreadItemsAsync("thread-1", "turn-1", null, 50, CancellationToken.None);
         ThreadHistoryItem historyItem = page.Items.Single();
 
-        Assert.AreEqual(CodexFeatureTier.Baseline, service.FeatureTier);
-        Assert.IsNull(historyItem.AgentMessageDisplayDecision);
-        Assert.AreEqual("legacy visible answer", historyItem.Text);
+        Assert.AreEqual(CodexFeatureTier.Tier174, service.FeatureTier);
+        Assert.AreEqual(AgentMessageDisplayMode.Hide, historyItem.AgentMessageDisplayDecision?.Mode);
+        StringAssert.Contains(historyItem.Text!, "https://findahelpline.com");
+        Assert.AreEqual(0, historyItem.Parts.Count);
     }
 
     [TestMethod]
@@ -1219,6 +1233,50 @@ public sealed partial class CodexSessionServiceTests
 
         CollectionAssert.AreEqual(ExpectedModels, result.Models.Select(model => model.Id).ToArray());
         Assert.IsNull(result.DefaultModel);
+    }
+
+    [TestMethod]
+    public async Task ListModelsToleratesUnusedDaybreakAndFutureModelMetadata()
+    {
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) => method == "model/list"
+                ? JsonSerializer.SerializeToElement(new
+                {
+                    data = new[]
+                    {
+                        new
+                        {
+                            model = "gpt-future",
+                            displayName = "Future Model",
+                            description = "Provider supplied model.",
+                            isDefault = true,
+                            hidden = false,
+                            defaultReasoningEffort = "high",
+                            supportedReasoningEfforts = new[] { new { reasoningEffort = "high", description = "Deep" } },
+                            availableAccessPrograms = new
+                            {
+                                cyber = new[] { "daybreakBlue" },
+                                daybreakAvailability = "future-enrollment-state",
+                            },
+                            inputModalities = new[] { "text", "audio" },
+                            multiAgentVersion = new { version = "future-runtime", unknownField = true },
+                            serviceTiers = new[] { new { id = "priority", name = "Priority", description = "Fast" } },
+                        },
+                    },
+                    nextCursor = (string?)null,
+                })
+                : JsonSerializer.SerializeToElement(new { }),
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        ListModelsResult result = await service.ListModelsAsync(CancellationToken.None);
+
+        Assert.AreEqual("gpt-future", result.DefaultModel);
+        Assert.AreEqual("Future Model", result.Models.Single().DisplayName);
+        Assert.AreEqual("high", result.Models.Single().DefaultReasoningEffort);
+        Assert.AreEqual("priority", result.Models.Single().ServiceTiers.Single().Id);
     }
 
     [TestMethod]
@@ -4937,6 +4995,23 @@ public sealed partial class CodexSessionServiceTests
             connection.Requests.Single(item => item.Method == method).Parameters,
             WireJsonOptions);
 
+    private static bool ContainsJsonString(JsonElement element, string expected)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.String:
+                return element.GetString()?.Contains(expected, StringComparison.OrdinalIgnoreCase) == true;
+            case JsonValueKind.Object:
+                return element.EnumerateObject().Any(property =>
+                    property.Name.Contains(expected, StringComparison.OrdinalIgnoreCase)
+                    || ContainsJsonString(property.Value, expected));
+            case JsonValueKind.Array:
+                return element.EnumerateArray().Any(item => ContainsJsonString(item, expected));
+            default:
+                return false;
+        }
+    }
+
     [TestMethod]
     public async Task UnknownServerRequestWithQuestionsIsRejectedWithoutUserInputRouting()
     {
@@ -5984,6 +6059,33 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    [DataRow("completed", TurnCompletionStatus.Completed)]
+    [DataRow("interrupted", TurnCompletionStatus.Interrupted)]
+    [DataRow("failed", TurnCompletionStatus.Failed)]
+    [DataRow("futureStatus", TurnCompletionStatus.Unknown)]
+    [DataRow(null, TurnCompletionStatus.Unknown)]
+    public async Task TurnCompletedProjectsOnlyKnownCompletionStatuses(string? status, TurnCompletionStatus expected)
+    {
+        var connection = new RecordingConnection();
+        await using var service = CreateService();
+        var events = new List<ConversationEvent>();
+        service.ConversationEventReceived += (value, _) =>
+        {
+            events.Add(value);
+            return Task.CompletedTask;
+        };
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        events.Clear();
+
+        await connection.EmitNotificationAsync(
+            "turn/completed",
+            new { threadId = "thread-1", turn = new { id = "turn-1", status } });
+
+        ConversationEvent completed = events.Single(item => item.Kind == ConversationEventKind.TurnCompleted);
+        Assert.AreEqual(expected, completed.CompletionStatus);
+    }
+
+    [TestMethod]
     public async Task TurnStartedForNewThreadBeforeStartResponseIsNotSuppressed()
     {
         var secondRequestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -6234,6 +6336,58 @@ public sealed partial class CodexSessionServiceTests
         finally
         {
             Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task RemoteModeStartAndResumeKeepUnusedExperimentalPathsServerNative()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), "codex-resume-map-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workspace);
+        try
+        {
+            var connection = new RecordingConnection
+            {
+                Handler = (method, _) => method switch
+                {
+                    "thread/start" or "thread/resume" => JsonSerializer.SerializeToElement(new
+                    {
+                        sandbox = new { type = "workspaceWrite", writableRoots = new[] { "/srv/workspace/shared" } },
+                        runtimeWorkspaceRoots = new[] { "/srv/workspace", "/srv/workspace/shared" },
+                        thread = new
+                        {
+                            id = "thread-1",
+                            cwd = "/srv/workspace",
+                            daybreakEnabled = true,
+                            daybreakProgramPropagationEnrolled = true,
+                        },
+                    }),
+                    _ => JsonSerializer.SerializeToElement(new { }),
+                },
+            };
+            await using var service = CreateService();
+            WorkerOptions options = Options(workspace, experimentalApi: true);
+            options.LocalRoot = workspace;
+            options.ServerRoot = "/srv/workspace";
+            await service.InitializeAsync(connection, options, CancellationToken.None);
+
+            ThreadSummary started = await service.StartThreadAsync(CancellationToken.None);
+            ThreadSummary resumed = await service.ResumeThreadAsync("thread-1", CancellationToken.None);
+
+            string localWorkspace = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
+            Assert.AreEqual(localWorkspace, Path.TrimEndingDirectorySeparator(Path.GetFullPath(started.Cwd!)));
+            Assert.AreEqual(localWorkspace, Path.TrimEndingDirectorySeparator(Path.GetFullPath(resumed.Cwd!)));
+            JsonElement startParameters = ParametersFor(connection, "thread/start");
+            Assert.AreEqual("/srv/workspace", startParameters.GetProperty("cwd").GetString());
+            Assert.IsFalse(ContainsJsonString(startParameters, localWorkspace));
+            JsonElement resumeParameters = ParametersFor(connection, "thread/resume");
+            Assert.AreEqual("thread-1", resumeParameters.GetProperty("threadId").GetString());
+            Assert.IsTrue(resumeParameters.GetProperty("excludeTurns").GetBoolean());
+            Assert.IsFalse(ContainsJsonString(resumeParameters, localWorkspace));
+        }
+        finally
+        {
+            Directory.Delete(workspace, recursive: true);
         }
     }
 

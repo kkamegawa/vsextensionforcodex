@@ -62,7 +62,7 @@ public sealed class ArtifactFileActions : IArtifactFileActions
         return Task.CompletedTask;
     }
 
-    private static string ValidateResultPath(ArtifactActionResult result, LocalPath currentLocalRoot)
+    internal static string ValidateResultPath(ArtifactActionResult result, LocalPath currentLocalRoot)
     {
         ArgumentNullException.ThrowIfNull(result);
         ArgumentNullException.ThrowIfNull(currentLocalRoot);

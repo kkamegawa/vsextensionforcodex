@@ -15,13 +15,13 @@
 
 ## Current Codex CLI contract
 
-The extension requires Codex CLI 0.169.0 or later. Version 0.171.0 is the recommended
-target. The pinned regression versions are 0.169.1 and 0.170.0. These values are
-maintained in `app-server-contract.json` and drive the schema-generation and build
-workflows. Generated stable and experimental schema caches are stored under
-`schemas/<version>/<surface>/` and are excluded from source control. CI verifies the
-used method surface for each baseline and the target, then compares each baseline
-surface with the target.
+The formal minimum is Codex CLI 0.171.0; stable 0.170.x is accepted in compatibility mode
+unless a required operation is demonstrably incompatible. The recommended target is
+0.174.0, with regression pins 0.171.0, 0.172.0, and 0.173.0. These values are maintained
+in `app-server-contract.json` and drive schema generation and build workflows. Generated
+stable and experimental schema caches are stored under `schemas/<version>/<surface>/`
+and are excluded from source control. CI verifies the used method surface for every
+contract version and compares each regression surface with the target.
 
 > The implementation notes that follow are historical snapshots unless a later dated update says otherwise. Some describe superseded runtime or packaging details; the current baseline is defined by Runtime Boundaries above and the latest dated update at the end.
 

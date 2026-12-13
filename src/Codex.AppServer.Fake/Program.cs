@@ -15,7 +15,7 @@ string scenario = Environment.GetEnvironmentVariable("CODEX_FAKE_SCENARIO") ?? s
 var attachedThreadParents = new Dictionary<string, string>(StringComparer.Ordinal);
 var ephemeralThreads = new HashSet<string>(StringComparer.Ordinal);
 string selectedWorkspaceAccountId = "fake-personal-workspace";
-string defaultModelProviderId = "fake";
+string defaultModelProviderId = IsScenario("Issue362Bedrock") ? "bedrock" : "fake";
 bool workspaceLoginPending = false;
 int workspaceSwitchCount = 0;
 var savedAttachments = new List<Dictionary<string, object?>>();
@@ -26,6 +26,9 @@ var providerRequests = new List<object>();
 var goals = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
 var goalTurns = new Dictionary<string, string>(StringComparer.Ordinal);
 var goalRequests = new List<object>();
+int lazyMcpStartupAttempts = 0;
+string lazyMcpRuntimeStatus = "notStarted";
+long? lazyMcpStartupDurationMs = null;
 var outputGate = new SemaphoreSlim(1, 1);
 JsonElement? initializeParams = null;
 bool signedIn = false;
@@ -210,13 +213,19 @@ while (await Console.In.ReadLineAsync().ConfigureAwait(false) is { } line)
         {
             userAgent = IsScenario("Unsupported01680")
                 ? "codex-cli/0.168.0"
+                : IsScenario("Unsupported01690")
+                    ? "codex-cli/0.169.0"
+                    : IsScenario("Unsupported01700Alpha")
+                        ? "codex-cli/0.170.0-alpha.1"
                 : IsScenario("Current01690")
                     ? "codex-cli/0.169.0"
                     : IsScenario("Current01700")
                         ? "codex-cli/0.170.0"
                         : IsScenario("Current01710")
                             ? "codex-cli/0.171.0"
-                            : "codex-cli/0.169.0",
+                            : IsScenario("Current01740")
+                                ? "codex-cli/0.174.0"
+                                : "codex-cli/0.171.0",
             codexHome = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex"),
             platformFamily = OperatingSystem.IsWindows() ? "windows" : "unix",
             platformOs = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux",
@@ -243,6 +252,7 @@ while (await Console.In.ReadLineAsync().ConfigureAwait(false) is { } line)
         "thread/shellCommand" => new { },
         "windowsSandbox/readiness" => new { status = IsScenario("Issue155SandboxUnsupported") ? "updateRequired" : "notConfigured" },
         "windowsSandbox/setupStart" => new { started = !IsScenario("Issue155SandboxStartedFalse") },
+        "model/list" when IsScenario("Issue362Bedrock") => CreateBedrockModelList(),
         "model/list" when !IsScenario("Issue244ProviderOnly")
             && root.TryGetProperty("params", out JsonElement modelListParameters)
             && GetOptionalString(modelListParameters, "modelProvider") == "alternate"
@@ -312,6 +322,15 @@ while (await Console.In.ReadLineAsync().ConfigureAwait(false) is { } line)
                 },
             },
             nextCursor = (string?)null,
+        },
+        "modelProvider/list" when IsScenario("Issue362Bedrock") => new
+        {
+            defaultProviderId = defaultModelProviderId,
+            canChangeDefault = false,
+            data = new object[]
+            {
+                new { id = "bedrock", name = "Amazon Bedrock", settings = new { type = "bedrock" } },
+            },
         },
         "modelProvider/list" => new
         {
@@ -411,6 +430,27 @@ while (await Console.In.ReadLineAsync().ConfigureAwait(false) is { } line)
         "account/gatewayOAuth/read" => CreateGatewayOAuthRead(root),
         "account/gatewayOAuth/login" => new { },
         "account/gatewayOAuth/cancel" => new { },
+        "mcpServerStatus/list" when IsScenario("Issue362LazyMcp") => new
+        {
+            data = new object[]
+            {
+                new
+                {
+                    name = "docs",
+                    serverInfo = new { name = "docs", title = "Documentation" },
+                    runtimeStatus = lazyMcpRuntimeStatus,
+                    durationMs = lazyMcpStartupDurationMs,
+                    tools = new Dictionary<string, string> { ["search"] = "Search documentation." },
+                },
+            },
+            nextCursor = (string?)null,
+        },
+        "mcpServerStatus/list" when scenario == "interaction" => new
+        {
+            data = new object[] { new { name = "docs", serverInfo = new { name = "docs" } } },
+            nextCursor = (string?)null,
+        },
+        "fake/mcp/state" => new { startupAttempts = lazyMcpStartupAttempts },
         "mcpServer/oauth/login" when scenario == "interaction" => new { authorizationUrl = "https://example.com/mcp-auth?state=fake", loginId = "fake-login-1" },
         "fake/interactions/start" when scenario == "interaction" => new { started = true },
         "fake/interactions/state" when scenario == "interaction" => new { responses = interactionResponses.ToArray(), pendingResponses = interactionMethods.Count, methods = clientMethods.ToArray(), initializeParams },
@@ -674,6 +714,28 @@ object CreateProviderOnlyModelList()
         nextCursor = (string?)null,
     };
 
+object CreateBedrockModelList()
+    => new
+    {
+        data = new object[]
+        {
+            new
+            {
+                model = "bedrock-claude",
+                displayName = "Bedrock Claude",
+                isDefault = true,
+                hidden = false,
+                defaultReasoningEffort = "medium",
+                supportedReasoningEfforts = new[]
+                {
+                    new { reasoningEffort = "medium", description = "Balanced reasoning." },
+                },
+                inputModalities = new[] { "text" },
+            },
+        },
+        nextCursor = (string?)null,
+    };
+
 object CreateAlternateProviderModelList()
     => new
     {
@@ -861,6 +923,22 @@ object ReadThread(JsonElement parameters)
 object ListThreadTurns(JsonElement parameters)
 {
     _ = parameters.GetProperty("threadId").GetString();
+    if (IsScenario("Issue359SpendLimits"))
+    {
+        return new
+        {
+            data = new object[]
+            {
+                new { id = "fake-turn-1", status = "failed", error = new { codexErrorInfo = "apiKeySpendLimitExceeded" } },
+                new { id = "fake-turn-2", status = "failed", error = new { codexErrorInfo = "projectSpendLimitExceeded" } },
+                new { id = "fake-turn-3", status = "failed", error = new { codexErrorInfo = "organizationSpendLimitExceeded" } },
+                new { id = "fake-turn-4", status = "failed", error = new { codexErrorInfo = "sessionBudgetExceeded" } },
+                new { id = "fake-turn-5", status = "completed" },
+            },
+            nextCursor = (string?)null,
+        };
+    }
+
     if (IsScenario("Issue305Diagnostics"))
     {
         return new
@@ -1086,7 +1164,13 @@ object CreateThread(JsonElement parameters)
 {
     string threadId = $"fake-thread-{nextThread++}";
     string providerId = GetOptionalString(parameters, "modelProvider") ?? defaultModelProviderId;
-    object thread = new { id = threadId, preview = "Fake conversation", cwd = Environment.CurrentDirectory, modelProvider = new { id = providerId, name = providerId == "alternate" ? "Alternate provider" : "Fake provider" } };
+    string providerName = providerId switch
+    {
+        "alternate" => "Alternate provider",
+        "bedrock" => "Amazon Bedrock",
+        _ => "Fake provider",
+    };
+    object thread = new { id = threadId, preview = "Fake conversation", cwd = Environment.CurrentDirectory, modelProvider = new { id = providerId, name = providerName } };
     if (parameters.TryGetProperty("ephemeral", out JsonElement ephemeral) && ephemeral.ValueKind == JsonValueKind.True)
     {
         ephemeralThreads.Add(threadId);
@@ -1115,7 +1199,12 @@ object CreateGatewayOAuthRead(JsonElement request)
     return new
     {
         providerId,
-        providerName = providerId == "alternate" ? "Alternate provider" : "Fake provider",
+        providerName = providerId switch
+        {
+            "alternate" => "Alternate provider",
+            "bedrock" => "Amazon Bedrock",
+            _ => "Fake provider",
+        },
         required = scenario == "interaction",
         status = scenario == "interaction" ? "notReady" : null,
     };
@@ -1185,6 +1274,17 @@ object StartTurn(JsonElement request)
     {
         await Task.Delay(25).ConfigureAwait(false);
         await WriteAsync(new { method = "turn/started", @params = new { threadId, turnId = eventTurnId, turn = startedTurn } }).ConfigureAwait(false);
+        if (IsScenario("Issue362LazyMcp") && Interlocked.Increment(ref lazyMcpStartupAttempts) == 1)
+        {
+            lazyMcpRuntimeStatus = "connected";
+            lazyMcpStartupDurationMs = 425L;
+            await WriteAsync(new
+            {
+                method = "mcpServer/startupStatus/updated",
+                @params = new { name = "docs", threadId, status = "ready", durationMs = 425L },
+            }).ConfigureAwait(false);
+        }
+
         await WriteAsync(new
         {
             method = "thread/settings/updated",
@@ -1231,6 +1331,64 @@ object StartTurn(JsonElement request)
                     },
                 },
             }).ConfigureAwait(false);
+            return;
+        }
+
+        if (IsScenario("Issue359SpendLimits"))
+        {
+            string? errorCode = turnId switch
+            {
+                "fake-turn-1" => "apiKeySpendLimitExceeded",
+                "fake-turn-2" => "projectSpendLimitExceeded",
+                "fake-turn-3" => "organizationSpendLimitExceeded",
+                "fake-turn-4" => "sessionBudgetExceeded",
+                "fake-turn-5" => "rateLimitExceeded",
+                _ => null,
+            };
+            if (errorCode is not null)
+            {
+                bool willRetry = errorCode == "rateLimitExceeded";
+                await WriteAsync(new
+                {
+                    method = "error",
+                    @params = new
+                    {
+                        threadId,
+                        turnId = eventTurnId,
+                        error = new
+                        {
+                            codexErrorInfo = errorCode,
+                            message = errorCode == "apiKeySpendLimitExceeded"
+                                ? "api_key_limit Authorization: Bearer fake-spend-secret"
+                                : errorCode,
+                        },
+                        willRetry,
+                    },
+                }).ConfigureAwait(false);
+                await Task.Delay(20).ConfigureAwait(false);
+                if (willRetry)
+                {
+                    await WriteAsync(new
+                    {
+                        method = "turn/completed",
+                        @params = new { threadId, turnId = eventTurnId, turn = new { id = eventTurnId, status = "completed" } },
+                    }).ConfigureAwait(false);
+                }
+                else
+                {
+                    await WriteAsync(new
+                    {
+                        method = "turn/completed",
+                        @params = new
+                        {
+                            threadId,
+                            turnId = eventTurnId,
+                            turn = new { id = eventTurnId, status = "failed", error = new { codexErrorInfo = errorCode } },
+                        },
+                    }).ConfigureAwait(false);
+                }
+            }
+
             return;
         }
 

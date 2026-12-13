@@ -367,6 +367,81 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task ReasoningSummaryReadsEffectiveDefaultAndWritesOnlyTheSelectedClosedSetValue()
+    {
+        string effectiveMode = "detailed";
+        JsonElement? writeParameters = null;
+        var connection = CurrentTargetConnection((method, parameters) =>
+        {
+            if (method == "config/read")
+            {
+                return JsonSerializer.SerializeToElement(new { config = new { model_reasoning_summary = effectiveMode } });
+            }
+
+            if (method == "config/batchWrite")
+            {
+                writeParameters = JsonSerializer.SerializeToElement(parameters);
+                using JsonDocument document = JsonDocument.Parse(JsonSerializer.Serialize(parameters));
+                effectiveMode = document.RootElement.GetProperty("edits")[0].GetProperty("value").GetString()!;
+            }
+
+            return null;
+        });
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        ReasoningSummarySettingResult initial = await service.ReadReasoningSummaryAsync(CancellationToken.None);
+        Assert.IsTrue(initial.IsSupported);
+        Assert.AreEqual("detailed", initial.EffectiveMode);
+
+        ReasoningSummarySettingResult saved = await service.SetReasoningSummaryAsync("concise", CancellationToken.None);
+        Assert.IsTrue(saved.IsSupported);
+        Assert.AreEqual("concise", saved.RequestedMode);
+        Assert.AreEqual("concise", saved.EffectiveMode);
+        Assert.IsFalse(saved.WasOverridden);
+        Assert.IsNotNull(writeParameters);
+        JsonElement write = writeParameters.Value;
+        Assert.AreEqual("model_reasoning_summary", write.GetProperty("edits")[0].GetProperty("keyPath").GetString());
+        Assert.AreEqual("replace", write.GetProperty("edits")[0].GetProperty("mergeStrategy").GetString());
+        Assert.IsFalse(write.GetProperty("reloadUserConfig").GetBoolean());
+
+        await Assert.ThrowsExactlyAsync<ArgumentException>(
+            () => service.SetReasoningSummaryAsync("ultra", CancellationToken.None));
+    }
+
+    [TestMethod]
+    public async Task ReasoningSummaryReportsWhenTheEffectiveConfigOverridesTheRequestedValue()
+    {
+        const string effectiveMode = "auto";
+        var connection = CurrentTargetConnection((method, _) => method == "config/read"
+            ? JsonSerializer.SerializeToElement(new { config = new { model_reasoning_summary = effectiveMode } })
+            : null);
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        ReasoningSummarySettingResult result = await service.SetReasoningSummaryAsync("concise", CancellationToken.None);
+
+        Assert.IsTrue(result.IsSupported);
+        Assert.AreEqual("concise", result.RequestedMode);
+        Assert.AreEqual(effectiveMode, result.EffectiveMode);
+        Assert.IsTrue(result.WasOverridden);
+    }
+
+    [TestMethod]
+    public async Task ReasoningSummaryReportsUnsupportedWhenTheConnectedCliIsTooOld()
+    {
+        var connection = CurrentTargetConnection(static (_, _) => null, "0.173.0");
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        ReasoningSummarySettingResult result = await service.ReadReasoningSummaryAsync(CancellationToken.None);
+
+        Assert.IsFalse(result.IsSupported);
+        Assert.IsNotNull(result.UnavailableReason);
+        Assert.IsFalse(connection.Requests.Any(static request => request.Method == "config/read"));
+    }
+
+    [TestMethod]
     public async Task GeneratedImageItemsProjectReferencesInlineDataAndFailures()
     {
         // A 1x1 PNG.
@@ -387,9 +462,9 @@ public sealed partial class CodexSessionServiceTests
 
         object[] items =
         [
-            new { id = "image-file", type = "imageGeneration", status = "completed", revisedPrompt = (string?)null, fileId = "file-abc", inputImages = new[] { new { path = "C:/secret/input.png", sha256 = new string('0', 64) } } },
-            new { id = "image-inline", type = "imageGeneration", status = "completed", revisedPrompt = (string?)null, result = rawPng },
-            new { id = "image-both", type = "imageGeneration", status = "completed", revisedPrompt = (string?)null, fileId = "file-def", result = string.Empty },
+            new { id = "image-file", type = "imageGeneration", status = "completed", revisedPrompt = (string?)null, fileId = "file-abc", imageMetadata = new { backendHint = "future-layout" }, inputImages = new[] { new { path = "C:/secret/input.png", sha256 = new string('0', 64) } } },
+            new { id = "image-inline", type = "imageGeneration", status = "completed", revisedPrompt = (string?)null, result = rawPng, imageMetadata = "malformed-for-this-surface" },
+            new { id = "image-both", type = "imageGeneration", status = "completed", revisedPrompt = (string?)null, fileId = "file-def", result = string.Empty, imageMetadata = (object?)null },
             new { id = "image-failed", type = "imageGeneration", status = "failed", revisedPrompt = (string?)null, result = string.Empty, failure = new { message = "blocked" } },
         ];
         foreach (object item in items)
@@ -401,7 +476,7 @@ public sealed partial class CodexSessionServiceTests
         StringAssert.Contains(completed[0].Parts[0].Text, "reference that this connection cannot preview");
         StringAssert.Contains(completed[0].Parts[1].Text, "1 local input image");
         Assert.IsFalse(JsonSerializer.Serialize(completed[0]).Contains("secret", StringComparison.Ordinal), "Input image paths are not exposed.");
-        Assert.AreEqual(ArtifactPartKind.Image, completed[1].Parts.Single().Kind);
+        Assert.AreEqual(ArtifactPartKind.Image, completed[1].Parts.Single().Kind, "Unrecognized or malformed per-image metadata must not hide inline image content.");
         Assert.AreEqual("image/png", completed[1].Parts.Single().MimeType);
         StringAssert.Contains(completed[2].Parts.Single().Text, "reference", "fileId wins over an empty migration result.");
         Assert.AreEqual("Image generation failed.", completed[3].Parts.Single().Text);
@@ -434,11 +509,11 @@ public sealed partial class CodexSessionServiceTests
         Assert.IsNull(resumed.EffectiveServiceTier);
     }
 
-    private static RecordingConnection CurrentTargetConnection(Func<string, object?, JsonElement?> handler)
+    private static RecordingConnection CurrentTargetConnection(Func<string, object?, JsonElement?> handler, string? version = null)
         => new()
         {
             Handler = (method, parameters) => method == "initialize"
-                ? JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Target}" })
+                ? JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{version ?? SupportedCodexVersions.Target}" })
                 : handler(method, parameters) ?? JsonSerializer.SerializeToElement(new { }),
         };
 

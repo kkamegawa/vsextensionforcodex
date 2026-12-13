@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'ContractManifest.psm1') -Force -ErrorAction Stop
 $manifest = Get-Content -Raw -LiteralPath $ManifestPath | ConvertFrom-Json
 $schemaVersions = @(Get-CodexSchemaVersions -Manifest $manifest)
-if ($schemaVersions -notcontains $Version) {
+if ($schemaVersions -notcontains $Version -and (Get-CodexCiTestVersions -Manifest $manifest) -notcontains $Version) {
     throw "Codex $Version is not declared as a schema contract version in $ManifestPath."
 }
 if ([string]::IsNullOrWhiteSpace($TemporaryRoot)) {

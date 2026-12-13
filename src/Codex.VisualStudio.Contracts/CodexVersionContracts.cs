@@ -3,10 +3,13 @@
 // Mirrors minimumVersion and targetVersion in app-server-contract.json; a Core test keeps them in sync.
 public static class SupportedCodexVersions
 {
-    public const string Minimum = "0.169.0";
-    public const string Target = "0.171.0";
+    public const string Minimum = "0.171.0";
+    public const string Target = "0.174.0";
     public const string Tier170 = "0.170.0";
     public const string Tier171 = "0.171.0";
+    public const string Tier172 = "0.172.0";
+    public const string Tier173 = "0.173.0";
+    public const string Tier174 = "0.174.0";
 }
 
 // The features a connection may use. Computed once per connection from the initialize userAgent.
@@ -16,6 +19,9 @@ public enum CodexFeatureTier
     Baseline,
     Tier170,
     Tier171,
+    Tier172,
+    Tier173,
+    Tier174,
 }
 
 /// <summary>A Codex CLI version ordered by Semantic Versioning 2.0 precedence.</summary>
@@ -49,6 +55,12 @@ public sealed class CodexCliVersion
     private static CodexCliVersion Tier170Minimum { get; } = Parse(SupportedCodexVersions.Tier170);
 
     private static CodexCliVersion Tier171Minimum { get; } = Parse(SupportedCodexVersions.Tier171);
+
+    private static CodexCliVersion Tier172Minimum { get; } = Parse(SupportedCodexVersions.Tier172);
+
+    private static CodexCliVersion Tier173Minimum { get; } = Parse(SupportedCodexVersions.Tier173);
+
+    private static CodexCliVersion Tier174Minimum { get; } = Parse(SupportedCodexVersions.Tier174);
 
     public static CodexCliVersion Parse(string value)
         => TryParse(value, out CodexCliVersion? version)
@@ -106,17 +118,38 @@ public sealed class CodexCliVersion
     /// <summary>Unknown and pre-minimum versions are Unsupported; a prerelease ranks below its release.</summary>
     public static CodexFeatureTier GetFeatureTier(CodexCliVersion? version)
     {
-        if (version is null || version.CompareTo(MinimumSupported) < 0)
+        if (version is null)
         {
             return CodexFeatureTier.Unsupported;
         }
 
-        if (version.CompareTo(Tier171Minimum) >= 0)
+        // Stable 0.170.x remains an explicit compatibility exception to the 0.171 minimum.
+        if (version.CompareTo(MinimumSupported) < 0)
         {
-            return CodexFeatureTier.Tier171;
+            return version.Major == Tier170Minimum.Major
+                && version.Minor == Tier170Minimum.Minor
+                && version.Patch >= Tier170Minimum.Patch
+                && version.Prerelease is null
+                    ? CodexFeatureTier.Tier170
+                    : CodexFeatureTier.Unsupported;
         }
 
-        return version.CompareTo(Tier170Minimum) >= 0 ? CodexFeatureTier.Tier170 : CodexFeatureTier.Baseline;
+        if (version.CompareTo(Tier174Minimum) >= 0)
+        {
+            return CodexFeatureTier.Tier174;
+        }
+
+        if (version.CompareTo(Tier173Minimum) >= 0)
+        {
+            return CodexFeatureTier.Tier173;
+        }
+
+        if (version.CompareTo(Tier172Minimum) >= 0)
+        {
+            return CodexFeatureTier.Tier172;
+        }
+
+        return version.CompareTo(Tier171Minimum) >= 0 ? CodexFeatureTier.Tier171 : CodexFeatureTier.Baseline;
     }
 
     public bool IsNewerThanTarget => CompareTo(Target) > 0;

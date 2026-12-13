@@ -962,6 +962,9 @@
                 </Border.InputBindings>
                 <StackPanel>
                   <TextBlock Text="Codex usage" FontWeight="SemiBold" FontSize="14" />
+                  <TextBlock Margin="0,6,0,0" TextWrapping="Wrap" Text="{Binding Usage.ProviderText}"
+                             Visibility="{Binding Usage.HasProvider, Converter={StaticResource BoolToVis}}"
+                             AutomationProperties.Name="{Binding Usage.ProviderText}" />
                   <TextBlock Margin="0,6,0,0" TextWrapping="Wrap" Text="{Binding Usage.StatusText}"
                              AutomationProperties.LiveSetting="Polite" />
                   <TextBlock Margin="0,8,0,0" TextWrapping="Wrap" Text="{Binding Usage.PrimaryText}"
@@ -1270,14 +1273,28 @@
                     <ItemsControl.ItemTemplate>
                       <DataTemplate>
                         <Grid Margin="0,2,0,2" HorizontalAlignment="Stretch">
-                          <TextBox Style="{StaticResource SelectableMarkdownHeadingTextStyle}"
-                                   Text="{Binding Text, Mode=OneWay}" TextWrapping="Wrap" />
+                          <StackPanel>
+                            <TextBox Style="{StaticResource SelectableMarkdownHeadingTextStyle}"
+                                     Text="{Binding Text, Mode=OneWay}" TextWrapping="Wrap" />
 
-                          <TextBox Style="{StaticResource SelectableMarkdownParagraphTextStyle}"
-                                   Text="{Binding Text, Mode=OneWay}" TextWrapping="Wrap" />
+                            <TextBox Style="{StaticResource SelectableMarkdownParagraphTextStyle}"
+                                     Text="{Binding Text, Mode=OneWay}" TextWrapping="Wrap" />
 
-                          <TextBox Style="{StaticResource SelectableMarkdownListItemTextStyle}"
-                                   Text="{Binding Text, Mode=OneWay}" TextWrapping="Wrap" />
+                            <TextBox Style="{StaticResource SelectableMarkdownListItemTextStyle}"
+                                     Text="{Binding Text, Mode=OneWay}" TextWrapping="Wrap" />
+
+                            <ItemsControl ItemsSource="{Binding Actions}" Margin="0,2,0,0">
+                              <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                  <Button Content="{Binding DisplayText}"
+                                          Command="{Binding OpenCommand}"
+                                          HorizontalAlignment="Left"
+                                          Style="{StaticResource SmallRoundButtonStyle}"
+                                          AutomationProperties.Name="{Binding DisplayText}" />
+                                </DataTemplate>
+                              </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                          </StackPanel>
 
                           <Separator Margin="0,6,0,6">
                             <Separator.Style>
@@ -2157,6 +2174,21 @@
                                    Text="{Binding SearchSnippet}"
                                    TextWrapping="Wrap"
                                    Visibility="{Binding HasSearchSnippet, Converter={StaticResource BoolToVis}}" />
+                        <ItemsControl ItemsSource="{Binding SearchSnippetActions}" Margin="0,2,0,0">
+                          <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                              <WrapPanel />
+                            </ItemsPanelTemplate>
+                          </ItemsControl.ItemsPanel>
+                          <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                              <Button Content="{Binding DisplayText}"
+                                      Command="{Binding OpenCommand}"
+                                      Style="{StaticResource SmallRoundButtonStyle}"
+                                      AutomationProperties.Name="{Binding DisplayText}" />
+                            </DataTemplate>
+                          </ItemsControl.ItemTemplate>
+                        </ItemsControl>
                       </StackPanel>
                     </DataTemplate>
                   </ListBox.ItemTemplate>
@@ -2381,6 +2413,38 @@
 
     <!-- Compact authentication recovery row. Local Gateway OAuth exposes explicit actions;
          remote connections receive status and guidance without login/cancel controls. -->
+    <Border Grid.Row="2" Margin="10,0,10,8" Padding="8,6" CornerRadius="6"
+            Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
+            BorderThickness="1" BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}">
+      <Border.Style>
+        <Style TargetType="Border">
+          <Setter Property="Visibility" Value="Collapsed" />
+          <Style.Triggers>
+            <DataTrigger Binding="{Binding Status.RequiresManagedStartupSignIn}" Value="True">
+              <Setter Property="Visibility" Value="Visible" />
+            </DataTrigger>
+            <DataTrigger Binding="{Binding IsHistoryOpen}" Value="True">
+              <Setter Property="Visibility" Value="Collapsed" />
+            </DataTrigger>
+          </Style.Triggers>
+        </Style>
+      </Border.Style>
+      <StackPanel>
+        <TextBlock FontWeight="SemiBold" Text="{Binding ManagedStartupTitleText}" />
+        <TextBlock Margin="0,3,0,0" Text="{Binding Status.Message}" TextWrapping="Wrap"
+                   AutomationProperties.LiveSetting="Polite" />
+        <TextBlock Margin="0,3,0,0" Text="{Binding ManagedStartupErrorText}" TextWrapping="Wrap"
+                   Visibility="{Binding HasManagedStartupError, Converter={StaticResource BoolToVis}}"
+                   AutomationProperties.LiveSetting="Assertive" />
+        <WrapPanel Margin="0,5,0,0">
+          <Button Margin="0,0,6,0" Content="{Binding ManagedStartupSignInText}" Command="{Binding ManagedStartupSignInCommand}"
+                  Style="{StaticResource RoundButtonStyle}"
+                  Visibility="{Binding Status.CanStartManagedStartupSignIn, Converter={StaticResource BoolToVis}}" />
+          <Button Content="{Binding ManagedStartupCancelText}" Command="{Binding ManagedStartupCancelCommand}"
+                  Style="{StaticResource RoundButtonStyle}" />
+        </WrapPanel>
+      </StackPanel>
+    </Border>
     <Border Grid.Row="2" Margin="10,0,10,8" Padding="8,6" CornerRadius="6"
             Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
             BorderThickness="1" BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}">
@@ -3143,6 +3207,16 @@
                         Visibility="{Binding HasReasoningEfforts, Converter={StaticResource BoolToVis}}"
                         AutomationProperties.Name="Reasoning effort"
                         AutomationProperties.HelpText="{Binding ReasoningEffortHelpText}" />
+              <ComboBox Margin="6,0,0,0" Width="112" VerticalAlignment="Center"
+                        ToolTip="{Binding ReasoningSummaryStatusText}"
+                        ItemsSource="{Binding ReasoningSummaryModes}"
+                        DisplayMemberPath="DisplayText"
+                        SelectedValuePath="Id"
+                        SelectedValue="{Binding SelectedReasoningSummaryId, Mode=TwoWay}"
+                        IsEnabled="{Binding IsReasoningSummaryEditable}"
+                        Visibility="{Binding IsReasoningSummaryAvailable, Converter={StaticResource BoolToVis}}"
+                        AutomationProperties.Name="Reasoning summary"
+                        AutomationProperties.HelpText="{Binding ReasoningSummaryHelpText}" />
               <ComboBox Margin="6,0,0,0" Width="112" VerticalAlignment="Center"
                         ToolTip="{Binding ServiceTierHelpText}"
                         ItemsSource="{Binding ServiceTiers}"

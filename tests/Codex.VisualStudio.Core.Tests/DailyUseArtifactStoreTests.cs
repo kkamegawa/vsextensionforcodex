@@ -1,5 +1,7 @@
 ﻿using System.Buffers.Binary;
+using System.Globalization;
 using System.IO.Compression;
+using System.Text.Json;
 using Codex.VisualStudio.Contracts;
 using Codex.VisualStudio.Worker;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -93,6 +95,63 @@ public sealed class DailyUseArtifactStoreTests
             "{\"turn\":{\"error\":{\"codexErrorInfo\":{\"inferenceHookDenied\":{}}}}}");
         Assert.AreEqual("inferenceHookDenied", CodexSessionService.ReadTurnErrorReason(inferenceHook.RootElement));
         AssertLocalizedTurnError("Diagnostics.TurnError.InferenceHookDenied", "inferenceHookDenied");
+    }
+
+    [TestMethod]
+    public void UnknownTurnErrorsUseBoundedRedactedFallbackAndShowRetryOnlyWhenActive()
+    {
+        const string secret = "turn-error-secret-value";
+        var redactor = new SecretRedactor();
+        using IDisposable secretLease = redactor.RegisterSecret(secret);
+        var service = new CodexSessionService(
+            new ApprovalPolicyEngine(new PathAccessPolicy()),
+            redactor);
+        using JsonDocument parameters = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            error = new { message = $"{secret}{new string('x', 2_050)}" },
+        }));
+
+        CultureInfo originalUiCulture = CultureInfo.CurrentUICulture;
+        try
+        {
+            foreach (string cultureName in new[] { "en-US", "ja-JP" })
+            {
+                CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(cultureName);
+                string? retrying = service.BuildTurnErrorText(parameters.RootElement, "serverOverloaded", willRetry: true);
+                string? terminal = service.BuildTurnErrorText(parameters.RootElement, "responseStreamDisconnected", willRetry: false);
+
+                Assert.IsNotNull(retrying);
+                Assert.IsTrue(retrying.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Unknown"), StringComparison.Ordinal));
+                Assert.IsTrue(retrying.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), StringComparison.Ordinal));
+                Assert.IsFalse(retrying.Contains(secret, StringComparison.Ordinal));
+                Assert.IsTrue(retrying.Length <= 2_048, $"The {cultureName} complete retry message must fit the display limit.");
+
+                Assert.IsNotNull(terminal);
+                Assert.IsTrue(terminal.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Unknown"), StringComparison.Ordinal));
+                Assert.IsFalse(terminal.Contains(LocalizedStrings.Get("Diagnostics.TurnError.Retrying"), StringComparison.Ordinal));
+                Assert.IsFalse(terminal.Contains(secret, StringComparison.Ordinal));
+                Assert.IsTrue(terminal.Length <= 2_048, $"The {cultureName} complete terminal message must fit the display limit.");
+            }
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = originalUiCulture;
+        }
+    }
+
+    [TestMethod]
+    [DataRow("apiKeySpendLimitExceeded", "Diagnostics.TurnError.ApiKeySpendLimitExceeded")]
+    [DataRow("projectSpendLimitExceeded", "Diagnostics.TurnError.ProjectSpendLimitExceeded")]
+    [DataRow("organizationSpendLimitExceeded", "Diagnostics.TurnError.OrganizationSpendLimitExceeded")]
+    public void SpendLimitReasonsRemainDistinctFromSessionBudget(string reason, string resourceKey)
+    {
+        using JsonDocument payload = JsonDocument.Parse($"{{\"error\":{{\"codexErrorInfo\":\"{reason}\"}}}}");
+
+        Assert.AreEqual(reason, CodexSessionService.ReadTurnErrorReason(payload.RootElement));
+        AssertLocalizedTurnError(resourceKey, reason);
+        string spendLimitMessage = LocalizedStrings.Get(resourceKey);
+        string sessionBudgetMessage = LocalizedStrings.Get("Diagnostics.TurnError.SessionBudgetExceeded");
+        Assert.AreNotEqual(sessionBudgetMessage, spendLimitMessage);
     }
 
     private static void AssertLocalizedTurnError(string resourceKey, string reason)

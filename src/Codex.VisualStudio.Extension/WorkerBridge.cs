@@ -88,6 +88,12 @@ internal partial interface IWorkerBridge : IAsyncDisposable
 
     Task<WorkerStatus> ConnectAsync(string workingDirectory, bool experimentalApi, CancellationToken cancellationToken);
 
+    Task<WorkerStatus> StartManagedStartupLoginAsync(ManagedStartupRequest request, CancellationToken cancellationToken)
+        => Task.FromException<WorkerStatus>(new NotSupportedException("Managed configuration sign-in is not supported by this Worker bridge."));
+
+    Task<WorkerStatus> CancelManagedStartupLoginAsync(ManagedStartupRequest request, CancellationToken cancellationToken)
+        => Task.FromException<WorkerStatus>(new NotSupportedException("Managed configuration sign-in cancellation is not supported by this Worker bridge."));
+
     Task<WorkerStatus> RestartAsync(LocalRestartRequest request, CancellationToken cancellationToken);
 
     Task<WorkerStatus> ReconnectAsync(RemoteReconnectRequest request, CancellationToken cancellationToken);
@@ -150,6 +156,12 @@ internal partial interface IWorkerBridge : IAsyncDisposable
 
     Task<ListModelProvidersResult> SetDefaultModelProviderAsync(SetDefaultModelProviderRequest request, CancellationToken cancellationToken)
         => Task.FromException<ListModelProvidersResult>(new NotSupportedException("Changing the default model provider is not supported by this bridge."));
+
+    Task<ReasoningSummarySettingResult> ReadReasoningSummaryAsync(ReadReasoningSummaryRequest request, CancellationToken cancellationToken)
+        => Task.FromResult(new ReasoningSummarySettingResult { IsSupported = false });
+
+    Task<ReasoningSummarySettingResult> SetReasoningSummaryAsync(SetReasoningSummaryRequest request, CancellationToken cancellationToken)
+        => Task.FromException<ReasoningSummarySettingResult>(new NotSupportedException("Reasoning summary settings are not supported by this bridge."));
 
     Task<ListPermissionProfilesResult> ListPermissionProfilesAsync(ListPermissionProfilesRequest request, CancellationToken cancellationToken)
         => Task.FromResult(new ListPermissionProfilesResult
@@ -361,6 +373,22 @@ public sealed partial class WorkerBridge : IWorkerBridge, ICodexWorkerObserver
         return result;
     }
 
+    public Task<WorkerStatus> StartManagedStartupLoginAsync(
+        ManagedStartupRequest request,
+        CancellationToken cancellationToken)
+        => RequireRpc().InvokeWithCancellationAsync<WorkerStatus>(
+            "worker/managed-startup/login",
+            new object[] { request },
+            cancellationToken);
+
+    public Task<WorkerStatus> CancelManagedStartupLoginAsync(
+        ManagedStartupRequest request,
+        CancellationToken cancellationToken)
+        => RequireRpc().InvokeWithCancellationAsync<WorkerStatus>(
+            "worker/managed-startup/cancel",
+            new object[] { request },
+            cancellationToken);
+
     public Task<WorkerStatus> RestartAsync(LocalRestartRequest request, CancellationToken cancellationToken)
         => RequireRpc().InvokeWithCancellationAsync<WorkerStatus>("worker/restart", new object[] { request }, cancellationToken);
 
@@ -538,6 +566,18 @@ public sealed partial class WorkerBridge : IWorkerBridge, ICodexWorkerObserver
     public Task<ListModelProvidersResult> SetDefaultModelProviderAsync(SetDefaultModelProviderRequest request, CancellationToken cancellationToken)
         => RequireRpc().InvokeWithCancellationAsync<ListModelProvidersResult>(
             "worker/modelProviders/default/set",
+            new object[] { request },
+            cancellationToken);
+
+    public Task<ReasoningSummarySettingResult> ReadReasoningSummaryAsync(ReadReasoningSummaryRequest request, CancellationToken cancellationToken)
+        => RequireRpc().InvokeWithCancellationAsync<ReasoningSummarySettingResult>(
+            "worker/config/reasoningSummary/read",
+            new object[] { request },
+            cancellationToken);
+
+    public Task<ReasoningSummarySettingResult> SetReasoningSummaryAsync(SetReasoningSummaryRequest request, CancellationToken cancellationToken)
+        => RequireRpc().InvokeWithCancellationAsync<ReasoningSummarySettingResult>(
+            "worker/config/reasoningSummary/write",
             new object[] { request },
             cancellationToken);
 

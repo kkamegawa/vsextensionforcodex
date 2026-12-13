@@ -8,7 +8,7 @@ namespace Codex.VisualStudio.Contracts;
 
 public static class ContractVersions
 {
-    public const int Current = 30;
+    public const int Current = 31;
 }
 
 public enum GoalStopStepOutcome
@@ -101,6 +101,8 @@ public enum WorkerConnectionState
     Busy,
     WaitingForApproval,
     Degraded,
+    ManagedStartupSignInRequired,
+    ManagedStartupSigningIn,
 }
 
 public enum AccountState
@@ -128,6 +130,14 @@ public enum ConversationEventKind
     Error,
     Unknown,
     ThreadClosed,
+}
+
+public enum TurnCompletionStatus
+{
+    Unknown,
+    Completed,
+    Interrupted,
+    Failed,
 }
 
 public enum AgentMessageDisplayMode
@@ -235,6 +245,10 @@ public sealed class LocalRestartRequest
     public WindowsSandboxBackendPreference WindowsSandboxBackend { get; set; }
 }
 
+public sealed class ManagedStartupRequest : OwnerScopedRequest
+{
+}
+
 public sealed class WorkerOptions
 {
     public int ContractVersion { get; set; } = ContractVersions.Current;
@@ -331,6 +345,15 @@ public sealed class WorkerStatus
 
     [DataMember]
     public bool GatewayOAuthRequired { get; set; }
+
+    [DataMember]
+    public bool RequiresManagedStartupSignIn { get; set; }
+
+    [DataMember]
+    public bool IsManagedStartupSignInInProgress { get; set; }
+
+    [DataMember]
+    public bool CanStartManagedStartupSignIn { get; set; }
 }
 
 /// <summary>Generation-stamped Worker callback payload; consumers recheck ownership before applying it.</summary>
@@ -552,6 +575,26 @@ public sealed class GetRateLimitsRequest : OwnerScopedRequest
 {
 }
 
+public sealed class ReadReasoningSummaryRequest : OwnerScopedRequest
+{
+}
+
+public sealed class SetReasoningSummaryRequest : OwnerScopedRequest
+{
+    public string Mode { get; set; } = string.Empty;
+}
+
+public sealed class ReasoningSummarySettingResult : AppServerOperationResult
+{
+    // Null means the connected app-server did not report an effective value.
+    public string? EffectiveMode { get; set; }
+
+    public string? RequestedMode { get; set; }
+
+    public bool WasOverridden { get; set; }
+
+}
+
 public sealed class RunNetworkDiagnosticsRequest : OwnerScopedRequest
 {
 }
@@ -713,6 +756,11 @@ public sealed class ThreadSummary
 
     [DataMember]
     public string? LinkedParentThreadId { get; set; }
+
+    // Parent thread for a nested agent conversation. Kept separate from LinkedParentThreadId,
+    // which represents the attachedToThreadId relationship for linked conversations.
+    [DataMember]
+    public string? ParentThreadId { get; set; }
 
     [DataMember]
     public bool Archived { get; set; }
@@ -1503,6 +1551,9 @@ public sealed class McpServerStatusInfo
 
     public int ToolCount { get; set; }
 
+    // Present only when the 0.174 app-server reported an elapsed startup duration.
+    public long? StartupDurationMs { get; set; }
+
     // Bounded and redacted; set only when tool discovery failed and no catalog was returned.
     public string? ToolsError { get; set; }
 }
@@ -1757,6 +1808,8 @@ public sealed class ConversationEvent
 {
     public ConversationEventKind Kind { get; set; }
 
+    public TurnCompletionStatus CompletionStatus { get; set; }
+
     public string? ThreadId { get; set; }
 
     public string? TurnId { get; set; }
@@ -1772,6 +1825,8 @@ public sealed class ConversationEvent
     public string? OverflowFile { get; set; }
 
     public string? ErrorReason { get; set; }
+
+    public bool? WillRetry { get; set; }
 
     public long? StartedAtMs { get; set; }
 
@@ -1980,6 +2035,12 @@ public interface ICodexWorkerClient
     [JsonRpcMethod("worker/connect")]
     Task<WorkerStatus> ConnectAsync(WorkerOptions options, CancellationToken cancellationToken);
 
+    [JsonRpcMethod("worker/managed-startup/login")]
+    Task<WorkerStatus> StartManagedStartupLoginAsync(ManagedStartupRequest request, CancellationToken cancellationToken);
+
+    [JsonRpcMethod("worker/managed-startup/cancel")]
+    Task<WorkerStatus> CancelManagedStartupLoginAsync(ManagedStartupRequest request, CancellationToken cancellationToken);
+
     // Restarts the Worker-owned local app-server process. Refused for a remote target.
     [JsonRpcMethod("worker/restart")]
     Task<WorkerStatus> RestartAsync(LocalRestartRequest request, CancellationToken cancellationToken);
@@ -2143,6 +2204,12 @@ public interface ICodexWorkerClient
 
     [JsonRpcMethod("worker/presets/write")]
     Task<WritePresetResult> WritePresetAsync(WritePresetRequest request, CancellationToken cancellationToken);
+
+    [JsonRpcMethod("worker/config/reasoningSummary/read")]
+    Task<ReasoningSummarySettingResult> ReadReasoningSummaryAsync(ReadReasoningSummaryRequest request, CancellationToken cancellationToken);
+
+    [JsonRpcMethod("worker/config/reasoningSummary/write")]
+    Task<ReasoningSummarySettingResult> SetReasoningSummaryAsync(SetReasoningSummaryRequest request, CancellationToken cancellationToken);
 
     [JsonRpcMethod("worker/account/rateLimits")]
     Task<RateLimitsResult> GetRateLimitsAsync(GetRateLimitsRequest request, CancellationToken cancellationToken);
