@@ -12,7 +12,7 @@ The extension is an out-of-process `Microsoft.VisualStudio.Extensibility` extens
 
 - Windows (x64 or Arm64)
 - Visual Studio 2026 18.12 or later (Community, Professional, or Enterprise)
-- The official Windows Codex CLI 0.175.0 package (x64 or Arm64) from the [rust-v0.175.0 release](https://github.com/openai/codex/releases/tag/rust-v0.175.0). The formal minimum is 0.171.0. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. Regression versions are pinned at 0.171.0, 0.172.0, 0.173.0, and 0.174.0; 0.175.0 is the recommended target.
+- The official Windows Codex CLI 0.177.3 package (x64 or Arm64) from the [rust-v0.177.3 release](https://github.com/openai/codex/releases/tag/rust-v0.177.3). The formal minimum is 0.171.0. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. Compatibility evaluation covers only the 0.171.0 minimum and latest 0.177.3; intermediate versions are not evaluated. Use 0.177.3 as the recommended version.
 - A ChatGPT account that can sign in with `codex login`
 - For GPT-6.3 Astra with ChatGPT sign-in, use Codex CLI 0.177.1 or later. We recommend 0.177.3 for Astra on Windows x64. See [GPT-6.3 Astra setup](doc/codex-cli-setup.md#gpt-63-astra).
 
@@ -20,7 +20,7 @@ The extension is an out-of-process `Microsoft.VisualStudio.Extensibility` extens
 
 See the detailed [Codex CLI setup and usage guide](doc/codex-cli-setup.md) for installation, authentication, configuration files, every Connection target field, remote server preparation, connection and diagnosis.
 
-1. Download the Windows package for your machine from the [Codex 0.175.0 release](https://github.com/openai/codex/releases/tag/rust-v0.175.0) and extract it into a local directory: `codex-package-x86_64-pc-windows-msvc.tar.gz` on x64, `codex-package-aarch64-pc-windows-msvc.tar.gz` on Arm64. The script below picks the right one. Use the package, not the standalone `codex-*.exe`: Codex runs tools through helper programs (`bin\codex-code-mode-host.exe`, `codex-resources\codex-command-runner.exe`, and the Windows sandbox setup) that must sit next to `codex.exe`, and a standalone executable fails every tool call with "failed to spawn code-mode host". winget is not required, and the winget package can lag behind the pinned release. The formal minimum is 0.171.0; stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible. Versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected; regression versions are pinned at 0.171.0, 0.172.0, 0.173.0, and 0.174.0; 0.175.0 is the recommended target.
+1. Download the complete Windows package for your machine from the [Codex CLI 0.177.3 release](https://github.com/openai/codex/releases/tag/rust-v0.177.3): `codex-package-x86_64-pc-windows-msvc.tar.gz` on x64 or `codex-package-aarch64-pc-windows-msvc.tar.gz` on Arm64. Use the complete package instead of the standalone executable because Codex needs helper programs beside `codex.exe`. winget is not required and may lag behind the latest release. The formal minimum is 0.171.0; stable 0.170.x remains accepted unless a required operation is demonstrably incompatible. Versions below 0.170.0 and prereleases below stable 0.171.0 are rejected. Only 0.171.0 and latest 0.177.3 are evaluated; intermediate versions are not evaluated.
 
    ```powershell
    $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'aarch64' } else { 'x86_64' }
@@ -28,7 +28,7 @@ See the detailed [Codex CLI setup and usage guide](doc/codex-cli-setup.md) for i
    $codexRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex'
    New-Item -ItemType Directory -Force -Path $codexRoot | Out-Null
    $archive = Join-Path $env:TEMP $package
-   Invoke-WebRequest -Uri "https://github.com/openai/codex/releases/download/rust-v0.175.0/$package" -OutFile $archive
+   Invoke-WebRequest -Uri "https://github.com/openai/codex/releases/download/rust-v0.177.3/$package" -OutFile $archive
    Get-FileHash $archive -Algorithm SHA256
    tar -xzf $archive -C $codexRoot
    [Environment]::SetEnvironmentVariable('CODEX_PATH', (Join-Path $codexRoot 'bin\codex.exe'), 'User')
@@ -36,7 +36,7 @@ See the detailed [Codex CLI setup and usage guide](doc/codex-cli-setup.md) for i
 
    Compare the printed SHA-256 with the value shown for that asset on the release page before you continue. CI verifies the SHA-256 of each pinned package archive and its extracted CLI entrypoint before use.
 
-2. Restart Visual Studio and confirm that the executable reports 0.175.0:
+2. Restart Visual Studio and confirm that the executable reports 0.177.3:
 
    ```powershell
    $codexExe = [Environment]::GetEnvironmentVariable('CODEX_PATH', 'User')
@@ -77,7 +77,7 @@ Both roots are required: local paths for the working directory and attachments a
 ## Limitations
 
 - **Validation limits:** Enterprise environments, including SSO, are not tested because they are unavailable to the project. Workspace switching is not tested because multiple workspaces are unavailable. Experimental features are implemented with minimal testing and may not work as expected. The fine-grained runtime combinations listed in [ADR-021](doc/adr/ADR-021-validation-policy.md) are not tested proactively; reproduce them if an issue is reported or encountered. Visual Studio Experimental Instance is a test host and is separate from Codex experimental features.
-- **Codex CLI version policy:** The formal minimum is 0.171.0, with 0.171.0, 0.172.0, 0.173.0, and 0.174.0 pinned as regression versions and 0.175.0 as the recommended target. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. The extension also rejects servers whose version cannot be determined. Other unpinned versions accepted by policy are not specifically verified; differences in app-server protocol shapes can cause requests to fail or events to be omitted.
+- **Codex CLI version policy:** The formal minimum is 0.171.0. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. Compatibility evaluation runs only at the 0.171.0 minimum and the latest 0.177.3 release; intermediate versions are not evaluated. The recommended CLI version is 0.177.3. Other accepted but unevaluated versions may have app-server protocol differences that cause requests to fail or events to be omitted.
   Issues reproduced only on unsupported versions below 0.170.0 or on prereleases below stable 0.171.0 (including 0.171.0 prereleases) are out of scope; stable 0.170.x is the compatibility exception.
 - **Multiple Codex installations can select the wrong version.** Version managers (mise), winget, npm, and the Codex desktop app each place a `codex` executable in a different location, and the one that wins on `PATH` is not necessarily the newest. The worker resolves the executable in this order:
   1. the `CODEX_PATH` environment variable
@@ -93,7 +93,7 @@ Both roots are required: local paths for the working directory and attachments a
   slash menu keeps working with built-in commands only for the rest of the session. Skill icons
   declared by `interface.iconSmall` are not rendered; every row uses a fixed glyph. Skill-specific
   approval requests are declined rather than granted.
-- The app-server contract targets 0.175.0. CI compatibility checks run only on the 0.171.0 minimum and 0.177.3 maximum: they generate stable and experimental schemas, compare the endpoint schemas, and smoke-test the four Windows sandbox configuration choices. The build uses the pinned 0.175.0 package separately. Stable 0.170.x remains accepted unless a required operation is demonstrably incompatible. Confirm the local executable with `codex --version`.
+- The app-server contract/schema target remains 0.175.0. CI evaluates compatibility only at the 0.171.0 minimum and 0.177.3 latest release: it generates stable and experimental schemas, compares the endpoint schemas, and smoke-tests the four Windows sandbox configuration choices. Intermediate CLI versions are not evaluated. Release builds generate the minimum 0.171.0 cache with the matching CLI and the separate 0.175.0 target cache with its pinned CLI. Use 0.177.3 for regular CLI operation.
 - The extension is Windows-only and targets Visual Studio; there is no Visual Studio Code or cross-platform host.
 
 ## FAQ
@@ -102,10 +102,10 @@ Both roots are required: local paths for the working directory and attachments a
 Check that Visual Studio 2026 is version 18.12 or later, that the extension is listed and enabled in **Extensions > Manage Extensions**, and restart Visual Studio once after installing the VSIX.
 
 **Chat never responds, or the worker exits right away.**
-This is almost always the Codex CLI, not the extension. Run `codex --version` (0.175.0) and `codex login` in a terminal. If both succeed there but not in Visual Studio, a different `codex` is being launched; pin it with `CODEX_PATH` as described in [Limitations](#limitations).
+This is almost always the Codex CLI, not the extension. Run `codex --version` (0.177.3) and `codex login` in a terminal. If both succeed there but not in Visual Studio, a different `codex` is being launched; pin it with `CODEX_PATH` as described in [Limitations](#limitations).
 
 **A model that works in ChatGPT, such as gpt-6.1, is missing from the model picker.**
-The picker lists exactly what the Codex CLI's `model/list` returns, and Codex delivers its model catalog per CLI version. `gpt-6.1-sol` is offered starting with Codex CLI 0.159.1. Run `codex --version`, update to 0.175.0, and restart Visual Studio.
+The picker lists exactly what the Codex CLI's `model/list` returns, and Codex delivers its model catalog per CLI version. `gpt-6.1-sol` is offered starting with Codex CLI 0.159.1. Run `codex --version`, update to 0.177.3, and restart Visual Studio.
 
 **Codex answers, but every file edit or command fails with "failed to spawn code-mode host".**
 `CODEX_PATH` points to a standalone `codex.exe` without its helper programs. Install the release package as described in [Setup](#setup) so that `bin\codex-code-mode-host.exe` and `codex-resources\` sit next to `codex.exe`, then restart Visual Studio.
@@ -189,27 +189,44 @@ Prerequisites for development:
 
 - Visual Studio 2026 18.12 or later with the Visual Studio extension development workload
 - .NET 10 SDK
-- The `bin\codex.exe` entrypoint from the official complete Codex CLI 0.175.0 Windows package (used to generate the target protocol schema during the build)
+- The complete official Codex CLI 0.171.0 Windows package, used to generate the minimum stable schema cache required by the protocol project during a clean build.
 
 Restore and build:
 
 ```powershell
+$codexPackageRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\0.171.0'
+$env:CODEX_PATH = Join-Path $codexPackageRoot 'bin\codex.exe'
+if (-not (Test-Path -LiteralPath $env:CODEX_PATH -PathType Leaf) -or
+    -not (Test-Path -LiteralPath (Join-Path $codexPackageRoot 'bin\codex-code-mode-host.exe') -PathType Leaf)) {
+    throw 'Extract the complete Codex CLI 0.171.0 package before building.'
+}
+$version = & $env:CODEX_PATH --version
+if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne 'codex-cli 0.171.0') {
+    throw 'The build requires the complete Codex CLI 0.171.0 package.'
+}
+pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version 0.171.0 -Surface stable -CodexPath $env:CODEX_PATH
+if ($LASTEXITCODE -ne 0) { throw 'Minimum schema generation failed.' }
 dotnet restore CodexForVisualStudio.slnx
+if ($LASTEXITCODE -ne 0) { throw 'Restore failed.' }
 dotnet build CodexForVisualStudio.slnx -c Release --no-restore
+if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 ```
 
-`schemas/` contains generated output from the Apache-2.0-licensed Codex CLI and is intentionally excluded from this MIT-licensed repository. Caches are separated as `schemas/<version>/<stable|experimental>/` and are reused only when the CLI version, surface, generator arguments, metadata, and schema sentinel all match. When `schemas/0.175.0/stable/codex_app_server_protocol.schemas.json` is missing or stale, building `Codex.AppServer.Protocol` on Windows automatically runs the equivalent of:
+The `schemas/` directory contains generated output from the Apache-2.0-licensed Codex CLI and is intentionally excluded from this MIT-licensed repository. Caches are separated as `schemas/<version>/<stable|experimental>/` and are reused only when the CLI version, surface, generator arguments, metadata, and schema sentinel all match. The protocol project validates `schemas/0.171.0/stable/codex_app_server_protocol.schemas.json`. If this minimum cache is missing or stale, regenerate it with the matching 0.171.0 CLI before restoring and building:
 
 ```powershell
+# Optional: generate the pinned 0.175.0 app-server contract target schema.
+$contractCodexRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\0.175.0'
+$env:CODEX_PATH = Join-Path $contractCodexRoot 'bin\codex.exe'
+$version = & $env:CODEX_PATH --version
+if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne 'codex-cli 0.175.0') {
+    throw 'The optional contract schema generation requires Codex CLI 0.175.0.'
+}
 pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version 0.175.0 -Surface stable -CodexPath $env:CODEX_PATH
+if ($LASTEXITCODE -ne 0) { throw 'Optional contract schema generation failed.' }
 ```
 
-The generator prefers `CODEX_PATH` when set and otherwise resolves `codex` from `PATH`. It accepts the pinned schema contract versions, the stable 0.170.0 compatibility release, and the separately declared 0.171.0 formal minimum boundary. CI validates `app-server-contract.json` (schema version 6) with `scripts/validate-contract-manifest.ps1`. CI downloads the complete Windows x64 packages for the 0.171.0 and 0.177.3 endpoints, verifies archive and packaged CLI entrypoint hashes, generates stable and experimental schemas, and compares the endpoint schemas. The build uses the pinned 0.175.0 package entrypoint independently of the compatibility matrix. Set `CODEX_PATH` to the 0.175.0 package entrypoint for local schema builds:
-
-```powershell
-$env:CODEX_PATH = "C:\path\to\codex.exe"
-dotnet build CodexForVisualStudio.slnx --no-restore
-```
+The generator prefers `CODEX_PATH` when set and otherwise resolves `codex` from `PATH`. It accepts the schema contract pins, the stable 0.170.0 compatibility release, and the separately declared 0.171.0 minimum boundary. CI validates `app-server-contract.json` (schema version 6) and evaluates compatibility only at 0.171.0 and 0.177.3. It generates stable and experimental schemas for those endpoints, compares the endpoint schemas, and does not evaluate intermediate CLI versions. The release workflow also generates the internal 0.175.0 target cache with its matching CLI; this target is separate from the latest user-facing CLI recommendation of 0.177.3.
 
 Run the unit tests:
 
