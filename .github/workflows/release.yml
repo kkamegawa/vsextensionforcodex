@@ -109,6 +109,32 @@ jobs:
             -Surface stable `
             -CodexPath $env:CODEX_PATH
 
+      # The Protocol project validates the minimum-version cache before the build; generate it with
+      # the matching CLI instead of letting the target-version executable fail that check.
+      - name: Download minimum Codex CLI for schema validation
+        id: install_minimum_codex
+        shell: pwsh
+        env:
+          CODEX_VERSION: ${{ steps.contract.outputs.minimumBoundary }}
+        run: |
+          pwsh -NoProfile -File scripts/install-codex.ps1 `
+            -Version $env:CODEX_VERSION `
+            -Architecture x64 `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP "codex-cli-$env:CODEX_VERSION") `
+            -GitHubOutput
+
+      - name: Generate minimum stable schema cache
+        shell: pwsh
+        env:
+          CODEX_PATH: ${{ steps.install_minimum_codex.outputs.codex_path }}
+          CODEX_VERSION: ${{ steps.contract.outputs.minimumBoundary }}
+        run: |
+          pwsh -NoProfile -File scripts/generate-schemas.ps1 `
+            -OutputDirectory schemas `
+            -Version $env:CODEX_VERSION `
+            -Surface stable `
+            -CodexPath $env:CODEX_PATH
+
       - name: Restore
         run: dotnet restore CodexForVisualStudio.slnx
 
