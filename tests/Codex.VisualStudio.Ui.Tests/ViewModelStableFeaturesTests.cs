@@ -841,7 +841,7 @@ public sealed partial class ViewModelTests
 
         CollectionAssert.Contains(bridge.ThreadUsageRequests, "thread-2");
         Assert.IsTrue(vm.Usage.HasThreadUsage, "The new conversation amount is shown after its usage read completes.");
-        Assert.AreEqual(limitReads, bridge.RateLimitCallCount, "Account limits stay cached.");
+        Assert.AreEqual(limitReads + 1, bridge.RateLimitCallCount, "Thread-scoped account limits are reread for another conversation.");
     }
 
     [TestMethod]

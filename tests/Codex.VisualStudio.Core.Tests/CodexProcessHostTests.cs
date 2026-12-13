@@ -423,6 +423,11 @@ public sealed class CodexProcessHostTests
         Assert.IsTrue(info.RedirectStandardInput);
         Assert.IsTrue(info.RedirectStandardOutput);
         Assert.IsTrue(info.RedirectStandardError);
+        Assert.AreEqual(System.Text.Encoding.UTF8.WebName, info.StandardInputEncoding?.WebName);
+        Assert.AreEqual(0, info.StandardInputEncoding?.GetPreamble().Length,
+            "The JSON-RPC input stream must not begin with a UTF-8 BOM.");
+        Assert.AreEqual(System.Text.Encoding.UTF8.WebName, info.StandardOutputEncoding?.WebName);
+        Assert.AreEqual(System.Text.Encoding.UTF8.WebName, info.StandardErrorEncoding?.WebName);
     }
 
     [TestMethod]

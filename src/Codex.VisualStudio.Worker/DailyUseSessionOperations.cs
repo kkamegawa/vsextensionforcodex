@@ -778,7 +778,7 @@ public sealed partial class CodexSessionService
         ValidateDailyUseOwner(request, context);
         if (!context.IsLocal || !IsServerWindows(InitializationMetadata))
         {
-            return new WindowsSandboxReadinessResult
+            var unsupported = new WindowsSandboxReadinessResult
             {
                 IsSupported = false,
                 UnavailableReason = "Windows sandbox setup is available only for an initialized local Windows stdio connection.",
@@ -786,6 +786,11 @@ public sealed partial class CodexSessionService
                 IsWindows = IsServerWindows(InitializationMetadata),
                 IsLocalStdio = context.IsLocal,
             };
+            await ReadManagedPolicyDiagnosticsAsync(context, unsupported, cancellationToken).ConfigureAwait(false);
+            EnsureCurrent(context);
+            ValidateDailyUseOwner(request, context);
+            unsupported.BackendNotice = DescribeManagedLocalPolicy(unsupported.AllowLocal);
+            return unsupported;
         }
 
         JsonElement response = await context.Connection.SendRequestAsync(
@@ -848,45 +853,79 @@ public sealed partial class CodexSessionService
             WorkerDiagnostics.Write("config/read failed source=windows-sandbox-diagnostics", ex);
         }
 
+        await ReadManagedPolicyDiagnosticsAsync(context, result, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task ReadManagedPolicyDiagnosticsAsync(
+        ConnectionContext context,
+        WindowsSandboxReadinessResult result,
+        CancellationToken cancellationToken)
+    {
         try
         {
-            JsonElement requirements = await context.Connection.SendRequestAsync(
+            JsonElement response = await context.Connection.SendRequestAsync(
                 "configRequirements/read",
                 null,
                 TimeSpan.FromSeconds(10),
                 cancellationToken).ConfigureAwait(false);
-            // "requirements": null means no managed requirements are configured; any other shape
-            // (missing or not an object) leaves the policy unknown.
-            if (requirements.TryGetProperty("requirements", out JsonElement policy) && policy.ValueKind == JsonValueKind.Null)
+            // A null requirements object means no managed requirements. On older servers the
+            // allowLocal field may be omitted; both cases default to allowed. Invalid envelopes
+            // and invalid field types remain unknown.
+            if (response.ValueKind != JsonValueKind.Object
+                || !response.TryGetProperty("requirements", out JsonElement policy))
             {
-                result.RequirementsKnown = true;
+                return;
             }
-            else if (policy.ValueKind == JsonValueKind.Object)
-            {
-                result.RequirementsKnown = true;
-                if (policy.TryGetProperty("allowedWindowsSandboxImplementations", out JsonElement allowed)
-                    && allowed.ValueKind == JsonValueKind.Array)
-                {
-                    result.AllowedImplementations = allowed.EnumerateArray()
-                        .Take(8)
-                        .Select(value => value.ValueKind == JsonValueKind.String ? NormalizeWindowsSandboxImplementation(value.GetString()) : null)
-                        .OfType<string>()
-                        .Distinct(StringComparer.Ordinal)
-                        .ToList();
-                }
 
-                result.AllowLocalBinding = policy.TryGetProperty("network", out JsonElement network)
-                    && network.ValueKind == JsonValueKind.Object
-                        ? GetBool(network, "allowLocalBinding")
-                        : null;
+            if (policy.ValueKind == JsonValueKind.Null)
+            {
+                result.RequirementsKnown = true;
+                result.AllowLocal = true;
+                return;
             }
+
+            if (policy.ValueKind != JsonValueKind.Object)
+            {
+                return;
+            }
+
+            result.RequirementsKnown = true;
+            result.AllowLocal = !policy.TryGetProperty("allowLocal", out JsonElement allowLocal)
+                ? true
+                : allowLocal.ValueKind is JsonValueKind.True or JsonValueKind.False
+                    ? allowLocal.GetBoolean()
+                    : null;
+
+            if (policy.TryGetProperty("allowedWindowsSandboxImplementations", out JsonElement allowed)
+                && allowed.ValueKind == JsonValueKind.Array)
+            {
+                result.AllowedImplementations = allowed.EnumerateArray()
+                    .Take(8)
+                    .Select(value => value.ValueKind == JsonValueKind.String ? NormalizeWindowsSandboxImplementation(value.GetString()) : null)
+                    .OfType<string>()
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+            }
+
+            result.AllowLocalBinding = policy.TryGetProperty("network", out JsonElement network)
+                && network.ValueKind == JsonValueKind.Object
+                    ? GetBool(network, "allowLocalBinding")
+                    : null;
         }
         catch (Exception ex) when (ex is JsonRpcRemoteException or TimeoutException or InvalidDataException
             || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            WorkerDiagnostics.Write("configRequirements/read failed source=windows-sandbox-diagnostics", ex);
+            WorkerDiagnostics.Write("configRequirements/read failed source=execution-policy-diagnostics", ex);
         }
     }
+
+    private static string DescribeManagedLocalPolicy(bool? allowLocal)
+        => allowLocal switch
+        {
+            true => "Managed policy allows local execution (including when requirements.allowLocal is omitted).",
+            false => "Managed policy disallows local execution. This diagnostic does not change the extension's execution path.",
+            null => "Managed local-execution policy is unknown.",
+        };
 
     private static string? NormalizeWindowsSandboxImplementation(string? value)
         => value is "elevated" or "unelevated" or "mxc" ? value : null;
@@ -917,6 +956,8 @@ public sealed partial class CodexSessionService
         {
             policy += " Managed policy sets allowLocalBinding=false.";
         }
+
+        policy += " " + DescribeManagedLocalPolicy(result.AllowLocal);
 
         string eligibility = result.AppliedBackendPreference switch
         {

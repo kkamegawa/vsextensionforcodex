@@ -142,6 +142,10 @@ public sealed partial class ChatViewModel
         && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Degraded;
 
     [DataMember]
+    public bool ShowRemoteManagedPolicyPanel => connectedProfileName is not null
+        && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Degraded;
+
+    [DataMember]
     public ObservableCollection<WindowsSandboxBackendOption> WindowsSandboxBackends { get; } =
         WindowsSandboxBackendCatalog.CreateCollection();
 
@@ -576,8 +580,10 @@ public sealed partial class ChatViewModel
     {
         OnPropertyChanged(nameof(ShowWindowsSandboxSetup));
         OnPropertyChanged(nameof(ShowWindowsSandboxPanel));
+        OnPropertyChanged(nameof(ShowRemoteManagedPolicyPanel));
         SyncTranscriptSandboxHeaderPresence();
         CheckWindowsSandboxReadinessCommand?.RaiseCanExecuteChanged();
+        OnWorktreeChangesStatusChanged(value.State, previousGeneration != value.Target?.Generation);
         if (previousGeneration != value.Target?.Generation)
         {
             artifactPreviewCache.Reset();
@@ -970,7 +976,7 @@ public sealed partial class ChatViewModel
                 : !result.IsLocalStdio
                     ? "Sandbox setup is available only for a local app-server connection."
                     : $"Setup readiness: {markdown.ToSafeText(result.Status).Trim()}";
-            WindowsSandboxBackendStatusText = result is { IsWindows: true, IsLocalStdio: true, BackendNotice: { Length: > 0 } notice }
+            WindowsSandboxBackendStatusText = result.BackendNotice is { Length: > 0 } notice
                 ? notice
                 : DefaultWindowsSandboxBackendStatusText;
             StartWindowsSandboxSetupCommand.RaiseCanExecuteChanged();

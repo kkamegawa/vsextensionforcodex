@@ -2,10 +2,11 @@
 
 [English](codex-cli-setup.md) · [README](../README_ja.md)
 
-このガイドは、現行の拡張機能と Codex CLI 0.170～0.174 の互換性に対応します。正式な最低バージョンは **0.171.0** です。安定版 **0.170.x** は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。回帰確認の固定版は **0.171.0**、**0.172.0**、**0.173.0**、現在の対象および推奨版は **0.174.0** です。最初はローカルで利用してください。**Connection target** は App Server の接続先を選ぶ画面です。CLI のインストールや実行ファイルの指定はここでは行いません。**Connected to: Local**、**No remote profiles** と表示されていれば、通常の利用にリモートプロファイルの追加は不要です。
+このガイドは、現行の拡張機能と Codex CLI 0.170～0.175 の互換性に対応します。正式な最低バージョンは **0.171.0** です。安定版 **0.170.x** は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。回帰確認の固定版は **0.171.0**、**0.172.0**、**0.173.0**、**0.174.0**、現在の対象および推奨版は **0.175.0** です。最初はローカルで利用してください。**Connection target** は App Server の接続先を選ぶ画面です。CLI のインストールや実行ファイルの指定はここでは行いません。**Connected to: Local**、**No remote profiles** と表示されていれば、通常の利用にリモートプロファイルの追加は不要です。
 
 ## 目次
 
+- [GPT-6.3 Astra](#gpt-63-astra)
 - [1. 接続方式を選ぶ](#1-接続方式を選ぶ)
 - [2. Windows 用 CLI の完全パッケージを導入する](#2-windows-用-cli-の完全パッケージを導入する)
 - [3. 同じ CLI で認証する](#3-同じ-cli-で認証する)
@@ -16,6 +17,14 @@
 - [8. 再接続・トークン更新・ローカルへの復帰](#8-再接続トークン更新ローカルへの復帰)
 - [9. 設定の問題を調べる](#9-設定の問題を調べる)
 - [10. 参照先と検証の範囲](#10-参照先と検証の範囲)
+
+## GPT-6.3 Astra
+
+ChatGPT でサインインして GPT-6.3 Astra を使うには、Codex CLI **0.177.1 以降**と、アカウントおよびワークスペースでのモデル利用権限が必要です。モデルは段階的に提供されます。[OpenAI の Codex モデル案内](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+
+Windows x64 で Astra を使う場合は、[0.177.3 の完全パッケージ](https://github.com/openai/codex/releases/tag/rust-v0.177.3)を使います。ローカル接続では `CODEX_PATH` に新しいパッケージの `bin\codex.exe` を指定し、Visual Studio を再起動します。リモート接続では、サーバー管理者が App Server ホスト側の CLI を更新した後に再接続します。モデル一覧に **GPT-6.3 Astra** が表示されたら、新しい会話で選択してください。
+
+Windows x64 の 0.177.1 と 0.177.3 で、拡張の Worker のモデル一覧に Astra が表示されるデータが返ることを確認しました。両版の App Server で ChatGPT にサインインし、Astra の短いテキスト応答も確認しました。検証対象はローカルの Worker と App Server です。Visual Studio の実画面、Windows Arm64、リモート接続は未検証です。一般の契約とリリース検証の対象は **0.175.0** です。
 
 ## 1. 接続方式を選ぶ
 
@@ -36,7 +45,7 @@
 
 必要なものは、Windows x64 または Arm64、Visual Studio 2026 **18.12 以降**、Codex で利用できるアカウント／プロバイダー、拡張機能の VSIX です。
 
-1. [README の必要環境](../README_ja.md#動作要件)にある公式 `rust-v0.174.0` リリースへのリンクを開きます。
+1. [README の必要環境](../README_ja.md#動作要件)にある公式 `rust-v0.175.0` リリースへのリンクを開きます。
 2. x64 なら `codex-package-x86_64-pc-windows-msvc.tar.gz`、Arm64 なら `codex-package-aarch64-pc-windows-msvc.tar.gz` をダウンロードします。
 3. 完全パッケージを使用し、`bin\codex.exe`、`bin\codex-code-mode-host.exe`、`codex-resources\` を含む配置を維持します。単体の実行ファイルでは初期接続できても、ツール実行が `failed to spawn code-mode host` で失敗することがあります。
 4. ダウンロードしたアーカイブの SHA-256 を、リリースページにある同じアセットのダイジェストと照合します。`app-server-contract.json` の `packageSha256` はアーカイブ、`sha256` は展開後の `bin\codex.exe` のダイジェストです。`scripts/install-codex.ps1` は両方を検証します。
@@ -50,7 +59,7 @@ $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
 if ($expectedHash -notmatch '^[0-9a-fA-F]{64}$' -or $actualHash -ine $expectedHash) {
     throw 'Package SHA-256 mismatch.'
 }
-$codexInstall = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\0.174.0'
+$codexInstall = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\0.175.0'
 New-Item -ItemType Directory -Force -Path $codexInstall | Out-Null
 tar -xzf $archive -C $codexInstall
 if ($LASTEXITCODE -ne 0) { throw 'Package extraction failed.' }
@@ -62,8 +71,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $codexInstall 'bin\codex-code-mode-h
     throw 'The complete CLI package is required.'
 }
 $version = & $codexExe --version
-if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne 'codex-cli 0.174.0') {
-    throw 'Expected codex-cli 0.174.0.'
+if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne 'codex-cli 0.175.0') {
+    throw 'Expected codex-cli 0.175.0.'
 }
 $env:CODEX_PATH = $codexExe
 [Environment]::SetEnvironmentVariable('CODEX_PATH', $codexExe, 'User')
@@ -203,7 +212,7 @@ Agent の権限には **Ask for approval**、**Approve on my behalf**、**Full a
 
 Visual Studio のプロファイル入力より**先に**、サーバー管理者が次を用意します。
 
-1. 対応プラットフォームの CLI 0.174.0 完全パッケージと、動作する実行ヘルパー。
+1. 対応プラットフォームの CLI 0.175.0 完全パッケージと、動作する実行ヘルパー。
 2. サーバープロセス実行ユーザーのプロバイダー認証。サーバー上で `login status` を確認。
 3. サーバールートから参照できる同じ作業ツリー。既存のストレージ／作業環境の運用で内容を一致させる。
 4. 十分なランダム性を持つ Bearer トークンと認証付き WebSocket リスナー。
@@ -221,8 +230,8 @@ Visual Studio のプロファイル入力より**先に**、サーバー管理�
 ~~~powershell
 $serverCodex = (Resolve-Path -LiteralPath (Read-Host 'Server codex.exe path')).Path
 $serverVersion = & $serverCodex --version
-if ($LASTEXITCODE -ne 0 -or $serverVersion.Trim() -ne 'codex-cli 0.174.0') {
-    throw 'Expected codex-cli 0.174.0 on the server.'
+if ($LASTEXITCODE -ne 0 -or $serverVersion.Trim() -ne 'codex-cli 0.175.0') {
+    throw 'Expected codex-cli 0.175.0 on the server.'
 }
 & $serverCodex login status
 if ($LASTEXITCODE -ne 0) { throw 'Sign in as the server process user first.' }
@@ -247,12 +256,12 @@ $listenUri = Read-Host 'App Server ws listener URI'
 
 通常のアクセス制御の運用でファイルを非公開にしてください。このコマンドはフォアグラウンドで実行され、停止するまで継続します。
 
-**macOS/Linux サーバーの bash** では、公式リリースアセットからそのホスト用の 0.174.0 完全パッケージを先に導入します。次のトークン生成例には OpenSSL が必要です。
+**macOS/Linux サーバーの bash** では、公式リリースアセットからそのホスト用の 0.175.0 完全パッケージを先に導入します。次のトークン生成例には OpenSSL が必要です。
 
 ~~~bash
 read -r -p 'Server codex executable path: ' server_codex
 server_version=$("$server_codex" --version) || exit 1
-[ "$server_version" = "codex-cli 0.174.0" ] || { printf 'Expected codex-cli 0.174.0.\n' >&2; exit 1; }
+[ "$server_version" = "codex-cli 0.175.0" ] || { printf 'Expected codex-cli 0.175.0.\n' >&2; exit 1; }
 "$server_codex" login status || exit 1
 read -r -p 'New absolute local token-file path: ' server_token_file
 case "$server_token_file" in /*) ;; *) printf 'Use an absolute path.\n' >&2; exit 1 ;; esac
@@ -340,7 +349,7 @@ read -r -p 'App Server ws listener URI: ' listen_uri
 - [README](../README_ja.md)：公式リリースへのリンク、必要環境、簡単な導入手順。
 - [スラッシュコマンド](slash-commands_ja.md)：コマンドの書式と権限の意味。
 - [リモート接続設計](secure-remote-connection-design_ja.md)、[パス／所有者分離](path-state-isolation-design_ja.md)、[接続・履歴復旧](connection-history-recovery-design_ja.md)：実装の境界。
-- [固定接続仕様](../app-server-contract.json)：正式な最低版 0.171.0、安定版 0.170.0 の互換リリース、`targetVersion` 0.174.0、回帰比較の基準 0.171.0、0.172.0、0.173.0。
+- [固定接続仕様](../app-server-contract.json)：正式な最低版 0.171.0、安定版 0.170.0 の互換リリース、`targetVersion` 0.175.0、回帰比較の基準 0.171.0、0.172.0、0.173.0、0.174.0。
 - OpenAI 公式ドキュメントの項目名：**Codex CLI**、**Authentication**、**Config basics**、**Codex App Server**。環境固有の接続先はプレースホルダーです。管理者が提示した実際の値に置き換えます。スクリプトは実際の値を対話入力します。
 
-このガイドはソース、CLI 0.159.1 の `app-server --help`、公式手順と照合しました。2026-10-12 の同一 PC のループバック試験では、資格情報の読み込み後に所有者パーティションだけが変わり世代が進まないため、UI が **Connecting / Checking account** のままになる製品不具合を確認しました。修正版は所有者世代を進め、初期化イベントより前に確定所有者の Connecting を通知します。SDK で配置した拡張機能 0.2.1.0、完全版 Windows パッケージ 0.159.1、既存の ChatGPT ログインで再検証し、UI のヘルスチェック、Local→Remote の接続（**Ready / Signed in**）、実際のモデル応答、試験用ワークスペース内のマーカーファイル読取、拒否されたトークンを修正した後の手動再接続が成功しました。外部管理のサーバーはその間同じプロセスで稼働しました。リモートプロファイルを選択済みの状態で別途新規に IDE を起動した場合も、**Ready / Signed in**、CLI 0.159.1、**Connected to: Loopback test** が表示され、Worker は外部リスナーに接続し、ローカル CLI 子プロセスは起動しませんでした。別 PC、TLS、異なる OS 間のマッピング、添付、サーバー側のトークンローテーション、新規プロバイダーログインは今回の検証に含みません。0.162.1 契約については、`codex app-server --help` が 0.159.1 と同一であることと、公式 0.162.1 Windows x64 実行ファイルで `initialize` が完了することを確認しました。上記のループバック、TLS、リモートのシナリオは 0.162.1 では再実施していません。上記の接続試験は履歴情報であり、現行 CLI の対応方針を示すものではありません。現在の正式な最低版は 0.171.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れ、0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。現在の対象・推奨版は 0.174.0、回帰確認の固定版は 0.171.0、0.172.0、0.173.0 です。
+このガイドはソース、CLI 0.159.1 の `app-server --help`、公式手順と照合しました。2026-10-12 の同一 PC のループバック試験では、資格情報の読み込み後に所有者パーティションだけが変わり世代が進まないため、UI が **Connecting / Checking account** のままになる製品不具合を確認しました。修正版は所有者世代を進め、初期化イベントより前に確定所有者の Connecting を通知します。SDK で配置した拡張機能 0.2.1.0、完全版 Windows パッケージ 0.159.1、既存の ChatGPT ログインで再検証し、UI のヘルスチェック、Local→Remote の接続（**Ready / Signed in**）、実際のモデル応答、試験用ワークスペース内のマーカーファイル読取、拒否されたトークンを修正した後の手動再接続が成功しました。外部管理のサーバーはその間同じプロセスで稼働しました。リモートプロファイルを選択済みの状態で別途新規に IDE を起動した場合も、**Ready / Signed in**、CLI 0.159.1、**Connected to: Loopback test** が表示され、Worker は外部リスナーに接続し、ローカル CLI 子プロセスは起動しませんでした。別 PC、TLS、異なる OS 間のマッピング、添付、サーバー側のトークンローテーション、新規プロバイダーログインは今回の検証に含みません。0.162.1 契約については、`codex app-server --help` が 0.159.1 と同一であることと、公式 0.162.1 Windows x64 実行ファイルで `initialize` が完了することを確認しました。上記のループバック、TLS、リモートのシナリオは 0.162.1 では再実施していません。上記の接続試験は履歴情報であり、現行 CLI の対応方針を示すものではありません。現在の正式な最低版は 0.171.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れ、0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。現在の対象・推奨版は 0.175.0、回帰確認の固定版は 0.171.0、0.172.0、0.173.0、0.174.0 です。

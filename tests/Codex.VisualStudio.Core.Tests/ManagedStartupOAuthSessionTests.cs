@@ -7,6 +7,23 @@ namespace Codex.VisualStudio.Core.Tests;
 public sealed class ManagedStartupOAuthSessionTests
 {
     [TestMethod]
+    public async Task BoundedLineReaderCancellationDoesNotDependOnTheUnderlyingReader()
+    {
+        var reader = new CancellationIgnoringTextReader();
+        var boundedReader = new BoundedLineReader(reader);
+        using var cancellation = new CancellationTokenSource();
+
+        Task<string?> read = boundedReader.ReadLineAsync(1024, throwIfTooLong: true, cancellation.Token);
+        await reader.ReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+
+        await Assert.ThrowsExactlyAsync<TaskCanceledException>(() => read);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => boundedReader.ReadLineAsync(1024, throwIfTooLong: true, CancellationToken.None));
+        reader.CompleteRead();
+    }
+
+    [TestMethod]
     public async Task BoundedLineReaderRejectsLargeProtocolLinesAndTruncatesDiagnosticLines()
     {
         var protocolReader = new BoundedLineReader(new StringReader(new string('x', 100_000) + "\nnext\n"));
@@ -96,5 +113,27 @@ public sealed class ManagedStartupOAuthSessionTests
         Assert.AreEqual("started", status);
         Assert.AreEqual("https://identity.example.test/authorize", url);
         Assert.IsFalse(ManagedStartupOAuthSession.TryGetStartupOAuthNotification(wrongTarget.RootElement, out _, out _));
+    }
+
+    private sealed class CancellationIgnoringTextReader : TextReader
+    {
+        private readonly TaskCompletionSource<bool> readStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<int> pendingRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private Memory<char> pendingBuffer;
+
+        public TaskCompletionSource<bool> ReadStarted => readStarted;
+
+        public override ValueTask<int> ReadAsync(Memory<char> buffer, CancellationToken cancellationToken = default)
+        {
+            pendingBuffer = buffer;
+            readStarted.TrySetResult(true);
+            return new ValueTask<int>(pendingRead.Task);
+        }
+
+        public void CompleteRead()
+        {
+            pendingBuffer.Span[0] = 'x';
+            pendingRead.TrySetResult(1);
+        }
     }
 }

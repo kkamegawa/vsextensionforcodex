@@ -3,7 +3,10 @@ using System.Text;
 
 namespace Codex.VisualStudio.Worker;
 
-internal sealed record BoundedProcessResult(int? ExitCode, string StandardOutput, string StandardError, bool TimedOut);
+internal sealed record BoundedProcessResult(int? ExitCode, string StandardOutput, string StandardError, bool TimedOut)
+{
+    public bool StandardOutputTruncated { get; init; }
+}
 
 internal delegate Task<BoundedProcessResult> BoundedProcessRun(
     string fileName,
@@ -15,7 +18,7 @@ internal delegate Task<BoundedProcessResult> BoundedProcessRun(
 /// <summary>Runs a short diagnostic command with no shell, no input, bounded output, and a timeout.</summary>
 internal static class BoundedProcessRunner
 {
-    private const int MaximumOutputCharacters = 256 * 1024;
+    private const int MaximumOutputCharacters = 4 * 1024 * 1024;
 
     public static async Task<BoundedProcessResult> RunAsync(
         string fileName,
@@ -45,8 +48,8 @@ internal static class BoundedProcessRunner
         process.StandardInput.Close();
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(timeout);
-        Task<string> output = ReadBoundedAsync(process.StandardOutput);
-        Task<string> error = ReadBoundedAsync(process.StandardError);
+        Task<BoundedOutput> output = ReadBoundedAsync(process.StandardOutput);
+        Task<BoundedOutput> error = ReadBoundedAsync(process.StandardError);
         try
         {
             await process.WaitForExitAsync(timeoutSource.Token).ConfigureAwait(false);
@@ -56,27 +59,46 @@ internal static class BoundedProcessRunner
             process.Kill(entireProcessTree: true);
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            return new BoundedProcessResult(null, await output.ConfigureAwait(false), await error.ConfigureAwait(false), TimedOut: true);
+            BoundedOutput timedOutOutput = await output.ConfigureAwait(false);
+            BoundedOutput timedOutError = await error.ConfigureAwait(false);
+            return new BoundedProcessResult(null, timedOutOutput.Text, timedOutError.Text, TimedOut: true)
+            {
+                StandardOutputTruncated = timedOutOutput.Truncated,
+            };
         }
 
-        return new BoundedProcessResult(process.ExitCode, await output.ConfigureAwait(false), await error.ConfigureAwait(false), TimedOut: false);
+        BoundedOutput completedOutput = await output.ConfigureAwait(false);
+        BoundedOutput completedError = await error.ConfigureAwait(false);
+        return new BoundedProcessResult(process.ExitCode, completedOutput.Text, completedError.Text, TimedOut: false)
+        {
+            StandardOutputTruncated = completedOutput.Truncated,
+        };
     }
 
     // Excess output is drained and dropped, so a noisy child cannot block on a full pipe.
-    private static async Task<string> ReadBoundedAsync(StreamReader reader)
+    private static async Task<BoundedOutput> ReadBoundedAsync(StreamReader reader)
     {
         var buffer = new char[8192];
         var text = new StringBuilder();
+        bool truncated = false;
         int read;
         while ((read = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
         {
             int remaining = MaximumOutputCharacters - text.Length;
             if (remaining > 0)
             {
-                text.Append(buffer, 0, Math.Min(read, remaining));
+                int appendCount = Math.Min(read, remaining);
+                text.Append(buffer, 0, appendCount);
+                truncated |= appendCount < read;
+            }
+            else
+            {
+                truncated = true;
             }
         }
 
-        return text.ToString();
+        return new BoundedOutput(text.ToString(), truncated);
     }
+
+    private readonly record struct BoundedOutput(string Text, bool Truncated);
 }

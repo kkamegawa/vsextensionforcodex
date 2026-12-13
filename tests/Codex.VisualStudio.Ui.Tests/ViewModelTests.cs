@@ -8293,6 +8293,261 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_NewThreadClearsPreviousThreadSlashStatus()
+    {
+        const string previousThreadId = "previous-goal-thread";
+        const string newThreadId = "new-goal-thread";
+        var bridge = new FakeWorkerBridge();
+        bridge.StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = newThreadId });
+        var newGoalRead = new TaskCompletionSource<ThreadGoalRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.GetThreadGoalHandler = (request, _) =>
+        {
+            if (string.Equals(request.ThreadId, newThreadId, StringComparison.Ordinal))
+            {
+                newGoalRead.TrySetResult(request);
+            }
+
+            return Task.FromResult(new ThreadGoalResult
+            {
+                Goal = new ThreadGoalInfo
+                {
+                    ThreadId = request.ThreadId,
+                    Objective = string.Equals(request.ThreadId, previousThreadId, StringComparison.Ordinal)
+                        ? "previous objective"
+                        : "new objective",
+                    Status = ThreadGoalStatus.Paused,
+                    TokensUsed = string.Equals(request.ThreadId, previousThreadId, StringComparison.Ordinal) ? 56830 : 42,
+                },
+            });
+        };
+        using ChatViewModel vm = await CreateJoinedGoalViewModelAsync(bridge, previousThreadId);
+        await WaitForAsync(() => vm.SelectedThreadGoal?.ThreadId == previousThreadId);
+        vm.SlashCommands.ShowStatus("Goal: previous objective\r\nStatus: Paused\r\nTokens used: 56830");
+
+        await RunCommandAsync(vm.NewThreadCommand);
+
+        Assert.AreEqual(newThreadId, vm.SelectedThread?.Id);
+        Assert.IsFalse(vm.SlashCommands.HasStatusAnnouncement,
+            "A previous thread's /goal get result must not remain in the new conversation's composer.");
+        ThreadGoalRequest goalRead = await newGoalRead.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(newThreadId, goalRead.ThreadId, "Goal state must be loaded for the newly created thread.");
+        await WaitForAsync(() => vm.SelectedThreadGoal?.ThreadId == newThreadId);
+        Assert.AreEqual("new objective", vm.SelectedThreadGoal!.Objective,
+            "The new conversation must display its own goal, never the previous thread's goal.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ThreadlessGoalGetKeepsItsNewThreadResultVisible()
+    {
+        const string newThreadId = "threadless-goal-result";
+        var bridge = new FakeWorkerBridge();
+        bridge.StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = newThreadId });
+        var getRequest = new TaskCompletionSource<ThreadGoalRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.GetThreadGoalHandler = (request, _) =>
+        {
+            getRequest.TrySetResult(request);
+            return Task.FromResult(new ThreadGoalResult
+            {
+                Goal = new ThreadGoalInfo
+                {
+                    ThreadId = newThreadId,
+                    Objective = "new thread objective",
+                    Status = ThreadGoalStatus.Paused,
+                    TokensUsed = 42,
+                },
+            });
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        vm.ComposerText = "/goal";
+
+        SlashCommandSuggestionViewModel goalCommand = vm.SlashCommands.Suggestions.Single(suggestion => suggestion.CommandName == "/goal");
+        await RunCommandAsync(goalCommand.UseCommand);
+        SlashCommandOptionViewModel getOption = vm.SlashCommands.Options.Single(option => option.Value == "get");
+        await RunCommandAsync(getOption.UseCommand);
+        const string previousStatus = "Goal: previous objective\r\nStatus: Paused\r\nTokens used: 56830";
+        vm.SlashCommands.ShowStatus(previousStatus);
+
+        await RunCommandAsync(vm.SlashCommands.ExecuteCommand);
+
+        ThreadGoalRequest request = await getRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(newThreadId, request.ThreadId);
+        Assert.IsTrue(vm.SlashCommands.StatusAnnouncement.Contains("new thread objective", StringComparison.Ordinal));
+        Assert.AreNotEqual(previousStatus, vm.SlashCommands.StatusAnnouncement,
+            "The new command result must replace stale status cleared when the thread was created.");
+        Assert.AreEqual(1, vm.Items.Count(item => item.Kind == ConversationEventKind.ItemCompleted
+            && item.Text.Contains("new thread objective", StringComparison.Ordinal)),
+            "The command result should add exactly one status card.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_SelectedThreadChangeClearsSlashStatus()
+    {
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = await CreateJoinedGoalViewModelAsync(bridge, "previous-status-thread");
+        vm.SlashCommands.ShowStatus("Goal: previous objective\r\nStatus: Paused\r\nTokens used: 56830");
+
+        vm.SelectedThread = new ThreadSummary { Id = "selected-status-thread" };
+
+        Assert.IsFalse(vm.SlashCommands.HasStatusAnnouncement,
+            "A slash-command result belongs to the thread where it ran and should clear when selection changes.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_SelectingTheSameThreadPreservesSlashStatus()
+    {
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = await CreateJoinedGoalViewModelAsync(bridge, "same-status-thread");
+        const string status = "Status from the current thread";
+        vm.SlashCommands.ShowStatus(status);
+        ThreadSummary selectedThread = vm.SelectedThread
+            ?? throw new InvalidOperationException("The fixture must select a thread.");
+
+        vm.SelectedThread = selectedThread;
+
+        Assert.AreEqual(status, vm.SlashCommands.StatusAnnouncement,
+            "Selecting the already selected thread is not a context switch.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_StaleGoalGetDoesNotPublishAfterThreadSwitch()
+    {
+        const string previousThreadId = "delayed-goal-thread";
+        const string selectedThreadId = "replacement-goal-thread";
+        var pendingCommandGoalRead = new TaskCompletionSource<ThreadGoalResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var commandGoalReadStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int deferNextOldThreadGoalRead = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            GetThreadGoalHandler = (request, _) =>
+            {
+                if (!string.Equals(request.ThreadId, previousThreadId, StringComparison.Ordinal))
+                {
+                    return Task.FromResult(new ThreadGoalResult());
+                }
+
+                if (Interlocked.Exchange(ref deferNextOldThreadGoalRead, 0) == 1)
+                {
+                    commandGoalReadStarted.TrySetResult(true);
+#pragma warning disable VSTHRD003 // The fake deliberately holds the command RPC until the thread switch is exercised.
+                    return pendingCommandGoalRead.Task;
+#pragma warning restore VSTHRD003
+                }
+
+                return Task.FromResult(new ThreadGoalResult
+                {
+                    Goal = new ThreadGoalInfo
+                    {
+                        ThreadId = previousThreadId,
+                        Objective = "previous objective",
+                        Status = ThreadGoalStatus.Paused,
+                    },
+                });
+            },
+        };
+        using ChatViewModel vm = await CreateJoinedGoalViewModelAsync(bridge, previousThreadId);
+        await WaitForAsync(() => vm.SelectedThreadGoal?.ThreadId == previousThreadId);
+
+        vm.ComposerText = "/goal";
+        SlashCommandSuggestionViewModel goalCommand = vm.SlashCommands.Suggestions.Single(suggestion => suggestion.CommandName == "/goal");
+        await RunCommandAsync(goalCommand.UseCommand);
+        SlashCommandOptionViewModel getOption = vm.SlashCommands.Options.Single(option => option.Value == "get");
+        await RunCommandAsync(getOption.UseCommand);
+        Interlocked.Exchange(ref deferNextOldThreadGoalRead, 1);
+        Task commandExecution = RunCommandAsync(vm.SlashCommands.ExecuteCommand);
+        await commandGoalReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        vm.SelectedThread = new ThreadSummary { Id = selectedThreadId };
+        Assert.IsFalse(vm.SlashCommands.HasStatusAnnouncement,
+            "Switching threads clears the status while the old goal request is still pending.");
+
+        pendingCommandGoalRead.SetResult(new ThreadGoalResult
+        {
+            Goal = new ThreadGoalInfo
+            {
+                ThreadId = previousThreadId,
+                Objective = "old objective must stay hidden",
+                Status = ThreadGoalStatus.Paused,
+            },
+        });
+#pragma warning disable VSTHRD003 // Await the /goal get command started above after releasing its test-controlled RPC.
+        await commandExecution;
+#pragma warning restore VSTHRD003
+
+        Assert.IsFalse(vm.SlashCommands.StatusAnnouncement.Contains("old objective must stay hidden", StringComparison.Ordinal));
+        Assert.IsFalse(vm.Items.Any(item => item.Text.Contains("old objective must stay hidden", StringComparison.Ordinal)),
+            "A stale /goal get response must not add a status card to the newly selected thread.");
+        Assert.IsNull(vm.SelectedThreadGoal,
+            "A stale /goal get response must not replace the newly selected thread's cleared goal projection.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_StaleUnsupportedGoalGetDoesNotPublishAfterThreadSwitch()
+    {
+        const string previousThreadId = "delayed-unsupported-goal-thread";
+        const string selectedThreadId = "replacement-unsupported-goal-thread";
+        var pendingCommandGoalRead = new TaskCompletionSource<ThreadGoalResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var commandGoalReadStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int deferNextGoalRead = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            GetThreadGoalHandler = (request, _) =>
+            {
+                if (!string.Equals(request.ThreadId, previousThreadId, StringComparison.Ordinal))
+                {
+                    return Task.FromResult(new ThreadGoalResult { IsSupported = true });
+                }
+
+                if (Interlocked.Exchange(ref deferNextGoalRead, 0) == 1)
+                {
+                    commandGoalReadStarted.TrySetResult(true);
+#pragma warning disable VSTHRD003 // The fake deliberately holds the command RPC until the thread switch is exercised.
+                    return pendingCommandGoalRead.Task;
+#pragma warning restore VSTHRD003
+                }
+
+                return Task.FromResult(new ThreadGoalResult
+                {
+                    IsSupported = true,
+                    Goal = new ThreadGoalInfo
+                    {
+                        ThreadId = previousThreadId,
+                        Objective = "previous objective",
+                        Status = ThreadGoalStatus.Paused,
+                    },
+                });
+            },
+        };
+        using ChatViewModel vm = await CreateJoinedGoalViewModelAsync(bridge, previousThreadId);
+        await WaitForAsync(() => vm.SelectedThreadGoal?.ThreadId == previousThreadId);
+
+        vm.ComposerText = "/goal";
+        SlashCommandSuggestionViewModel goalCommand = vm.SlashCommands.Suggestions.Single(suggestion => suggestion.CommandName == "/goal");
+        await RunCommandAsync(goalCommand.UseCommand);
+        SlashCommandOptionViewModel getOption = vm.SlashCommands.Options.Single(option => option.Value == "get");
+        await RunCommandAsync(getOption.UseCommand);
+        Interlocked.Exchange(ref deferNextGoalRead, 1);
+        Task commandExecution = RunCommandAsync(vm.SlashCommands.ExecuteCommand);
+        await commandGoalReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        vm.SlashCommands.ShowStatus("Status from the previous thread");
+        vm.SelectedThread = new ThreadSummary { Id = selectedThreadId };
+        Assert.IsFalse(vm.SlashCommands.HasStatusAnnouncement);
+
+        pendingCommandGoalRead.SetResult(new ThreadGoalResult
+        {
+            IsSupported = false,
+            UnavailableReason = "The previous thread does not support goals.",
+        });
+#pragma warning disable VSTHRD003 // Await the command started above after releasing its test-controlled RPC.
+        await commandExecution;
+#pragma warning restore VSTHRD003
+
+        Assert.IsFalse(vm.SlashCommands.StatusAnnouncement.Contains("does not support goals", StringComparison.Ordinal));
+        Assert.IsFalse(vm.Items.Any(item => item.Text.Contains("does not support goals", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_ThreadlessPlanCommandEnablesTheThreadlessComposer()
     {
         var bridge = new FakeWorkerBridge { ExperimentalApi = true };
@@ -9381,7 +9636,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_TurnCompleted_RefreshFailurePreservesSnapshotAndRetries()
+    public async Task ChatViewModel_TurnCompleted_RefreshFailureShowsUnavailableAndRetries()
     {
         var bridge = new FakeWorkerBridge
         {
@@ -9398,7 +9653,8 @@ public sealed partial class ViewModelTests
 
         await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted });
         Assert.AreEqual(2, bridge.RateLimitCallCount);
-        Assert.AreEqual("80% remaining", vm.Usage.ToolbarText);
+        Assert.AreEqual("Usage", vm.Usage.ToolbarText);
+        Assert.AreEqual("Usage is unavailable.", vm.Usage.StatusText);
 
         await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted });
         Assert.AreEqual(3, bridge.RateLimitCallCount);
@@ -9526,6 +9782,176 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_UnidentifiedCodexUsagePushReplacesCachedCodexLimit()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            RateLimitsResult = new RateLimitsResult
+            {
+                IsSupported = true,
+                RateLimits = new RateLimitInfo { LimitId = "codex", Primary = new() { UsedPercent = 20 } },
+                RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+                {
+                    ["codex"] = new() { LimitId = "codex", Primary = new() { UsedPercent = 20 } },
+                },
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        var thread = new ThreadSummary { Id = "thread-codex-usage", ModelProviderId = "codex", ModelProviderName = "Codex" };
+        vm.Threads.Add(thread);
+        vm.SelectedThread = thread;
+        await vm.RefreshUsageAsync(force: true);
+
+        Assert.AreEqual("80% remaining", vm.Usage.ToolbarText);
+
+        await bridge.PublishRateLimitsAsync(new RateLimitsResult
+        {
+            IsSupported = true,
+            RateLimits = new RateLimitInfo { Primary = new() { UsedPercent = 70 } },
+        });
+
+        Assert.AreEqual("30% remaining", vm.Usage.ToolbarText,
+            "A push without limitId must replace the cached Codex entry instead of leaving the older value visible.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_UnidentifiedUsagePushDoesNotReplaceNonCodexLimit()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            RateLimitsResult = new RateLimitsResult
+            {
+                IsSupported = true,
+                RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+                {
+                    ["azure"] = new() { LimitId = "azure", Primary = new() { UsedPercent = 20 } },
+                },
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        vm.Threads.Add(new ThreadSummary { Id = "thread-azure-usage", ModelProviderId = "azure", ModelProviderName = "Azure" });
+        vm.SelectedThread = vm.Threads.Single();
+        await vm.RefreshUsageAsync(force: true);
+
+        Assert.AreEqual("80% remaining", vm.Usage.ToolbarText);
+
+        await bridge.PublishRateLimitsAsync(new RateLimitsResult
+        {
+            IsSupported = true,
+            RateLimits = new RateLimitInfo { Primary = new() { UsedPercent = 70 } },
+        });
+
+        Assert.AreEqual("80% remaining", vm.Usage.ToolbarText,
+            "A providerless push must not replace an active non-Codex provider snapshot.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_RateLimitsAreThreadScopedAndOldThreadResponseIsRejected()
+    {
+        using var releaseRead = new SemaphoreSlim(0, 1);
+        var bridge = new FakeWorkerBridge
+        {
+            RateLimitHandler = async call =>
+            {
+                if (call == 1)
+                {
+                    await releaseRead.WaitAsync();
+                    return UsageResult(10);
+                }
+
+                return UsageResult(60);
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        Task ready = Task.Run(() => bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready }));
+        await WaitForAsync(() => bridge.RateLimitCallCount == 1);
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-new", ModelProviderId = "codex", ModelProviderName = "Codex" };
+        releaseRead.Release();
+        await ready;
+
+        Assert.IsFalse(vm.Usage.HasData, "The first thread's delayed response cannot populate the selected thread.");
+        await vm.RefreshUsageAsync(force: true);
+
+        Assert.AreEqual("thread-new", bridge.RateLimitRequests.Last().ThreadId);
+        Assert.AreEqual("codex", bridge.RateLimitRequests.Last().ModelProviderId);
+        Assert.AreEqual("40% remaining", vm.Usage.ToolbarText);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_RateLimitsResponseForOldProviderIsRejected()
+    {
+        using var releaseRead = new SemaphoreSlim(0, 1);
+        var bridge = new FakeWorkerBridge
+        {
+            RateLimitHandler = async call =>
+            {
+                if (call == 1)
+                {
+                    await releaseRead.WaitAsync();
+                    return UsageResult(10);
+                }
+
+                return UsageResult(60);
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-provider", ModelProviderId = "codex", ModelProviderName = "Codex" };
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        Task ready = Task.Run(() => bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready }));
+        await WaitForAsync(() => bridge.RateLimitCallCount == 1);
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-provider", ModelProviderId = "bedrock", ModelProviderName = "Bedrock" };
+        releaseRead.Release();
+        await ready;
+
+        Assert.IsFalse(vm.Usage.HasData, "The old provider's delayed response cannot populate the new selection.");
+        await vm.RefreshUsageAsync(force: true);
+        Assert.AreEqual("Bedrock", vm.Usage.ProviderText);
+        Assert.IsFalse(vm.Usage.HasData, "The selected provider must not fall back to the Codex limits in the result.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_PartialRateLimitPushPreservesOtherWindowsAndValidReset()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        vm.ModelProviders.Add(new ModelProviderInfo { Id = "azure", Name = "Azure" });
+        vm.SelectedModelProviderId = "azure";
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+
+        await bridge.PublishRateLimitsAsync(new RateLimitsResult
+        {
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["azure"] = new()
+                {
+                    LimitId = "azure",
+                    Primary = new() { UsedPercent = 10, ResetsAt = DateTimeOffset.UtcNow.AddHours(2).ToUnixTimeSeconds(), WindowDurationMinutes = 300 },
+                    Secondary = new() { UsedPercent = 25, ResetsAt = DateTimeOffset.UtcNow.AddDays(2).ToUnixTimeSeconds(), WindowDurationMinutes = 10_080 },
+                },
+            },
+        });
+        await bridge.PublishRateLimitsAsync(new RateLimitsResult
+        {
+            RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+            {
+                ["azure"] = new() { LimitId = "azure", Primary = new() { UsedPercent = 20 } },
+            },
+        });
+
+        StringAssert.StartsWith(vm.Usage.PrimaryText, "5-hour limit: 80% remaining");
+        Assert.IsTrue(vm.Usage.PrimaryText.Contains("Resets", StringComparison.Ordinal));
+        Assert.IsTrue(vm.Usage.SecondaryText.StartsWith("Weekly limit: 75% remaining", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_OldGenerationPushCannotOverwriteReconnect()
     {
         var bridge = new FakeWorkerBridge { RateLimitsResult = UsageResult(20) };
@@ -9548,30 +9974,60 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_UsageRefreshFailurePreservesSnapshotAndCanRetry()
+    public async Task ChatViewModel_UsageRefreshFailureShowsUnavailableAndCanRetry()
     {
         var timeProvider = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
         var bridge = new FakeWorkerBridge
         {
             RateLimitHandler = call => call switch
             {
-                1 => Task.FromResult(UsageResult(20)),
+                1 => Task.FromResult(new RateLimitsResult
+                {
+                    RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+                    {
+                        ["azure"] = new()
+                        {
+                            LimitId = "azure",
+                            Primary = new() { UsedPercent = 20, WindowDurationMinutes = 300 },
+                            Secondary = new() { UsedPercent = 30, WindowDurationMinutes = 10_080 },
+                        },
+                    },
+                }),
                 2 => Task.FromException<RateLimitsResult>(new InvalidOperationException("transient")),
-                _ => Task.FromResult(UsageResult(60)),
+                _ => Task.FromResult(new RateLimitsResult
+                {
+                    RateLimitsByLimitId = new Dictionary<string, RateLimitInfo>
+                    {
+                        ["azure"] = new()
+                        {
+                            LimitId = "azure",
+                            Primary = new() { UsedPercent = 60, WindowDurationMinutes = 300 },
+                        },
+                    },
+                }),
             },
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false, timeProvider: timeProvider);
+        vm.ModelProviders.Add(new ModelProviderInfo { Id = "azure", Name = "Azure" });
+        vm.ModelProviders.Add(new ModelProviderInfo { Id = "bedrock", Name = "Bedrock" });
+        vm.SelectedModelProviderId = "azure";
         await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
 
         timeProvider.Advance(TimeSpan.FromSeconds(61));
         await vm.RefreshUsageAsync(force: false);
-        Assert.AreEqual("80% remaining", vm.Usage.ToolbarText);
+        Assert.AreEqual("Usage", vm.Usage.ToolbarText);
+        Assert.AreEqual("Usage is unavailable.", vm.Usage.StatusText);
+        Assert.IsFalse(vm.Usage.HasData, "Stale limits must be hidden while a refresh fails.");
         Assert.AreEqual(2, bridge.RateLimitCallCount);
 
         await vm.RefreshUsageAsync(force: false);
         Assert.AreEqual("40% remaining", vm.Usage.ToolbarText);
+        Assert.IsFalse(vm.Usage.HasSecondary, "A complete read replaces windows that the server no longer reports.");
         Assert.AreEqual(3, bridge.RateLimitCallCount, "A failed refresh must remain immediately retryable.");
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-bedrock", ModelProviderId = "bedrock", ModelProviderName = "Bedrock" };
+        Assert.IsFalse(vm.Usage.HasData, "Changing providers must clear the previous provider's cached limits.");
     }
 
     [TestMethod]
@@ -12460,6 +12916,23 @@ public sealed partial class ViewModelTests
 
         public Func<int, Task<RateLimitsResult>>? RateLimitHandler { get; set; }
 
+        public Func<GetWorktreeChangesRequest, CancellationToken, Task<WorktreeChangesResult>>? WorktreeChangesHandler { get; set; }
+
+        public System.Collections.Concurrent.ConcurrentQueue<GetWorktreeChangesRequest> WorktreeChangesRequests { get; } = new();
+
+        public Task<WorktreeChangesResult> GetWorktreeChangesAsync(
+            GetWorktreeChangesRequest request,
+            CancellationToken cancellationToken)
+        {
+            WorktreeChangesRequests.Enqueue(request);
+            return WorktreeChangesHandler?.Invoke(request, cancellationToken)
+                ?? Task.FromResult(new WorktreeChangesResult
+                {
+                    Availability = WorktreeChangesAvailability.Unavailable,
+                    UnavailableReason = "Worktree changes are unavailable for this test connection.",
+                });
+        }
+
         public Func<string?, CancellationToken, Task<ThreadPage>>? ListThreadsHandler { get; set; }
 
         public Func<ListThreadsRequest, CancellationToken, Task<ThreadPage>>? ListThreadsRequestHandler { get; set; }
@@ -13152,8 +13625,11 @@ public sealed partial class ViewModelTests
         public Task<RateLimitsResult> GetRateLimitsAsync(GetRateLimitsRequest request, CancellationToken cancellationToken)
         {
             RateLimitCallCount++;
+            RateLimitRequests.Add(request);
             return RateLimitHandler?.Invoke(RateLimitCallCount) ?? Task.FromResult(RateLimitsResult);
         }
+
+        public List<GetRateLimitsRequest> RateLimitRequests { get; } = [];
 
         public NetworkDiagnosticsResult NetworkDiagnosticsResult { get; set; } = new();
 

@@ -104,3 +104,30 @@
 - [x] MCP設定候補の検出、環境変数参照の抽出、不完全な読み取り、config由来の転送、評価用上書き、安全でない名前の拒否を検証する決定的なCoreテストを追加。
 - [x] `McpEnvironmentVariableConfigReaderTests` と `CodexProcessHostTests` のRelease対象テストを実行。成功27件、失敗0件、スキップ0件。Releaseソリューションビルドは警告0件・エラー0件。
 - [x] ClaudeのPR全体レビューでローダー変数の拒否範囲と複数行設定の走査に関する軽微な問題を確認。拒否対象を限定し、複数行値の状態を追跡して回帰テストを追加。Claudeの最終レビューで対応が必要な指摘はなく、コメント内の `=` の扱いも `FindUnquotedEquals` で確認しました。
+
+### 2026-12-12: Codex CLI 0.175.0対応（#384–#389）
+
+追跡先は [Issue #384](https://github.com/kkamegawa/vsextensionforcodex/issues/384) と子Issue #385–#389 です。承認済み計画: [Codex CLI 0.175 support](https://github.com/kkamegawa/vsextensionforcodex/wiki/codex-cli-0-175-support)。
+
+- [x] 目標を0.175.0、最低要件を0.171.0に設定。必要操作で明確な非互換が示されない限り、安定版0.170.xも引き続き使用可能にしました。
+- [x] 契約マニフェスト、バージョンゲート、パッケージハッシュ、インストーラーの固定バージョン、CI/Releaseメタデータ、日英セットアップガイドを更新。x64の0.170.0、0.171.0、0.175.0で4種類のsandbox設定によるApp Server起動を確認しました。
+- [x] 0.171.0～0.174.0と0.175.0のstable/experimentalスキーマを比較し、0.170.0～0.175.0のstable/experimentalメソッド面を検証しました。
+- [x] スレッド単位のprovider利用状況と月次支出、情報表示のみのmanaged `requirements.allowLocal` 診断、読み取り専用のステージ済み・未ステージ・未追跡worktree変更と上限付き差分を実装しました。
+- [x] Claudeレビューを受け、worktree読み取り時のリポジトリ／サブモジュールのcontent filter実行を防止し、ネストした未追跡リポジトリは他の変更を無効化せず除外、rename元パスの区分を修正しました。さらにリクエスト世代・キャンセル所有権とUIスレッド上の状態更新を修正しました。
+- [x] 最終Releaseソリューションビルドは警告0件・エラー0件。Coreテスト998件成功、環境依存のスキップ5件。UIテスト844件成功、環境依存のスキップ1件。契約マニフェスト検証と差分の空白チェックも成功しました。
+- [x] ユーザーの判断により、BedrockとEnterpriseの実環境評価は免除。どちらも未検証です。
+- [ ] Windows Arm64のネイティブ起動確認と、公開ブランチのGitHub CIを完了する。CIの互換性ジョブはサポート対象の最低版0.171.0と上限版0.177.3だけを対象にする。
+- [ ] Visual Studio Experimental Instanceの表示・アクセシビリティ確認を完了する。WindowsからLinuxへの実接続確認は免除され、未検証のままです。リモート差分表示は #392 で別途追跡します。
+- [ ] 残る統合受け入れ証跡を記録するまで、#389と親Issue #384をオープンのままにします。
+
+### 2026-12-12: PR #390 Copilotレビュー対応
+
+- [x] 未解決だったCopilotスレッド13件に対応しました。利用量の原子的な反映、worktree要求のスコープと選択変更時のリセット、provider単位の利用量読み取りと通知、カスタムproviderでの利用量表示、rate-limitの安全なマージ、外側のspend-controlフラグを修正しました。
+- [x] Releaseソリューションビルドは警告0件・エラー0件。Release Coreテストは1,007件成功、環境依存のスキップ5件、失敗0件。Release UIテストは863件成功、環境依存のスキップ3件、失敗0件。
+- [x] このローカルビルドでは、固定版0.171.0のCLI実行ファイルが環境になかったため、既存の0.171.0スキーマを使用しました。この実行に限りスキーマキャッシュ検証を迂回しています。生成スキーマや検証迂回はコミットしていません。
+- [x] GitHub Actions CI run #504でPR #390のレビュー対応を検証しました。contract-manifest、0.171.0/0.177.3のスキーマ生成・検証、Releaseビルド、Core/UIテスト、ARM64 smoke checkが成功しました。
+- [ ] Visual Studio Experimental Instanceでの受け入れ確認は未完了です。WindowsからLinuxへの実接続確認は免除・未検証です。リモート差分表示は #392 で別途追跡します。
+### 2026-12-12: Windows x64 での GPT-6.3 Astra
+
+- [x] 公式の 0.177.1 と 0.177.3 の Windows x64 パッケージおよび実行ファイルのハッシュを検証しました。両版で PR #390 の Worker が Ready になり、一覧に Astra を返しました。両版の App Server で ChatGPT にサインインし、一時的な会話で Astra の短いテキスト応答を確認しました。
+- [x] #385 が追跡する 0.175.0 のリリース検証とは別に、Astra の最低要件を 0.177.1、Windows x64 の推奨を 0.177.3 と記載しました。Astra の Visual Studio 実画面、Windows Arm64、リモート接続は未検証です。

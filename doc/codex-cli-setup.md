@@ -2,10 +2,11 @@
 
 [日本語](codex-cli-setup_ja.md) · [README](../README.md)
 
-This guide covers the extension's current implementation and Codex CLI 0.170–0.174 compatibility. The formal minimum is **0.171.0**; stable **0.170.x** remains accepted in compatibility mode unless a required operation is demonstrably incompatible. Versions below 0.170.0 and all prereleases below stable 0.171.0 (including 0.171.0 prereleases) are rejected. Regression checks are pinned to **0.171.0**, **0.172.0**, and **0.173.0**; **0.174.0** is the current target and recommended version. Start with local mode. The **Connection target** flyout selects where App Server runs; it does not install Codex or choose a CLI executable. When it says **Connected to: Local** and **No remote profiles**, a remote profile is unnecessary for normal use.
+This guide covers the extension's current implementation and Codex CLI 0.170–0.175 compatibility. The formal minimum is **0.171.0**; stable **0.170.x** remains accepted in compatibility mode unless a required operation is demonstrably incompatible. Versions below 0.170.0 and all prereleases below stable 0.171.0 (including 0.171.0 prereleases) are rejected. Regression checks are pinned to **0.171.0**, **0.172.0**, **0.173.0**, and **0.174.0**; **0.175.0** is the current target and recommended version. Start with local mode. The **Connection target** flyout selects where App Server runs; it does not install Codex or choose a CLI executable. When it says **Connected to: Local** and **No remote profiles**, a remote profile is unnecessary for normal use.
 
 ## Contents
 
+- [GPT-6.3 Astra](#gpt-63-astra)
 - [1. Choose the connection mode](#1-choose-the-connection-mode)
 - [2. Install the complete Windows CLI package](#2-install-the-complete-windows-cli-package)
 - [3. Authenticate the same CLI](#3-authenticate-the-same-cli)
@@ -16,6 +17,14 @@ This guide covers the extension's current implementation and Codex CLI 0.170–0
 - [8. Reconnect, rotate a token, or return to local](#8-reconnect-rotate-a-token-or-return-to-local)
 - [9. Diagnose configuration problems](#9-diagnose-configuration-problems)
 - [10. References and validation boundary](#10-references-and-validation-boundary)
+
+## GPT-6.3 Astra
+
+When you sign in with ChatGPT, GPT-6.3 Astra requires Codex CLI **0.177.1 or later** and model access for your account and workspace. Access rolls out in stages. [OpenAI's Codex model guidance](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+
+For Astra on Windows x64, use the [complete 0.177.3 package](https://github.com/openai/codex/releases/tag/rust-v0.177.3). In local mode, set `CODEX_PATH` to the new package's `bin\codex.exe` and restart Visual Studio. In remote mode, have the server operator update the CLI on the App Server host, then reconnect. Select **GPT-6.3 Astra** in a new conversation once it appears in the model list.
+
+On Windows x64, 0.177.1 and 0.177.3 both returned Astra in the extension Worker's model list. With ChatGPT sign-in, each App Server also completed a short text turn using Astra. This check covered the local Worker and App Server. Visual Studio rendering, Windows Arm64 and remote sessions were outside this check. The general contract and release validation target is **0.175.0**.
 
 ## 1. Choose the connection mode
 
@@ -36,7 +45,7 @@ The extension provides no remote installation, server lifecycle management or fi
 
 Requirements: Windows x64 or Arm64; Visual Studio 2026 **18.12+**; an account/provider usable by Codex; and the extension VSIX.
 
-1. Follow the official `rust-v0.174.0` release link in [README Requirements](../README.md#requirements).
+1. Follow the official `rust-v0.175.0` release link in [README Requirements](../README.md#requirements).
 2. Download `codex-package-x86_64-pc-windows-msvc.tar.gz` for x64 or `codex-package-aarch64-pc-windows-msvc.tar.gz` for Arm64.
 3. Use the complete package. Keep its directory layout, including `bin\codex.exe`, `bin\codex-code-mode-host.exe` and `codex-resources\`. A standalone executable can initialize successfully while tool calls fail with `failed to spawn code-mode host`.
 4. Compare the downloaded archive SHA-256 with the digest for that exact asset on the release page. In `app-server-contract.json`, `packageSha256` is the archive digest and `sha256` is the digest for the extracted `bin\codex.exe`; `scripts/install-codex.ps1` verifies both.
@@ -50,7 +59,7 @@ $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
 if ($expectedHash -notmatch '^[0-9a-fA-F]{64}$' -or $actualHash -ine $expectedHash) {
     throw 'Package SHA-256 mismatch.'
 }
-$codexInstall = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\0.174.0'
+$codexInstall = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\0.175.0'
 New-Item -ItemType Directory -Force -Path $codexInstall | Out-Null
 tar -xzf $archive -C $codexInstall
 if ($LASTEXITCODE -ne 0) { throw 'Package extraction failed.' }
@@ -62,8 +71,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $codexInstall 'bin\codex-code-mode-h
     throw 'The complete CLI package is required.'
 }
 $version = & $codexExe --version
-if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne 'codex-cli 0.174.0') {
-    throw 'Expected codex-cli 0.174.0.'
+if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne 'codex-cli 0.175.0') {
+    throw 'Expected codex-cli 0.175.0.'
 }
 $env:CODEX_PATH = $codexExe
 [Environment]::SetEnvironmentVariable('CODEX_PATH', $codexExe, 'User')
@@ -203,7 +212,7 @@ The Preview notice in the supplied screen includes a warning about unavailable p
 
 The server operator must prepare these items **before** filling in the Visual Studio profile:
 
-1. CLI 0.174.0 with its complete platform package and working tool helpers.
+1. CLI 0.175.0 with its complete platform package and working tool helpers.
 2. Provider authentication for the server process user; verify `login status` on that host.
 3. The same working tree, accessible through the server root. Keep contents synchronized through your existing workspace/storage process.
 4. A high-entropy bearer token and an authenticated WebSocket listener.
@@ -221,8 +230,8 @@ On a **Windows server, PowerShell 7**, create a private parent directory first a
 ~~~powershell
 $serverCodex = (Resolve-Path -LiteralPath (Read-Host 'Server codex.exe path')).Path
 $serverVersion = & $serverCodex --version
-if ($LASTEXITCODE -ne 0 -or $serverVersion.Trim() -ne 'codex-cli 0.174.0') {
-    throw 'Expected codex-cli 0.174.0 on the server.'
+if ($LASTEXITCODE -ne 0 -or $serverVersion.Trim() -ne 'codex-cli 0.175.0') {
+    throw 'Expected codex-cli 0.175.0 on the server.'
 }
 & $serverCodex login status
 if ($LASTEXITCODE -ne 0) { throw 'Sign in as the server process user first.' }
@@ -247,12 +256,12 @@ $listenUri = Read-Host 'App Server ws listener URI'
 
 Keep the token file private using your normal access-control process. This foreground command runs until you stop it.
 
-On a **macOS/Linux server, bash**, first install the complete 0.174.0 package for that host using its official release assets. OpenSSL is needed for this token-generation example:
+On a **macOS/Linux server, bash**, first install the complete 0.175.0 package for that host using its official release assets. OpenSSL is needed for this token-generation example:
 
 ~~~bash
 read -r -p 'Server codex executable path: ' server_codex
 server_version=$("$server_codex" --version) || exit 1
-[ "$server_version" = "codex-cli 0.174.0" ] || { printf 'Expected codex-cli 0.174.0.\n' >&2; exit 1; }
+[ "$server_version" = "codex-cli 0.175.0" ] || { printf 'Expected codex-cli 0.175.0.\n' >&2; exit 1; }
 "$server_codex" login status || exit 1
 read -r -p 'New absolute local token-file path: ' server_token_file
 case "$server_token_file" in /*) ;; *) printf 'Use an absolute path.\n' >&2; exit 1 ;; esac
@@ -340,7 +349,7 @@ The local CLI child forwards a fixed environment allowlist including `PATH`, `PA
 - [README](../README.md): official release links, current requirements and abbreviated setup.
 - [Slash commands](slash-commands.md): command syntax and permission semantics.
 - [Remote connection design](secure-remote-connection-design.md), [path/owner isolation](path-state-isolation-design.md) and [connection/history recovery](connection-history-recovery-design.md): implementation boundaries.
-- [Pinned contract](../app-server-contract.json): formal minimum 0.171.0, stable 0.170.0 compatibility release, `targetVersion` 0.174.0, and regression baselines 0.171.0, 0.172.0, and 0.173.0.
+- [Pinned contract](../app-server-contract.json): formal minimum 0.171.0, stable 0.170.0 compatibility release, `targetVersion` 0.175.0, and regression baselines 0.171.0, 0.172.0, 0.173.0, and 0.174.0.
 - Official OpenAI documentation topics: **Codex CLI**, **Authentication**, **Config basics**, **Codex App Server**. Deployment-specific endpoints in this guide are placeholders; replace them with operator-provided values. Scripts prompt for actual values.
 
-This guide was checked against source, CLI 0.159.1 `app-server --help` and official guidance. The 2026-10-12 same-PC loopback test initially found a product bug: credential loading changed the owner partition without advancing its generation, leaving the UI at **Connecting / Checking account**. The repaired source advances that owner generation and publishes the finalized Connecting before initialization events. Retesting the SDK-deployed extension 0.2.1.0 with the complete 0.159.1 Windows package and an existing ChatGPT login passed UI health checks, Local-to-Remote connection (**Ready / Signed in**), a real model response, a read of the test workspace marker, and manual reconnect after correcting a rejected bearer token. The externally managed server stayed running throughout. A separate fresh IDE launch with the remote profile already selected rendered **Ready / Signed in**, CLI 0.159.1 and **Connected to: Loopback test**, with the Worker connected to the external listener and no local CLI child. This test did not cover a different computer, TLS, cross-OS mapping, attachments, server-side token rotation, or a fresh provider login. For the 0.162.1 contract, `codex app-server --help` was confirmed identical to 0.159.1, and the official 0.162.1 Windows x64 executable completed `initialize`. The loopback, TLS and remote scenarios above were not repeated with 0.162.1. These connection tests are historical and do not establish the current CLI support policy. The current formal minimum is 0.171.0; stable 0.170.x is accepted in compatibility mode unless a required operation is demonstrably incompatible, while versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. The current target and recommended version is 0.174.0, with regression pins 0.171.0, 0.172.0, and 0.173.0.
+This guide was checked against source, CLI 0.159.1 `app-server --help` and official guidance. The 2026-10-12 same-PC loopback test initially found a product bug: credential loading changed the owner partition without advancing its generation, leaving the UI at **Connecting / Checking account**. The repaired source advances that owner generation and publishes the finalized Connecting before initialization events. Retesting the SDK-deployed extension 0.2.1.0 with the complete 0.159.1 Windows package and an existing ChatGPT login passed UI health checks, Local-to-Remote connection (**Ready / Signed in**), a real model response, a read of the test workspace marker, and manual reconnect after correcting a rejected bearer token. The externally managed server stayed running throughout. A separate fresh IDE launch with the remote profile already selected rendered **Ready / Signed in**, CLI 0.159.1 and **Connected to: Loopback test**, with the Worker connected to the external listener and no local CLI child. This test did not cover a different computer, TLS, cross-OS mapping, attachments, server-side token rotation, or a fresh provider login. For the 0.162.1 contract, `codex app-server --help` was confirmed identical to 0.159.1, and the official 0.162.1 Windows x64 executable completed `initialize`. The loopback, TLS and remote scenarios above were not repeated with 0.162.1. These connection tests are historical and do not establish the current CLI support policy. The current formal minimum is 0.171.0; stable 0.170.x is accepted in compatibility mode unless a required operation is demonstrably incompatible, while versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. The current target and recommended version is 0.175.0, with regression pins 0.171.0, 0.172.0, 0.173.0, and 0.174.0.

@@ -321,7 +321,9 @@ public sealed partial class CodexSessionServiceTests
     [DataRow("0.172.0", CodexFeatureTier.Tier172, false)]
     [DataRow("0.173.0", CodexFeatureTier.Tier173, false)]
     [DataRow("0.174.0", CodexFeatureTier.Tier174, false)]
-    [DataRow("0.174.1", CodexFeatureTier.Tier174, true)]
+    [DataRow("0.174.1", CodexFeatureTier.Tier174, false)]
+    [DataRow("0.175.0", CodexFeatureTier.Tier175, false)]
+    [DataRow("0.175.1", CodexFeatureTier.Tier175, true)]
     public async Task InitializeAssignsTheFeatureTierOrRejectsTheServer(string version, CodexFeatureTier expected, bool newer)
     {
         var connection = new RecordingConnection
@@ -3040,7 +3042,7 @@ public sealed partial class CodexSessionServiceTests
                 ThreadId = "thread-1",
             },
             CancellationToken.None);
-        RateLimitsResult rateLimits = await service.GetRateLimitsAsync(CancellationToken.None);
+        RateLimitsResult rateLimits = await service.GetRateLimitsAsync(null, CancellationToken.None);
 
         Assert.IsTrue(compact.IsSupported);
         Assert.AreEqual("thread-review", review.ReviewThreadId);
@@ -3800,6 +3802,36 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task BoundedProcessRunner_CapturesGitStatusLargerThanPreviousLimit()
+    {
+        BoundedProcessResult result = await BoundedProcessRunner.RunAsync(
+            "powershell.exe",
+            ["-NoProfile", "-Command", "$text = 'x' * 300000; [Console]::Write($text)"],
+            Path.GetTempPath(),
+            TimeSpan.FromSeconds(15),
+            CancellationToken.None);
+
+        Assert.AreEqual(0, result.ExitCode);
+        Assert.AreEqual(300000, result.StandardOutput.Length);
+        Assert.IsFalse(result.StandardOutputTruncated);
+    }
+
+    [TestMethod]
+    public async Task BoundedProcessRunner_ReportsWhenOutputExceedsItsCaptureLimit()
+    {
+        BoundedProcessResult result = await BoundedProcessRunner.RunAsync(
+            "powershell.exe",
+            ["-NoProfile", "-Command", "$text = 'x' * 5000000; [Console]::Write($text)"],
+            Path.GetTempPath(),
+            TimeSpan.FromSeconds(15),
+            CancellationToken.None);
+
+        Assert.AreEqual(0, result.ExitCode);
+        Assert.AreEqual(4 * 1024 * 1024, result.StandardOutput.Length);
+        Assert.IsTrue(result.StandardOutputTruncated);
+    }
+
+    [TestMethod]
     public async Task GetRateLimitsAsync_MissingUsedPercent_RemainsUnknown()
     {
         var connection = new RecordingConnection
@@ -3818,11 +3850,110 @@ public sealed partial class CodexSessionServiceTests
         await using var service = CreateService();
         await service.InitializeAsync(connection, Options(), CancellationToken.None);
 
-        RateLimitsResult result = await service.GetRateLimitsAsync(CancellationToken.None);
+        RateLimitsResult result = await service.GetRateLimitsAsync(null, CancellationToken.None);
 
         Assert.IsNull(result.RateLimits?.Primary?.UsedPercent);
         Assert.AreEqual(1_800_000_000L, result.RateLimits?.Primary?.ResetsAt);
         Assert.AreEqual(300L, result.RateLimits?.Primary?.WindowDurationMinutes);
+    }
+
+    [TestMethod]
+    public async Task GetRateLimitsAsync_SendsThreadAndPreservesIndividualSpendWireValues()
+    {
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) => method == "account/rateLimits/read"
+                ? JsonSerializer.SerializeToElement(new
+                {
+                    usageUnavailable = false,
+                    rateLimits = new
+                    {
+                        limitId = "azure",
+                        individualLimit = new
+                        {
+                            unit = "usd",
+                            used = "12345678901234567890.123456789",
+                            limit = "unlimited",
+                            remainingPercent = 75,
+                            resetsAt = 1_800_000_000L,
+                        },
+                        spendControlReached = true,
+                    },
+                })
+                : JsonSerializer.SerializeToElement(new { }),
+        };
+        connection.GatewayOAuthReadHandler = (parameters, _) =>
+        {
+            JsonElement request = JsonSerializer.SerializeToElement(parameters);
+            bool isAzure = request.ValueKind == JsonValueKind.Object
+                && request.TryGetProperty("modelProvider", out JsonElement provider)
+                && provider.GetString() == "azure";
+            return Task.FromResult(JsonSerializer.SerializeToElement(new
+            {
+                providerId = isAzure ? "azure" : "openai",
+                providerName = isAzure ? "Azure" : "OpenAI",
+                required = false,
+                status = (string?)null,
+            }));
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        RateLimitsResult result = await service.GetRateLimitsAsync("thread-42", CancellationToken.None, "azure");
+        JsonElement parameters = ParametersFor(connection, "account/rateLimits/read");
+
+        Assert.AreEqual("thread-42", parameters.GetProperty("threadId").GetString());
+        JsonElement oauthParameters = JsonSerializer.SerializeToElement(connection.Requests.Last(request => request.Method == "account/gatewayOAuth/read").Parameters, WireJsonOptions);
+        Assert.AreEqual("azure", oauthParameters.GetProperty("modelProvider").GetString());
+        Assert.IsFalse(result.UsageUnavailable);
+        Assert.AreEqual("12345678901234567890.123456789", result.RateLimits?.IndividualLimit?.Used);
+        Assert.AreEqual("unlimited", result.RateLimits?.IndividualLimit?.Limit);
+        Assert.AreEqual("usd", result.RateLimits?.IndividualLimit?.Unit);
+        Assert.AreEqual(75, result.RateLimits?.IndividualLimit?.RemainingPercent);
+        Assert.AreEqual(1_800_000_000L, result.RateLimits?.IndividualLimit?.ResetsAt);
+        Assert.AreEqual(true, result.RateLimits?.SpendControlReached);
+    }
+
+    [TestMethod]
+    public async Task GetRateLimitsAsync_UnavailableProviderIsReportedWithoutRawErrorText()
+    {
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) => method == "account/rateLimits/read"
+                ? JsonSerializer.SerializeToElement(new { usageUnavailable = true, error = "private endpoint details" })
+                : JsonSerializer.SerializeToElement(new { }),
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        RateLimitsResult result = await service.GetRateLimitsAsync("thread-42", CancellationToken.None);
+
+        Assert.IsTrue(result.UsageUnavailable);
+        Assert.IsNull(result.UnavailableReason);
+    }
+
+    [TestMethod]
+    public async Task GetRateLimitsAsync_MalformedProviderEntriesAreIgnoredSafely()
+    {
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) => method == "account/rateLimits/read"
+                ? JsonSerializer.SerializeToElement(new
+                {
+                    rateLimits = 42,
+                    rateLimitsByLimitId = new { bedrock = false },
+                })
+                : JsonSerializer.SerializeToElement(new { }),
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        RateLimitsResult result = await service.GetRateLimitsAsync("thread-42", CancellationToken.None);
+
+        Assert.IsNull(result.RateLimits);
+        Assert.AreEqual(1, result.RateLimitsByLimitId.Count);
+        Assert.IsNull(result.RateLimitsByLimitId["bedrock"].Primary);
+        Assert.IsNull(result.RateLimitsByLimitId["bedrock"].IndividualLimit);
     }
 
     [TestMethod]

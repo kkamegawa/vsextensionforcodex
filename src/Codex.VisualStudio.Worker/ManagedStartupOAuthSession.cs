@@ -182,7 +182,14 @@ internal sealed class ManagedStartupOAuthSession : IAsyncDisposable
                 throw new InvalidOperationException("The configuration server requirements could not be validated after sign-in.");
             }
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // A canceled line read may still be pending at the stream level. Stopping the
+            // managed-startup child below closes its pipes before this reader can be reused.
+            await SendCancelAndStopAsync().ConfigureAwait(false);
+            throw;
+        }
+        catch (OperationCanceledException)
         {
             if (Volatile.Read(ref userCancelRequested) != 0)
             {
@@ -536,6 +543,7 @@ internal sealed class BoundedLineReader
     private int bufferOffset;
     private int bufferLength;
     private bool endOfStream;
+    private bool readWasAbandoned;
 
     public BoundedLineReader(TextReader reader)
     {
@@ -545,6 +553,11 @@ internal sealed class BoundedLineReader
     public async Task<string?> ReadLineAsync(int maximumLength, bool throwIfTooLong, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumLength);
+
+        if (readWasAbandoned)
+        {
+            throw new InvalidOperationException("The line reader cannot be reused after a canceled read.");
+        }
 
         if (endOfStream)
         {
@@ -557,7 +570,20 @@ internal sealed class BoundedLineReader
         {
             if (bufferOffset >= bufferLength)
             {
-                bufferLength = await reader.ReadAsync(buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                Task<int> read = reader.ReadAsync(buffer.AsMemory(), cancellationToken).AsTask();
+                try
+                {
+                    bufferLength = await read.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // Some TextReader implementations ignore cancellation. Retain an observer
+                    // for the late read and make this buffer unusable before it can be modified.
+                    readWasAbandoned = true;
+                    _ = ObserveAbandonedReadAsync(read);
+                    throw;
+                }
+
                 bufferOffset = 0;
                 if (bufferLength == 0)
                 {
@@ -589,6 +615,18 @@ internal sealed class BoundedLineReader
                     throw new InvalidDataException("The input line exceeded its configured limit.");
                 }
             }
+        }
+    }
+
+    private static async Task ObserveAbandonedReadAsync(Task<int> read)
+    {
+        try
+        {
+            await read.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The caller terminates the child process after cancellation; the late pipe error is expected.
         }
     }
 }

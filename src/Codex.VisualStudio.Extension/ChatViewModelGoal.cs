@@ -108,6 +108,7 @@ public sealed partial class ChatViewModel
 
     private void OnGoalThreadChanged(string? threadId)
     {
+        SlashCommands.ClearStatusAnnouncement();
         ResetGoalProjectionCore(threadId);
         if (!string.IsNullOrWhiteSpace(threadId))
         {
@@ -233,22 +234,26 @@ public sealed partial class ChatViewModel
         ReevaluateGoalStop();
     }
 
-    private void ApplyGoalCommandResult(OwnerSnapshot owner, string threadId, long projectionRevision, ThreadGoalInfo? goal)
+    private bool IsCurrentGoalCommandProjection(OwnerSnapshot owner, string threadId, long projectionRevision)
+        => IsCurrentOwner(owner)
+            && projectionRevision == goalProjectionRevision
+            && string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal)
+            && string.Equals(goalProjectionThreadId, threadId, StringComparison.Ordinal);
+
+    private bool ApplyGoalCommandResult(OwnerSnapshot owner, string threadId, long projectionRevision, ThreadGoalInfo? goal)
     {
         lock (goalStateLock)
         {
-            if (!IsCurrentOwner(owner)
-                || projectionRevision != goalProjectionRevision
-                || !string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal))
+            if (!IsCurrentGoalCommandProjection(owner, threadId, projectionRevision))
             {
-                return;
+                return false;
             }
 
-            goalProjectionThreadId = threadId;
             ApplyDefinitiveGoal(goal);
         }
 
         NotifyGoalPresentationChanged();
+        return true;
     }
 
     private bool IsGoalStopTurnRunning()
