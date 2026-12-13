@@ -163,6 +163,53 @@ public sealed class GitWorktreeChangesReaderTests
     }
 
     [TestMethod]
+    public async Task ReadAsync_PreservesChangesWhenSelectedDiffFails()
+    {
+        string root = Path.GetTempPath();
+        BoundedProcessRun run = (_, arguments, _, _, _) =>
+        {
+            string response = arguments.Contains("--show-toplevel", StringComparer.Ordinal)
+                ? root + Environment.NewLine
+                : arguments.Contains("--absolute-git-dir", StringComparer.Ordinal)
+                    ? Path.Combine(root, ".git") + Environment.NewLine
+                    : arguments.Contains("config", StringComparer.Ordinal)
+                        ? string.Empty
+                    : arguments.Contains("status", StringComparer.Ordinal)
+                        ? " M src/retained.cs\0"
+                        : string.Empty;
+            int exitCode = arguments.Contains("diff", StringComparer.Ordinal) ? 128 : 0;
+            return Task.FromResult(new BoundedProcessResult(exitCode, response, string.Empty, TimedOut: false));
+        };
+        var reader = new GitWorktreeChangesReader(run);
+
+        WorktreeChangesResult result = await reader.ReadAsync(
+            root,
+            WorktreeChangeCategory.Unstaged,
+            "src/retained.cs",
+            CancellationToken.None);
+
+        Assert.AreEqual(WorktreeChangesAvailability.Available, result.Availability);
+        Assert.AreEqual(1, result.Changes.Count);
+        Assert.AreEqual("src/retained.cs", result.Changes.Single().RelativePath);
+        Assert.AreEqual("src/retained.cs", result.SelectedRelativePath);
+        Assert.AreEqual("The selected diff is unavailable.", result.SelectedDiff);
+
+        BoundedProcessRun timeoutRun = (fileName, arguments, directory, timeout, cancellationToken)
+            => arguments.Contains("diff", StringComparer.Ordinal)
+                ? Task.FromResult(new BoundedProcessResult(null, string.Empty, string.Empty, TimedOut: true))
+                : run(fileName, arguments, directory, timeout, cancellationToken);
+        WorktreeChangesResult timedOut = await new GitWorktreeChangesReader(timeoutRun).ReadAsync(
+            root,
+            WorktreeChangeCategory.Unstaged,
+            "src/retained.cs",
+            CancellationToken.None);
+
+        Assert.AreEqual(WorktreeChangesAvailability.Available, timedOut.Availability);
+        Assert.AreEqual(1, timedOut.Changes.Count);
+        Assert.AreEqual("Git did not respond before the timeout.", timedOut.SelectedDiff);
+    }
+
+    [TestMethod]
     public async Task ReadAsync_TruncatesDiffWithoutSplittingSurrogatePair()
     {
         string root = Path.GetTempPath();
@@ -292,7 +339,7 @@ public sealed class GitWorktreeChangesReaderTests
         Assert.AreEqual("Git status did not respond before the timeout.", timeout.UnavailableReason);
 
         WorktreeChangesResult oversized = await ReadWithStatus(new BoundedProcessResult(
-            0, new string('x', 256 * 1024), string.Empty, false));
+            0, new string('x', 4 * 1024 * 1024), string.Empty, false));
         Assert.AreEqual(WorktreeChangesAvailability.Unavailable, oversized.Availability);
         Assert.AreEqual("Git status output exceeds the review size limit.", oversized.UnavailableReason);
 
@@ -301,6 +348,45 @@ public sealed class GitWorktreeChangesReaderTests
         Assert.AreEqual(WorktreeChangesAvailability.Available, tooMany.Availability);
         Assert.AreEqual(501, tooMany.TotalCount);
         Assert.HasCount(500, tooMany.Changes);
+    }
+
+    [TestMethod]
+    public async Task ReadAsync_ShowsFirstFiveHundredChangesWhenStatusExceedsPreviousOutputLimit()
+    {
+        string root = Path.GetTempPath();
+        string gitDirectory = Path.Combine(root, ".git");
+        string path = new string('a', 450);
+        string manyChanges = string.Concat(Enumerable.Range(0, 10_000)
+            .Select(index => $"?? {index:D4}-{path}\0"));
+        Assert.IsTrue(manyChanges.Length > 4 * 1024 * 1024);
+        string capturedStatus = manyChanges[..(4 * 1024 * 1024)];
+        BoundedProcessRun run = (_, arguments, _, _, _) =>
+        {
+            string response = arguments.Contains("--show-toplevel", StringComparer.Ordinal)
+                ? root + Environment.NewLine
+                : arguments.Contains("--absolute-git-dir", StringComparer.Ordinal)
+                    ? gitDirectory + Environment.NewLine
+                    : arguments.Contains("config", StringComparer.Ordinal)
+                        ? string.Empty
+                    : arguments.Contains("status", StringComparer.Ordinal)
+                        ? capturedStatus
+                        : string.Empty;
+            var result = new BoundedProcessResult(0, response, string.Empty, TimedOut: false);
+            return Task.FromResult(arguments.Contains("status", StringComparer.Ordinal)
+                ? result with { StandardOutputTruncated = true }
+                : result);
+        };
+
+        WorktreeChangesResult result = await new GitWorktreeChangesReader(run).ReadAsync(
+            root,
+            null,
+            null,
+            CancellationToken.None);
+
+        Assert.AreEqual(WorktreeChangesAvailability.Available, result.Availability);
+        Assert.AreEqual(500, result.TotalCount, "Truncated status reports the number of visible changes as a lower bound.");
+        Assert.HasCount(500, result.Changes);
+        Assert.IsTrue(result.HasMoreChanges);
     }
 
     [TestMethod]
@@ -362,7 +448,7 @@ public sealed class GitWorktreeChangesReaderTests
             Write(linkedRoot, "linked change.cs", "linked worktree content\n");
             var reader = new GitWorktreeChangesReader();
             WorktreeChangesResult linkedStatus = await reader.ReadAsync(linkedNested, null, null, CancellationToken.None);
-            Assert.AreEqual(WorktreeChangesAvailability.Available, linkedStatus.Availability);
+            Assert.AreEqual(WorktreeChangesAvailability.Available, linkedStatus.Availability, linkedStatus.UnavailableReason);
             Assert.IsTrue(linkedStatus.Changes.Any(item => item.Category == WorktreeChangeCategory.Untracked && item.RelativePath == "linked change.cs"));
 
             Write(root, "both.cs", "staged version\n");

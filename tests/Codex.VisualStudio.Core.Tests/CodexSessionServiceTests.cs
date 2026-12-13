@@ -3802,6 +3802,36 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task BoundedProcessRunner_CapturesGitStatusLargerThanPreviousLimit()
+    {
+        BoundedProcessResult result = await BoundedProcessRunner.RunAsync(
+            "powershell.exe",
+            ["-NoProfile", "-Command", "$text = 'x' * 300000; [Console]::Write($text)"],
+            Path.GetTempPath(),
+            TimeSpan.FromSeconds(15),
+            CancellationToken.None);
+
+        Assert.AreEqual(0, result.ExitCode);
+        Assert.AreEqual(300000, result.StandardOutput.Length);
+        Assert.IsFalse(result.StandardOutputTruncated);
+    }
+
+    [TestMethod]
+    public async Task BoundedProcessRunner_ReportsWhenOutputExceedsItsCaptureLimit()
+    {
+        BoundedProcessResult result = await BoundedProcessRunner.RunAsync(
+            "powershell.exe",
+            ["-NoProfile", "-Command", "$text = 'x' * 5000000; [Console]::Write($text)"],
+            Path.GetTempPath(),
+            TimeSpan.FromSeconds(15),
+            CancellationToken.None);
+
+        Assert.AreEqual(0, result.ExitCode);
+        Assert.AreEqual(4 * 1024 * 1024, result.StandardOutput.Length);
+        Assert.IsTrue(result.StandardOutputTruncated);
+    }
+
+    [TestMethod]
     public async Task GetRateLimitsAsync_MissingUsedPercent_RemainsUnknown()
     {
         var connection = new RecordingConnection

@@ -12,6 +12,34 @@ public sealed class WorktreeChangesPresentationTests
     private static readonly XNamespace Presentation = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
 
     [TestMethod]
+    public void Apply_ShowsWhenTheCappedChangeCountIsOnlyALowerBound()
+    {
+        var presentation = new WorktreeChangesPresentation();
+        WorktreeChangeItem[] changes = Enumerable.Range(0, 500)
+            .Select(index => new WorktreeChangeItem
+            {
+                Category = WorktreeChangeCategory.Untracked,
+                RelativePath = $"src/new-{index}.cs",
+                ChangeKind = "Untracked",
+            })
+            .ToArray();
+
+        presentation.Apply(
+            new WorktreeChangesResult
+            {
+                Availability = WorktreeChangesAvailability.Available,
+                Changes = changes,
+                TotalCount = 500,
+                HasMoreChanges = true,
+            },
+            new SafeMarkdownService(),
+            japanese: false,
+            _ => Task.CompletedTask);
+
+        Assert.AreEqual("At least 500 changes; showing the first 500.", presentation.StatusText);
+    }
+
+    [TestMethod]
     public void Apply_SelectionRefreshPreservesExistingChangeButtons()
     {
         var presentation = new WorktreeChangesPresentation();

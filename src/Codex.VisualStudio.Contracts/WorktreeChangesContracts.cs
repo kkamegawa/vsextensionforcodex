@@ -54,5 +54,7 @@ public sealed class WorktreeChangesResult : AppServerOperationResult
 
     public int TotalCount { get; set; }
 
+    public bool HasMoreChanges { get; set; }
+
     public bool DiffWasTruncated { get; set; }
 }

@@ -504,7 +504,13 @@ public sealed class WorktreeChangesPresentation : ObservableObject
         StatusText = result.Availability == WorktreeChangesAvailability.Empty
             ? japanese ? "Worktree に未コミットの変更はありません。" : "There are no worktree changes."
             : japanese ? $"{count} 件の変更" : $"{count} worktree changes.";
-        if (result.TotalCount > result.Changes.Count)
+        if (result.HasMoreChanges)
+        {
+            StatusText = japanese
+                ? $"{result.TotalCount} 件以上の変更があります（先頭 {count} 件を表示）"
+                : $"At least {result.TotalCount} changes; showing the first {count}.";
+        }
+        else if (result.TotalCount > result.Changes.Count)
         {
             StatusText = japanese
                 ? $"{result.TotalCount} 件の変更のうち先頭 {count} 件を表示"
