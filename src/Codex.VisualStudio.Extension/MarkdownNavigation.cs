@@ -21,6 +21,23 @@ internal static partial class MarkdownNavigationParser
 {
     private const int MaximumThreadIdLength = 128;
     private const int MaximumLineNumber = 1_000_000;
+    private static readonly HashSet<string> CommonFileExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "bat", "c", "cc", "cfg", "cmd", "conf", "config", "cpp", "cs", "cshtml", "csproj", "css", "fs",
+        "fsproj", "go", "h", "hpp", "html", "ini", "java", "js", "json", "kt", "md", "mjs",
+        "php", "proto", "props", "ps1", "py", "rb", "razor", "resx", "rs", "scala", "sh", "sln",
+        "slnx", "sql", "swift", "targets", "toml", "ts", "tsx", "txt", "vb", "vue", "xaml", "xml",
+        "yaml", "yml",
+    };
+    private static readonly HashSet<string> CommonHostSuffixes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ai", "app", "biz", "ca", "cloud", "co", "com", "de", "dev", "edu", "example", "fr",
+        "gov", "info", "internal", "io", "jp", "local", "me", "net", "org", "test", "uk", "us", "xyz",
+    };
+    private static readonly HashSet<string> CommonConfigurationFileLabels = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "appsettings", "docker-compose", "settings",
+    };
 
     public static bool TryParseLink(string? destination, string? label, out MarkdownActionDescriptor action)
     {
@@ -120,7 +137,8 @@ internal static partial class MarkdownNavigationParser
         out MarkdownActionDescriptor action)
     {
         action = default;
-        if (!TryReadLine(startText, out int start)
+        if (LooksLikeHostAndPort(path, startText)
+            || !TryReadLine(startText, out int start)
             || (endText is not null && !TryReadLine(endText, out _)))
         {
             return false;
@@ -149,6 +167,59 @@ internal static partial class MarkdownNavigationParser
             end);
         return true;
     }
+
+    private static bool LooksLikeHostAndPort(string path, string portText)
+    {
+        if (path.StartsWith('.')
+            || path.Contains('/')
+            || path.Contains('\\')
+            || !int.TryParse(
+                portText,
+                System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out int port)
+            || port is < 1 or > 65_535)
+        {
+            return false;
+        }
+
+        if (IsStrictIpv4Address(path) || IsAbbreviatedIpv4Address(path))
+        {
+            return true;
+        }
+
+        string[] labels = path.Split('.');
+        if (labels.Length < 2 || labels.Any(static label => label.Length == 0))
+        {
+            return false;
+        }
+
+        string suffix = labels[^1];
+        return CommonHostSuffixes.Contains(suffix)
+            && !CommonFileExtensions.Contains(suffix)
+            && !labels[..^1].Any(static label =>
+                CommonFileExtensions.Contains(label) || CommonConfigurationFileLabels.Contains(label));
+    }
+
+    private static bool IsStrictIpv4Address(string value)
+    {
+        string[] octets = value.Split('.');
+        return octets.Length == 4 && octets.All(IsIpv4Octet);
+    }
+
+    private static bool IsAbbreviatedIpv4Address(string value)
+    {
+        string[] octets = value.Split('.');
+        return octets.Length is > 1 and < 4 && octets.All(IsIpv4Octet);
+    }
+
+    private static bool IsIpv4Octet(string octet)
+        => int.TryParse(
+            octet,
+            System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out int number)
+            && number is >= 0 and <= 255;
 
     private static bool TryReadLine(string value, out int line)
         => int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out line)

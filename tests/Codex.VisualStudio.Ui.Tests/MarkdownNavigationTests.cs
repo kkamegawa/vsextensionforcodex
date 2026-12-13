@@ -8,6 +8,13 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed class MarkdownNavigationTests
 {
     private static readonly string[] ExpectedActionLabels = ["Open", "Range"];
+    private static readonly string[] ExpectedHostCitationTargets =
+    [
+        "Program.cs", "README.md", "MainWindow.xaml", "deploy.ps1", "build.sh", "config.toml", "src/File.cs",
+        ".env.example", ".env.local", ".env.test", ".env.dev", "appsettings.local",
+        "appsettings.Production.local", "web.config.example", "appsettings.json.example",
+        "docker-compose.override.dev", "settings.user.local",
+    ];
 
     [TestMethod]
     public async Task MarkdownLinksExposeOnlyValidatedConversationAndFileActions()
@@ -57,6 +64,39 @@ public sealed class MarkdownNavigationTests
         Assert.AreEqual("src/File.cs", action.Descriptor.Target);
         Assert.AreEqual(42, action.Descriptor.StartLine);
         Assert.AreEqual(44, action.Descriptor.EndLine);
+    }
+
+    [TestMethod]
+    public void HostAndPortTextIsNotPresentedAsAFileCitation()
+    {
+        var service = new Codex.VisualStudio.Extension.SafeMarkdownService(
+            descriptor => new Codex.VisualStudio.Extension.MarkdownActionViewModel(
+                descriptor,
+                _ => Task.CompletedTask));
+
+        IReadOnlyList<Codex.VisualStudio.Extension.ChatBlockViewModel> hostBlocks = service.ToBlocks(
+            "[API](api.example.com:443) [Custom port](api.example.com:12345) 127.0.0.1:5000 " +
+            "localhost:3000 db:5432 redis:6379 db.local:5432 redis.internal:6379 1:45 127.1:5000 0x7f:80 " +
+            "api.example.app:443 api.example.cloud:443 api.example.dev:443 api.example.internal:443 api.example.test:443");
+
+        IReadOnlyList<Codex.VisualStudio.Extension.ChatBlockViewModel> firstCitationBlocks = service.ToBlocks(
+            "Program.cs:443 README.md:8080 MainWindow.xaml:443 deploy.ps1:10 build.sh:12 config.toml:5 " +
+            "src/File.cs:443 .env.example:12");
+        IReadOnlyList<Codex.VisualStudio.Extension.ChatBlockViewModel> secondCitationBlocks = service.ToBlocks(
+            ".env.local:3 .env.test:5 .env.dev:1 appsettings.local:4 appsettings.Production.local:4 " +
+            "web.config.example:10 appsettings.json.example:12 " +
+            "docker-compose.override.dev:3 settings.user.local:5");
+
+        Assert.AreEqual(0, hostBlocks.SelectMany(block => block.Actions).Count(),
+            "Host ports must not be exposed as file line numbers.");
+
+        CollectionAssert.AreEqual(
+            ExpectedHostCitationTargets,
+            firstCitationBlocks.Concat(secondCitationBlocks)
+                .SelectMany(block => block.Actions)
+                .Select(action => action.Descriptor.Target)
+                .ToArray(),
+            "File citations with line numbers matching common ports remain navigable.");
     }
 
     [TestMethod]
