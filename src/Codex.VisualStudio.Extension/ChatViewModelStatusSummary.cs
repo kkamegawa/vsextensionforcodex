@@ -199,6 +199,17 @@ public sealed partial class ChatViewModel
                 }
             }).ConfigureAwait(false);
         }
+        finally
+        {
+            await OnUiAsync(() =>
+            {
+                if (IsCurrentOwner(owner) && operation == Volatile.Read(ref reasoningSummaryOperation))
+                {
+                    isSavingReasoningSummary = false;
+                    OnPropertyChanged(nameof(IsReasoningSummaryEditable));
+                }
+            }).ConfigureAwait(false);
+        }
     }
 
     private void ApplyReasoningSummaryResult(ReasoningSummarySettingResult result, string? requestedMode)

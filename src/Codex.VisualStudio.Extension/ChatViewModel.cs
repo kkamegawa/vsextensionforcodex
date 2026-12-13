@@ -2165,7 +2165,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (selectionChanged)
             {
                 CancelWorktreeChangesRequest(previousWorktreeRequest);
-                SlashCommands.ClearStatusAnnouncement();
                 historyRowSelectionCleared = false;
                 OnManagedSelectedThreadChanged();
                 ResetTranscriptSearchForThreadChange();
@@ -3742,7 +3741,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
 
             CancelWorktreeChangesRequest(previousWorktreeRequest);
-            SlashCommands.ClearStatusAnnouncement();
             OnSelectedThreadProviderChanged(previousProviderId);
             if (IsWorktreeChangesOpen)
             {
@@ -7835,11 +7833,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             case GoalCommandOperation.Pause:
             case GoalCommandOperation.Resume:
                 ThreadGoalResult current = await bridge.GetThreadGoalAsync(StampOwner(new ThreadGoalRequest { ThreadId = threadId }, owner), lifetime.Token).ConfigureAwait(false);
-                if (!IsCurrentOwner(owner))
-                {
-                    return false;
-                }
-                if (!await EnsureOperationSupportedAsync(SlashCommandId.Goal, current).ConfigureAwait(false))
+                if (!await EnsureOperationSupportedAsync(
+                        SlashCommandId.Goal,
+                        current,
+                        () => IsCurrentGoalCommandProjection(owner, threadId, projectionRevision)).ConfigureAwait(false))
                 {
                     return false;
                 }
@@ -7867,19 +7864,28 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 return false;
         }
 
-        if (!IsCurrentOwner(owner))
+        if (!result.IsSupported)
         {
+            await EnsureOperationSupportedAsync(
+                SlashCommandId.Goal,
+                result,
+                () => IsCurrentGoalCommandProjection(owner, threadId, projectionRevision)).ConfigureAwait(false);
             return false;
         }
 
-        if (!await EnsureOperationSupportedAsync(SlashCommandId.Goal, result).ConfigureAwait(false))
+        bool applied = false;
+        await OnUiAsync(() =>
         {
-            return false;
-        }
+            if (!ApplyGoalCommandResult(owner, threadId, projectionRevision, result.Cleared ? null : result.Goal))
+            {
+                return;
+            }
 
-        await OnUiAsync(() => ApplyGoalCommandResult(owner, threadId, projectionRevision, result.Cleared ? null : result.Goal)).ConfigureAwait(false);
-        await ShowSlashStatusAsync(FormatGoal(result)).ConfigureAwait(false);
-        return true;
+            ShowSlashStatusOnUi(FormatGoal(result));
+            applied = true;
+        }).ConfigureAwait(false);
+
+        return applied;
     }
 
     private async Task<bool> ExecuteMcpAsync(string? threadId, long goalStopFence)
@@ -8775,19 +8781,29 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private async Task<bool> EnsureOperationSupportedAsync(
         SlashCommandId commandId,
-        AppServerOperationResult result)
+        AppServerOperationResult result,
+        Func<bool>? isCurrent = null)
     {
         if (result.IsSupported)
         {
             return true;
         }
 
-        unavailableSlashCommands.Add(commandId);
         string reason = string.IsNullOrWhiteSpace(result.UnavailableReason)
             ? "The app-server does not support this command."
             : result.UnavailableReason;
-        await ShowSlashFailureAsync(reason).ConfigureAwait(false);
-        UpdateComposerSuggestions(ComposerText);
+
+        await OnUiAsync(() =>
+        {
+            if (isCurrent is not null && !isCurrent())
+            {
+                return;
+            }
+
+            unavailableSlashCommands.Add(commandId);
+            ShowSlashFailureOnUi(reason);
+            UpdateComposerSuggestions(ComposerText);
+        }).ConfigureAwait(false);
         return false;
     }
 
@@ -8804,20 +8820,24 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     }
 
     private Task ShowSlashStatusAsync(string message)
-        => OnUiAsync(() =>
-        {
-            string safeMessage = markdown.ToSafeText(message);
-            SlashCommands.ShowStatus(safeMessage);
-            Items.Add(new ChatItemViewModel("Status", safeMessage, ConversationEventKind.ItemCompleted));
-        });
+        => OnUiAsync(() => ShowSlashStatusOnUi(message));
+
+    private void ShowSlashStatusOnUi(string message)
+    {
+        string safeMessage = markdown.ToSafeText(message);
+        SlashCommands.ShowStatus(safeMessage);
+        Items.Add(new ChatItemViewModel("Status", safeMessage, ConversationEventKind.ItemCompleted));
+    }
 
     private Task ShowSlashFailureAsync(string message)
-        => OnUiAsync(() =>
-        {
-            string safeMessage = markdown.ToSafeText(message);
-            SlashCommands.ShowFailure(safeMessage);
-            Items.Add(new ChatItemViewModel("Error", safeMessage, ConversationEventKind.Error));
-        });
+        => OnUiAsync(() => ShowSlashFailureOnUi(message));
+
+    private void ShowSlashFailureOnUi(string message)
+    {
+        string safeMessage = markdown.ToSafeText(message);
+        SlashCommands.ShowFailure(safeMessage);
+        Items.Add(new ChatItemViewModel("Error", safeMessage, ConversationEventKind.Error));
+    }
 
     // Drains the given thread queues followed by the session-scoped queue (commands queued
     // before any thread existed). A failed command has already been surfaced to the user, so
@@ -9515,6 +9535,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 && (singular?.LimitId is null || UsagePresentation.IsCodexProvider(singular.LimitId)))
             {
                 singular = pushedLimit;
+                if (!string.IsNullOrWhiteSpace(activeProviderId))
+                {
+                    // A providerless push is still authoritative for the active Codex scope.
+                    // Replace its cached keyed entry too, or SelectRateLimit will keep showing
+                    // the older dictionary value ahead of this fresh singular snapshot.
+                    limitsById[activeProviderId] = pushedLimit;
+                }
             }
         }
 
