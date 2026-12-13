@@ -268,6 +268,11 @@ public sealed class SlashCommandPresentationViewModel : ObservableObject
         StatusAnnouncement = message;
     }
 
+    internal void ClearStatusAnnouncement()
+    {
+        StatusAnnouncement = string.Empty;
+    }
+
     public void ClearAfterSuccess()
     {
         bool useDefaultMessage = !HasStatusAnnouncement

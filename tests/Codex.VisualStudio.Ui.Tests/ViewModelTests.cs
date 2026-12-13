@@ -8293,6 +8293,53 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_NewThreadClearsPreviousThreadSlashStatus()
+    {
+        const string previousThreadId = "previous-goal-thread";
+        const string newThreadId = "new-goal-thread";
+        var bridge = new FakeWorkerBridge();
+        bridge.StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = newThreadId });
+        var newGoalRead = new TaskCompletionSource<ThreadGoalRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bridge.GetThreadGoalHandler = (request, _) =>
+        {
+            if (string.Equals(request.ThreadId, newThreadId, StringComparison.Ordinal))
+            {
+                newGoalRead.TrySetResult(request);
+            }
+
+            return Task.FromResult(new ThreadGoalResult
+            {
+                Goal = string.Equals(request.ThreadId, previousThreadId, StringComparison.Ordinal)
+                    ? ActiveGoal(previousThreadId)
+                    : null,
+            });
+        };
+        using ChatViewModel vm = await CreateJoinedGoalViewModelAsync(bridge, previousThreadId);
+        vm.SlashCommands.ShowStatus("Goal: previous objective\r\nStatus: Paused\r\nTokens used: 56830");
+
+        await RunCommandAsync(vm.NewThreadCommand);
+
+        Assert.AreEqual(newThreadId, vm.SelectedThread?.Id);
+        Assert.IsFalse(vm.SlashCommands.HasStatusAnnouncement,
+            "A previous thread's /goal get result must not remain in the new conversation's composer.");
+        ThreadGoalRequest goalRead = await newGoalRead.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(newThreadId, goalRead.ThreadId, "Goal state must be loaded for the newly created thread.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_SelectedThreadChangeClearsSlashStatus()
+    {
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = await CreateJoinedGoalViewModelAsync(bridge, "previous-status-thread");
+        vm.SlashCommands.ShowStatus("Goal: previous objective\r\nStatus: Paused\r\nTokens used: 56830");
+
+        vm.SelectedThread = new ThreadSummary { Id = "selected-status-thread" };
+
+        Assert.IsFalse(vm.SlashCommands.HasStatusAnnouncement,
+            "A slash-command result belongs to the thread where it ran and should clear when selection changes.");
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_ThreadlessPlanCommandEnablesTheThreadlessComposer()
     {
         var bridge = new FakeWorkerBridge { ExperimentalApi = true };

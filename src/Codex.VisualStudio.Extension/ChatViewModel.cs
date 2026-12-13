@@ -2165,6 +2165,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (selectionChanged)
             {
                 CancelWorktreeChangesRequest(previousWorktreeRequest);
+                SlashCommands.ClearStatusAnnouncement();
                 historyRowSelectionCleared = false;
                 OnManagedSelectedThreadChanged();
                 ResetTranscriptSearchForThreadChange();
@@ -3741,6 +3742,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
 
             CancelWorktreeChangesRequest(previousWorktreeRequest);
+            SlashCommands.ClearStatusAnnouncement();
             OnSelectedThreadProviderChanged(previousProviderId);
             if (IsWorktreeChangesOpen)
             {
