@@ -7714,20 +7714,29 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                         && context.LatestAccountStatusSnapshotGeneration == context.LatestAccountStatusReadGeneration
                         && latestStatus.State == AccountState.SignedIn)
                     {
-                        AccountStatus updatedStatus = CopyAccountStatusSnapshot(latestStatus);
-                        updatedStatus.SecuritySetupNotice = notice;
-                        if (TryUpdateLatestAccountStatus(
-                            context,
-                            updatedStatus,
-                            context.LatestAccountStatusReadGeneration,
-                            out AccountStatus mergedStatus))
+                        if (notice is null && latestStatus.SecuritySetupNotice is null
+                            && context.PendingSecuritySetupNotice is null)
                         {
-                            context.SecuritySetupNotice = notice;
-                            if (notice is not null || latestStatus.SecuritySetupNotice is not null)
+                            // An unchanged notice must not invalidate a pending status publication.
+                            context.SecuritySetupNotice = null;
+                        }
+                        else
+                        {
+                            AccountStatus updatedStatus = CopyAccountStatusSnapshot(latestStatus);
+                            updatedStatus.SecuritySetupNotice = notice;
+                            if (TryUpdateLatestAccountStatus(
+                                context,
+                                updatedStatus,
+                                context.LatestAccountStatusReadGeneration,
+                                out AccountStatus mergedStatus))
                             {
-                                statusToPublish = mergedStatus;
-                                statusReadGeneration = context.LatestAccountStatusReadGeneration;
-                                shouldPublishStatus = true;
+                                context.SecuritySetupNotice = notice;
+                                if (notice is not null || latestStatus.SecuritySetupNotice is not null)
+                                {
+                                    statusToPublish = mergedStatus;
+                                    statusReadGeneration = context.LatestAccountStatusReadGeneration;
+                                    shouldPublishStatus = true;
+                                }
                             }
                         }
                     }
