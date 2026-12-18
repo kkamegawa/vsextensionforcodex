@@ -9911,7 +9911,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             var approvalViewModel = new ApprovalViewModel(
                 approval,
                 (requestId, decision, choiceId) => ResolveApprovalAsync(requestId, decision, choiceId, owner),
-                markdown);
+                markdown,
+                timeProvider);
             AddPendingInteraction(new InteractionCardViewModel("Approval", approval.RequestId, approval: approvalViewModel,
                 selectGroup: card => OnUiAsync(() => SelectApprovalGroupCard(card))));
         });
@@ -12797,7 +12798,7 @@ public sealed partial class ChatBlockViewModel : ObservableObject
 public sealed class ApprovalViewModel : ObservableObject, IDisposable
 {
     private readonly Func<string, ApprovalDecision, string?, Task> resolver;
-    private System.Threading.Timer? deadlineTimer;
+    private ITimer? deadlineTimer;
     private int deadlineStopped;
     private int resolving;
 
@@ -12816,9 +12817,14 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref field, value);
     }
 
-    public ApprovalViewModel(ApprovalRequest request, Func<string, ApprovalDecision, string?, Task> resolver, SafeMarkdownService markdown)
+    public ApprovalViewModel(
+        ApprovalRequest request,
+        Func<string, ApprovalDecision, string?, Task> resolver,
+        SafeMarkdownService markdown,
+        TimeProvider? timeProvider = null)
     {
         this.resolver = resolver;
+        TimeProvider clock = timeProvider ?? TimeProvider.System;
         RequestId = request.RequestId;
         IsHumanCommand = request.IsHumanCommand;
         IsAdditionalApproval = request.IsAdditionalApproval;
@@ -12827,11 +12833,11 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
             : null;
         if (request.ExpiresAtUtc is DateTimeOffset expires)
         {
-            TimeSpan untilWarning = expires - DateTimeOffset.UtcNow - TimeSpan.FromMinutes(1);
+            TimeSpan untilWarning = expires - clock.GetUtcNow() - TimeSpan.FromMinutes(1);
             IsDeadlineWarning = untilWarning <= TimeSpan.Zero;
             if (!IsDeadlineWarning)
             {
-                deadlineTimer = new System.Threading.Timer(_ =>
+                deadlineTimer = clock.CreateTimer(_ =>
                 {
                     if (Volatile.Read(ref deadlineStopped) == 0)
                     {

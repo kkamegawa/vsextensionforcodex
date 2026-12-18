@@ -12,6 +12,9 @@
     <ProjectReference Include="../../src/Codex.AppServer.Fake/Codex.AppServer.Fake.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../Shared/ApprovalTestTimeProvider.cs" Link="ApprovalTestTimeProvider.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="MSTest" />
   </ItemGroup>
