@@ -4,7 +4,7 @@
     <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
   <ItemGroup>
-    <PackageVersion Include="StreamJsonRpc" Version="2.26.150" />
+    <PackageVersion Include="StreamJsonRpc" Version="2.26.154" />
     <PackageVersion Include="Markdig" Version="1.6.0" />
     <!-- VS 2026 SDK packages -->
     <PackageVersion Include="Microsoft.VisualStudio.SDK" Version="18.12.1606" />
