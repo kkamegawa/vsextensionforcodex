@@ -557,7 +557,7 @@ The approved [design and plan](app-server-0-162-1-plan.md) ([日本語](app-serv
 
 ## Current Codex App Server support
 
-[ADR-025](adr/ADR-025-codex-cli-0-174-target.md) ([日本語](adr/ADR-025-codex-cli-0-174-target_ja.md)) and the [0.174 support design](app-server-0-174-design.md) ([日本語](app-server-0-174-design_ja.md)) define the current version policy, compatibility exception, and protocol changes. The 0.171 and earlier designs are historical snapshots.
+[ADR-026](adr/ADR-026-codex-cli-0-179-target.md) ([日本語](adr/ADR-026-codex-cli-0-179-target_ja.md)) and the [0.179 support design](app-server-0-179-design.md) ([日本語](app-server-0-179-design_ja.md)) define the planned version policy, compatibility exception, and protocol changes. The 0.174 and earlier designs are historical snapshots.
 
 ## 19. Visual Studio SDK 18.12 search UI
 
