@@ -340,6 +340,32 @@ public sealed class InteractionValidationTests
     }
 
     [TestMethod]
+    [DataRow("http://127.0.0.1:4312/callback", true)]
+    [DataRow("http://[::1]:4312/callback", true)]
+    [DataRow("http://localhost:80/callback", true)]
+    [DataRow("http://[::1]/callback", true)]
+    [DataRow("http://192.0.2.1:4312/callback", false)]
+    [DataRow("http://[2001:db8::1]:4312/callback", false)]
+    [DataRow("http://user@127.0.0.1:4312/callback", false)]
+    [DataRow("https://identity.example.test:8443/authorize", true)]
+    public void AuthorizationUrls_AllowOnlyHttpsOrLoopbackHttp(string value, bool expected)
+    {
+        var store = new ProtectedAuthorizationUrlStore();
+
+        bool stored = store.TryStore(1, value, out ProtectedAuthorizationUrlInfo info);
+
+        Assert.AreEqual(expected, stored);
+        if (stored)
+        {
+            Assert.IsTrue(store.TryTake(1, info.ActionId, out Uri? uri));
+            Assert.AreEqual(new Uri(value).AbsoluteUri, uri?.AbsoluteUri);
+            Assert.IsFalse(store.TryTake(1, info.ActionId, out _));
+        }
+
+        store.Dispose();
+    }
+
+    [TestMethod]
     public void PendingRegistry_ValidatesBeforeAtomicCompletionAndRejectsStaleEntryReuse()
     {
         using var registry = new PendingInteractionRegistry();

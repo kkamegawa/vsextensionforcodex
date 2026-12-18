@@ -10,7 +10,8 @@ public sealed partial class CodexSessionService
     private sealed record EffectiveThreadPermissions(
         EffectiveApprovalState Approval,
         JsonElement? Sandbox,
-        bool HasMalformedProfile);
+        bool HasMalformedProfile,
+        string? ServerWorkspaceRoot);
 
     private EffectiveThreadPermissions? effectiveThreadPermissions;
     private int reviewThreadStartInFlight;
@@ -55,7 +56,9 @@ public sealed partial class CodexSessionService
                 return new StartReviewResult { Outcome = ReviewStartOutcome.Unknown };
             }
 
-            EffectiveThreadPermissions createdPermissions = ReadEffectiveThreadPermissions(created);
+            string createdThreadId = GetString(created.GetProperty("thread"), "id")
+                ?? throw new InvalidOperationException("The review conversation did not report an ID.");
+            EffectiveThreadPermissions createdPermissions = ReadEffectiveThreadPermissions(created, createdThreadId);
             ReadEffectiveTurnSettings(created, out string? reasoningEffort, out string? serviceTier);
             ThreadSummary thread = ReadThread(created.GetProperty("thread"), createdPermissions.Approval, reasoningEffort, serviceTier);
             string? modelId = thread.EffectiveModelId ?? ReadEffectiveModelId(created);
@@ -120,6 +123,8 @@ public sealed partial class CodexSessionService
             {
                 EnsureCurrent(context);
                 ActiveThreadId = thread.Id;
+                StoreThreadPermissionsLocked(context, thread.Id, ++context.PermissionRevision, createdPermissions);
+                effectiveThreadPermissions = createdPermissions;
                 bool turnIsActive = turnId is not null
                     && !IsTurnCompletedLocked(context.Generation, thread.Id, turnId, rootTurnId);
                 ActiveTurnId = turnIsActive
@@ -128,7 +133,6 @@ public sealed partial class CodexSessionService
                 activeRootTurnId = turnIsActive ? rootTurnId : null;
             }
 
-            effectiveThreadPermissions = createdPermissions;
             EffectiveReasoningEffort = reasoningEffort;
             EffectiveServiceTier = serviceTier;
             effectiveThreadModelId = modelId;
@@ -180,7 +184,8 @@ public sealed partial class CodexSessionService
             return false;
         }
 
-        if (!TryMapLocalPathForServer(options.WorkingDirectory, out string serverPath))
+        string? serverPath = sourcePermissions?.ServerWorkspaceRoot;
+        if (serverPath is null && !TryMapLocalPathForServer(options.WorkingDirectory, out serverPath))
         {
             reason = "The working directory cannot be applied to a new conversation.";
             return false;
@@ -238,6 +243,7 @@ public sealed partial class CodexSessionService
     private static bool IsReviewThreadWithinSource(EffectiveThreadPermissions created, EffectiveThreadPermissions? source)
         => source is not null
             && !created.HasMalformedProfile
+            && string.Equals(created.ServerWorkspaceRoot, source.ServerWorkspaceRoot, StringComparison.Ordinal)
             && string.Equals(created.Approval.ApprovalPolicy, source.Approval.ApprovalPolicy, StringComparison.Ordinal)
             && string.Equals(created.Approval.ApprovalsReviewer, source.Approval.ApprovalsReviewer, StringComparison.Ordinal)
             && string.Equals(created.Approval.ActivePermissionProfile, source.Approval.ActivePermissionProfile, StringComparison.Ordinal)

@@ -624,6 +624,33 @@ internal sealed class SlashCommandCoordinator
         }
     }
 
+    // A command removed for dispatch can be held again if permissions changed meanwhile.
+    public bool TryRestoreFront(string? threadId, SlashCommandInvocation invocation)
+    {
+        string key = GetQueueKey(threadId);
+        lock (gate)
+        {
+            if (!queues.TryGetValue(key, out List<SlashCommandInvocation>? queue))
+            {
+                queue = [];
+                queues[key] = queue;
+            }
+
+            if (invocation.IsCoalescibleSetting && queue.Any(item => item.Definition.Id == invocation.Definition.Id))
+            {
+                return true;
+            }
+
+            if (queue.Count >= MaximumQueuedCommands)
+            {
+                return false;
+            }
+
+            queue.Insert(0, invocation);
+            return true;
+        }
+    }
+
     public int GetQueueCount(string? threadId)
     {
         string key = GetQueueKey(threadId);
@@ -668,6 +695,31 @@ internal sealed class SlashCommandCoordinator
             }
 
             return new ReadOnlyCollection<SlashCommandInvocation>(canceled);
+        }
+    }
+
+    // Move queued commands into a recovery snapshot without executing them.
+    public IReadOnlyDictionary<string, SlashCommandInvocation[]> TakeForRecovery()
+    {
+        lock (gate)
+        {
+            var snapshot = queues.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal);
+            queues.Clear();
+            return snapshot;
+        }
+    }
+
+    public void RestoreAfterRecovery(IReadOnlyDictionary<string, SlashCommandInvocation[]> snapshot)
+    {
+        lock (gate)
+        {
+            foreach (var pair in snapshot)
+            {
+                if (!queues.ContainsKey(pair.Key) && pair.Value.Length <= MaximumQueuedCommands)
+                {
+                    queues.Add(pair.Key, pair.Value.ToList());
+                }
+            }
         }
     }
 
