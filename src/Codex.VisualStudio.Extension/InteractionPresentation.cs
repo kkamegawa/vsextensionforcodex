@@ -10,8 +10,11 @@ using Codex.VisualStudio.Contracts;
 namespace Codex.VisualStudio.Extension;
 
 [DataContract]
-public sealed class InteractionCardViewModel
+public sealed class InteractionCardViewModel : ObservableObject
 {
+    private bool isGroupExpanded = true;
+    private int groupIndex = 1;
+    private int groupCount = 1;
     public InteractionCardViewModel(
         string kind,
         string requestId,
@@ -20,7 +23,8 @@ public sealed class InteractionCardViewModel
         PermissionSelectionViewModel? permission = null,
         McpElicitationViewModel? elicitation = null,
         string? message = null,
-        Func<Task>? dismiss = null)
+        Func<Task>? dismiss = null,
+        Func<InteractionCardViewModel, Task>? selectGroup = null)
     {
         Kind = kind;
         RequestId = requestId;
@@ -31,6 +35,37 @@ public sealed class InteractionCardViewModel
         Message = message;
         CanDismiss = dismiss is not null;
         DismissCommand = new AsyncCommand(dismiss ?? (static () => Task.CompletedTask), () => CanDismiss);
+        SelectGroupCommand = new AsyncCommand(() => selectGroup?.Invoke(this) ?? Task.CompletedTask, () => !IsGroupExpanded);
+    }
+
+    [DataMember]
+    public bool IsGroupExpanded => isGroupExpanded;
+
+    [DataMember]
+    public bool ShowGroupSelector => groupCount > 1;
+
+    [DataMember]
+    public string GroupSelectionLabel => $"Approval {groupIndex} of {groupCount}";
+
+    [DataMember]
+    public AsyncCommand SelectGroupCommand { get; }
+
+    internal void SetGroupPresentation(int index, int count, bool expanded)
+    {
+        if (SetProperty(ref groupIndex, index, nameof(GroupSelectionLabel)))
+        {
+            OnPropertyChanged(nameof(GroupSelectionLabel));
+        }
+
+        if (SetProperty(ref groupCount, count, nameof(ShowGroupSelector)))
+        {
+            OnPropertyChanged(nameof(GroupSelectionLabel));
+        }
+
+        if (SetProperty(ref isGroupExpanded, expanded, nameof(IsGroupExpanded)))
+        {
+            SelectGroupCommand.RaiseCanExecuteChanged();
+        }
     }
 
     // Information-only cards have no server request to resolve, so the user removes them explicitly.

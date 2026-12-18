@@ -302,7 +302,8 @@ public sealed class WorkerRpcServiceTests
     [DataRow("0.173.0", CodexFeatureTier.Tier173, false)]
     [DataRow("0.174.0", CodexFeatureTier.Tier174, false)]
     [DataRow("0.175.0", CodexFeatureTier.Tier175, false)]
-    [DataRow("0.176.0", CodexFeatureTier.Tier175, true)]
+    [DataRow("0.176.0", CodexFeatureTier.Tier175, false)]
+    [DataRow("0.180.0", CodexFeatureTier.Tier175, true)]
     public async Task LocalConnectPublishesTheFeatureTierWhenReady(string version, CodexFeatureTier expectedTier, bool newer)
     {
         var connection = new StubConnection
@@ -1809,7 +1810,8 @@ public sealed class WorkerRpcServiceTests
     [DataRow("0.174.0", CodexFeatureTier.Tier174, false)]
     [DataRow("0.175.0-alpha.1", CodexFeatureTier.Tier174, false)]
     [DataRow("0.175.0", CodexFeatureTier.Tier175, false)]
-    [DataRow("0.176.0", CodexFeatureTier.Tier175, true)]
+    [DataRow("0.176.0", CodexFeatureTier.Tier175, false)]
+    [DataRow("0.180.0", CodexFeatureTier.Tier175, true)]
     public async Task RemoteConnectWithBothRootsIsAccepted(string version, CodexFeatureTier expectedTier, bool newer)
     {
         var connection = new StubConnection

@@ -44,7 +44,8 @@ foreach ($version in $contractVersions) {
 $pinned = @($manifest.releases.psobject.Properties.Name)
 $boundary = $manifest.minimumBoundary
 Assert-Contract ($null -ne $boundary) 'minimumBoundary is required.'
-Assert-Contract ([string]$manifest.ciMaximumVersion -eq '0.177.3') 'CI maximum validation version must remain 0.177.3.'
+Assert-Contract ([string]$manifest.ciMaximumVersion -eq '0.179.0') 'CI maximum validation version must remain 0.179.0.'
+Assert-Contract ([string]$manifest.recommendedVersion -eq '0.177.3') 'Recommended version must remain 0.177.3.'
 [void](ConvertTo-StableVersion ([string]$manifest.ciMaximumVersion) 'ciMaximumVersion')
 Assert-Contract ([string]$boundary.version -eq [string]$manifest.minimumVersion) 'minimumBoundary.version must equal minimumVersion.'
 Assert-Contract ($boundary.version -eq '0.171.0') 'minimumBoundary must remain the independently accepted 0.171.0 release.'
@@ -56,7 +57,7 @@ Assert-Contract ($boundary.packageAsset -eq 'codex-package-x86_64-pc-windows-msv
 Assert-Contract ([string]$boundary.packageSha256 -match '^[0-9a-f]{64}$') 'minimumBoundary package SHA-256 must be 64 lowercase hex characters.'
 Assert-Contract ($pinned -notcontains [string]$boundary.version) 'minimumBoundary must not also be a pinned release.'
 $schemaVersions = @(Get-CodexSchemaVersions -Manifest $manifest)
-$expectedPinned = @($compatibilityVersions) + @($regressions | Where-Object { $_ -ne [string]$boundary.version }) + @([string]$manifest.targetVersion) + @([string]$manifest.ciMaximumVersion)
+$expectedPinned = @((@($compatibilityVersions) + @($regressions | Where-Object { $_ -ne [string]$boundary.version }) + @([string]$manifest.targetVersion, [string]$manifest.ciMaximumVersion, [string]$manifest.recommendedVersion)) | Select-Object -Unique)
 Assert-Contract ((@($pinned | Sort-Object) -join ',') -eq (@($expectedPinned | Sort-Object) -join ',')) 'releases must contain exactly compatibility pins, regression pins and the target.'
 foreach ($version in $compatibilityVersions) {
     $parsed = ConvertTo-StableVersion $version 'Compatibility version'
