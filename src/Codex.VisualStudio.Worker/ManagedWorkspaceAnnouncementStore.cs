@@ -16,6 +16,7 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
     private static readonly TimeSpan StaleLimit = TimeSpan.FromMinutes(15);
     private readonly Lock gate = new();
     private Task<JsonElement>? sharedRead;
+    private Task<JsonElement>? latestRead;
     private long sharedReadGeneration;
     private ITimer? expiryTimer;
     private string? ownerIdentity;
@@ -92,12 +93,13 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
         {
             sharedReadGeneration = requested;
             sharedRead = ReadCoreAsync(epoch);
+            latestRead = sharedRead;
         }
 
         return sharedRead;
     }
 
-    private async Task<(JsonElement? Response, long Generation)> ReadForGenerationAsync(long readEpoch, long generation)
+    internal async Task<(JsonElement? Response, long Generation)> ReadForGenerationAsync(long readEpoch, long generation)
     {
         while (true)
         {
@@ -110,7 +112,8 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
                     throw new OperationCanceledException();
                 }
 
-                task = GetReadLocked();
+                // A diagnostic may have finished this generation before the publisher resumed.
+                task = latestRead is not null && sharedReadGeneration >= generation ? latestRead : GetReadLocked();
                 readGeneration = sharedReadGeneration;
             }
 
@@ -199,6 +202,7 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
             epoch++;
             requested++;
             sharedRead = null;
+            latestRead = null;
             processing = false;
             entries = [];
             ResetFailureLocked();
@@ -315,6 +319,7 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
                     }
 
                     snapshot = SnapshotLocked();
+                    latestRead = null;
                     processing = false;
                 }
             }
@@ -535,6 +540,7 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
         {
             disposed = true;
             epoch++;
+            latestRead = null;
             entries = [];
             ResetFailureLocked();
         }

@@ -179,6 +179,25 @@ public sealed class ManagedWorkspaceAnnouncementTests
     }
 
     [TestMethod]
+    public async Task Publication_ReusesCompletedDiagnosticWithoutCachingIndependentDiagnostics()
+    {
+        using var harness = new Harness();
+        Task<JsonElement> first = harness.Store.ReadRequirementsAsync(CancellationToken.None);
+        (await harness.NextReadAsync()).SetResult(Response("first"));
+        await first;
+
+        Task<JsonElement> second = harness.Store.ReadRequirementsAsync(CancellationToken.None);
+        (await harness.NextReadAsync()).SetResult(Response("second"));
+        await second;
+
+        // The initial store generation is zero and no publication has started yet.
+        var publication = await harness.Store.ReadForGenerationAsync(0, 0).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0L, publication.Generation);
+        Assert.AreEqual("second", ManagedWorkspaceAnnouncementStore.Parse(publication.Response.GetValueOrDefault()).Single().Message);
+        Assert.IsFalse(harness.Reads.Reader.TryRead(out _));
+    }
+
+    [TestMethod]
     public async Task DiagnosticReadBeforeReloadCannotPublishAsTheReload()
     {
         using var harness = new Harness();
