@@ -1362,9 +1362,11 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private InteractionAuthStatus CreateInteractionAuthStatus(ConnectionContext context)
     {
         lock (context.InteractionAuthLock)
+        lock (context.McpOAuthCompletionLock)
         {
             return new InteractionAuthStatus
             {
+                SnapshotRevision = ++context.InteractionAuthSnapshotRevision,
                 IsLocal = context.IsLocal,
                 IsSupported = context.GatewayOAuthReadSucceeded,
                 ModelProviderId = context.GatewayOAuthProviderId ?? context.GatewayOAuthRequestProviderId,
@@ -2610,9 +2612,10 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         lock (turnStateLock)
         {
-            if (threadMutationsInFlight.Contains((context.Generation, request.ThreadId)))
+            EnsureCurrent(context);
+            if (pendingTurnThreadId is not null || threadMutationsInFlight.Contains((context.Generation, request.ThreadId)))
             {
-                throw new InvalidOperationException("A conversation operation is in progress for this conversation.");
+                throw new InvalidOperationException("A turn start is in progress or a conversation operation is running.");
             }
 
             if (IsMcpLoginStartingLocked(context))
@@ -2666,15 +2669,35 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 }
             }
         }
-        catch (OperationCanceledException) when (!requestMayHaveBeenDispatched && cancellationToken.IsCancellationRequested)
+        catch (JsonRpcRemoteException)
         {
+            // The server explicitly rejected the turn.
+            throw;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            if (requestMayHaveBeenDispatched)
+            {
+                lock (turnStateLock)
+                {
+                    bool targetTurnIsActive = ActiveTurnId is not null
+                        && string.Equals(ActiveThreadId, request.ThreadId, StringComparison.Ordinal);
+                    if (IsCurrent(context) && !targetTurnIsActive)
+                    {
+                        unconfirmedTurnThreadId = request.ThreadId;
+                    }
+                }
+            }
+
             throw;
         }
         catch (Exception ex)
         {
             lock (turnStateLock)
             {
-                if (IsCurrent(context) && ActiveTurnId is null)
+                bool targetTurnIsActive = ActiveTurnId is not null
+                    && string.Equals(ActiveThreadId, request.ThreadId, StringComparison.Ordinal);
+                if (IsCurrent(context) && !targetTurnIsActive)
                 {
                     unconfirmedTurnThreadId = request.ThreadId;
                 }
@@ -2686,7 +2709,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             lock (turnStateLock)
             {
-                if (string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
+                if (IsCurrent(context) && string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
                 {
                     pendingTurnThreadId = null;
                 }
@@ -2920,7 +2943,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             lock (turnStateLock)
             {
-                if (string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
+                if (IsCurrent(context) && string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
                 {
                     pendingTurnThreadId = null;
                 }
@@ -9970,7 +9993,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public string? GatewayLoginAttemptId { get; set; }
         public InteractionAuthState GatewayOAuthState { get; set; } = InteractionAuthState.Checking;
         public Lock InteractionAuthLock { get; } = new();
+        public long InteractionAuthSnapshotRevision;
         public Lock McpOAuthCompletionLock { get; } = new();
+        public HashSet<McpRegistrationKey> McpOAuthDispatchesInFlight { get; } = [];
         public McpStatusReadOrder McpStatusOrder { get; } = new();
         public long PermissionRevision;
         public long ThreadSelectionRevision;

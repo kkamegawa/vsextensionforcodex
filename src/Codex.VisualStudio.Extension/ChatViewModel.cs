@@ -112,6 +112,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly BoundedOrderedMap<string, StringBuilder> agentRawText = new(MaximumEarlierAgentMessages + 1, StringComparer.Ordinal);
     private readonly Dictionary<string, StringBuilder> itemRawText = new(StringComparer.Ordinal);
     private InteractionAuthStatus? interactionAuthStatus;
+    private long lastGatewayAuthSnapshotRevision;
+    private long lastMcpAuthSnapshotRevision;
     private string? lastAgentRawKey;
     private int disposed;
     private int connecting;
@@ -851,6 +853,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 if (value.State == WorkerConnectionState.Ready)
                 {
                     ClearConnectionFailureStatus();
+                    if (value.TurnId is null && IsMcpArgumentDraft(ComposerText) && !SlashCommands.IsSuggestionOpen)
+                    {
+                        UpdateComposerSuggestions(ComposerText);
+                    }
                 }
 
                 // A new connection generation makes any outstanding health result stale.
@@ -10359,6 +10365,31 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void SetInteractionAuthStatus(InteractionAuthStatus status, OwnerSnapshot owner)
     {
+        if (status.SnapshotRevision > 0)
+        {
+            bool gatewayCurrent = status.SnapshotRevision >= lastGatewayAuthSnapshotRevision;
+            bool mcpCurrent = status.SnapshotRevision >= lastMcpAuthSnapshotRevision;
+            if (!gatewayCurrent && !mcpCurrent)
+            {
+                return;
+            }
+
+            if (gatewayCurrent)
+            {
+                lastGatewayAuthSnapshotRevision = status.SnapshotRevision;
+            }
+
+            if (mcpCurrent)
+            {
+                lastMcpAuthSnapshotRevision = status.SnapshotRevision;
+            }
+
+            if (interactionAuthStatus is { } current && (!gatewayCurrent || !mcpCurrent))
+            {
+                status = CombineInteractionAuthStatus(gatewayCurrent ? status : current, mcpCurrent ? status : current);
+            }
+        }
+
         interactionAuthStatus = status;
         if (InteractionAuthStatus is null)
         {
@@ -10557,7 +10588,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         foreach (McpServerAuthStatus hydratedServer in hydratedServers)
         {
             McpServerAuthPresentationViewModel[] matchingRows = InteractionAuthStatus.McpServers
-                .Where(row => row.MatchesServerForHydration(hydratedServer.ServerName, hydratedServer.ThreadId))
+                .Where(row => row.MatchesServerForHydration(hydratedServer))
                 .ToArray();
             if (matchingRows.Length == 1)
             {
@@ -10739,22 +10770,34 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     // Gateway login/cancel responses update gateway state only. MCP rows are updated by the
     // dedicated status read and Worker status notifications, which also perform identity hydration.
-    private void SetGatewayOAuthStatusPreservingMcpRows(InteractionAuthStatus gatewayStatus, OwnerSnapshot owner)
-    {
-        var merged = new InteractionAuthStatus
+    private static InteractionAuthStatus CombineInteractionAuthStatus(InteractionAuthStatus gateway, InteractionAuthStatus mcp)
+        => new()
         {
-            IsLocal = gatewayStatus.IsLocal,
-            IsSupported = gatewayStatus.IsSupported,
-            ModelProviderId = gatewayStatus.ModelProviderId,
-            ModelProviderName = gatewayStatus.ModelProviderName,
-            McpEnvironmentIdentityEnabled = interactionAuthStatus?.McpEnvironmentIdentityEnabled ?? gatewayStatus.McpEnvironmentIdentityEnabled,
-            State = gatewayStatus.State,
-            Message = gatewayStatus.Message,
-            OriginDisplay = gatewayStatus.OriginDisplay,
-            OpenAuthorizationActionId = gatewayStatus.OpenAuthorizationActionId,
-            McpServers = interactionAuthStatus?.McpServers ?? gatewayStatus.McpServers,
+            IsLocal = gateway.IsLocal,
+            IsSupported = gateway.IsSupported,
+            ModelProviderId = gateway.ModelProviderId,
+            ModelProviderName = gateway.ModelProviderName,
+            McpEnvironmentIdentityEnabled = mcp.McpEnvironmentIdentityEnabled,
+            State = gateway.State,
+            Message = gateway.Message,
+            OriginDisplay = gateway.OriginDisplay,
+            OpenAuthorizationActionId = gateway.OpenAuthorizationActionId,
+            McpServers = mcp.McpServers,
         };
 
+    private void SetGatewayOAuthStatusPreservingMcpRows(InteractionAuthStatus gatewayStatus, OwnerSnapshot owner)
+    {
+        if (gatewayStatus.SnapshotRevision > 0)
+        {
+            if (gatewayStatus.SnapshotRevision < lastGatewayAuthSnapshotRevision)
+            {
+                return;
+            }
+
+            lastGatewayAuthSnapshotRevision = gatewayStatus.SnapshotRevision;
+        }
+
+        InteractionAuthStatus merged = CombineInteractionAuthStatus(gatewayStatus, interactionAuthStatus ?? gatewayStatus);
         interactionAuthStatus = merged;
         if (InteractionAuthStatus is null)
         {
@@ -10801,23 +10844,31 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 previousRevision = previous?.StatusRevision ?? 0;
             }
         }).ConfigureAwait(false);
-        if (!IsCurrentMcpThread(expectedThreadId, owner) || !CanStartMcpLogin()
-            || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration))
-        {
-            return false;
-        }
-
         try
         {
-            McpOAuthLoginStatus result = await bridge.StartMcpOAuthLoginAsync(
-                StampOwner(new StartMcpOAuthLoginRequest
+            Task<McpOAuthLoginStatus>? login = null;
+            await OnUiAsync(() =>
+            {
+                if (IsCurrentMcpThread(expectedThreadId, owner) && CanStartMcpLogin()
+                    && selectionGeneration == Interlocked.Read(ref selectedThreadGeneration))
                 {
-                    ServerName = server.ServerName,
-                    HasRegistrationIdentity = server.HasRegistrationIdentity,
-                    EnvironmentId = server.EnvironmentId,
-                    ThreadId = expectedThreadId,
-                }, owner),
-                lifetime.Token).ConfigureAwait(false);
+                    login = bridge.StartMcpOAuthLoginAsync(
+                        StampOwner(new StartMcpOAuthLoginRequest
+                        {
+                            ServerName = server.ServerName,
+                            HasRegistrationIdentity = server.HasRegistrationIdentity,
+                            EnvironmentId = server.EnvironmentId,
+                            ThreadId = expectedThreadId,
+                        }, owner),
+                        lifetime.Token);
+                }
+            }).ConfigureAwait(false);
+            if (login is null)
+            {
+                return false;
+            }
+
+            McpOAuthLoginStatus result = await login.ConfigureAwait(false);
             bool accepted = false;
             await OnUiAsync(() =>
             {
