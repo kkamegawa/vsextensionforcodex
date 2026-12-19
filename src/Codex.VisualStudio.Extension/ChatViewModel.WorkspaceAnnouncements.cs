@@ -12,8 +12,12 @@ public sealed partial class ChatViewModel
 
     private List<AnnouncementPresentation> workspaceAnnouncements = [];
     private readonly HashSet<string> dismissedWorkspaceAnnouncements = new(StringComparer.Ordinal);
-    private readonly HashSet<string> retiredAnnouncementScopes = new(StringComparer.Ordinal);
-    private bool announcementsSuspended;
+    private long announcementEpoch;
+    private bool announcementAwaitingSnapshot;
+    private bool announcementAccountRefreshRequired;
+    private const int MaximumDismissedAnnouncementKeys = 1024;
+    private bool announcementsSuspended = true;
+    private bool announcementPresentationCleared = true;
     private OwnerSnapshot? announcementOwner;
     private string? announcementScope;
     private long announcementRevision;
@@ -95,17 +99,47 @@ public sealed partial class ChatViewModel
 
     private async Task RefreshWorkspaceAnnouncementsAsync()
     {
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
-        IWorkerBridge source = bridge;
+        OwnerSnapshot owner = default;
+        IWorkerBridge? source = null;
+        long epoch = 0;
+        long revisionAtStart = 0;
         try
         {
-            ManagedWorkspaceAnnouncements snapshot = await source.GetWorkspaceAnnouncementsAsync(
-                StampOwner(new GetWorkspaceAnnouncementsRequest(), owner), lifetime.Token).ConfigureAwait(false);
             await OnUiAsync(() =>
             {
-                if (ReferenceEquals(source, bridge) && IsCurrentOwner(owner))
+                if (!announcementsSuspended)
                 {
-                    ApplyWorkspaceAnnouncements(snapshot, owner);
+                    owner = CaptureOwnerSnapshot();
+                    source = bridge;
+                    epoch = announcementEpoch;
+                    revisionAtStart = announcementRevision;
+                }
+            }).ConfigureAwait(false);
+            if (source is not { } currentSource)
+            {
+                return;
+            }
+
+            ManagedWorkspaceAnnouncements snapshot = await Task.Run(() =>
+                currentSource.GetWorkspaceAnnouncementsAsync(
+                    StampOwner(new GetWorkspaceAnnouncementsRequest(), owner), lifetime.Token),
+                lifetime.Token).ConfigureAwait(false);
+            await OnUiAsync(() =>
+            {
+                if (ReferenceEquals(currentSource, bridge) && IsCurrentOwner(owner) && epoch == announcementEpoch)
+                {
+                    if (snapshot.Revision == 0 && string.IsNullOrEmpty(snapshot.ScopeId) && snapshot.Items.Count == 0)
+                    {
+                        // An absent Worker snapshot cannot override a newer notification.
+                        if (announcementRevision == revisionAtStart)
+                        {
+                            announcementAwaitingSnapshot |= announcementRevision > 0;
+                            ClearWorkspaceAnnouncements();
+                        }
+                        return;
+                    }
+
+                    ApplyWorkspaceAnnouncements(snapshot, owner, authoritative: true);
                 }
             }).ConfigureAwait(false);
         }
@@ -115,10 +149,10 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private void ApplyWorkspaceAnnouncements(ManagedWorkspaceAnnouncements snapshot, OwnerSnapshot owner)
+    private void ApplyWorkspaceAnnouncements(ManagedWorkspaceAnnouncements snapshot, OwnerSnapshot owner, bool authoritative = false)
     {
-        if (retiredAnnouncementScopes.Contains(snapshot.ScopeId)
-            || (announcementsSuspended && snapshot.Items.Count > 0)
+        if (string.IsNullOrWhiteSpace(snapshot.ScopeId) || snapshot.Revision <= 0
+            || announcementsSuspended || (announcementAwaitingSnapshot && !authoritative)
             || Status.State is not (WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval))
         {
             return;
@@ -128,9 +162,15 @@ public sealed partial class ChatViewModel
         {
             ClearWorkspaceAnnouncements();
             announcementOwner = owner;
+            announcementScope = null;
+            announcementRevision = 0;
+            dismissedWorkspaceAnnouncements.Clear();
         }
 
-        if (snapshot.Revision <= announcementRevision)
+        if (snapshot.Revision < announcementRevision
+            || (snapshot.Revision == announcementRevision
+                && (announcementAwaitingSnapshot || !announcementPresentationCleared
+                    || !string.Equals(snapshot.ScopeId, announcementScope, StringComparison.Ordinal))))
         {
             return;
         }
@@ -138,18 +178,16 @@ public sealed partial class ChatViewModel
         string? selectedAction = HasWorkspaceAnnouncement ? workspaceAnnouncements[announcementIndex].ActionId : null;
         if (!string.Equals(announcementScope, snapshot.ScopeId, StringComparison.Ordinal))
         {
-            if (announcementScope is { } previousScope)
-            {
-                retiredAnnouncementScopes.Add(previousScope);
-            }
-
             dismissedWorkspaceAnnouncements.Clear();
             announcementScope = snapshot.ScopeId;
         }
 
         announcementRevision = snapshot.Revision;
+        announcementAwaitingSnapshot = false;
+        announcementPresentationCleared = false;
         announcementStale = snapshot.IsStale;
-        HashSet<string> persisted = new(settings.DismissedWorkspaceAnnouncementKeys ?? [], StringComparer.Ordinal);
+        HashSet<string> persisted = new(
+            (settings.DismissedWorkspaceAnnouncementKeys ?? []).TakeLast(MaximumDismissedAnnouncementKeys), StringComparer.Ordinal);
         workspaceAnnouncements = snapshot.Items.Select(item =>
         {
             string title = markdown.ToSafeText(item.Title).Trim();
@@ -205,14 +243,15 @@ public sealed partial class ChatViewModel
             dismissedWorkspaceAnnouncements.Add(selected.SessionKey);
             if (selected.PersistentKey is { } key)
             {
-                settings.DismissedWorkspaceAnnouncementKeys ??= [];
-                if (!settings.DismissedWorkspaceAnnouncementKeys.Contains(key, StringComparer.Ordinal))
+                List<string>? previous = settings.DismissedWorkspaceAnnouncementKeys;
+                List<string> keys = (previous ?? []).TakeLast(MaximumDismissedAnnouncementKeys)
+                    .Distinct(StringComparer.Ordinal).ToList();
+                keys.RemoveAll(item => string.Equals(item, key, StringComparison.Ordinal));
+                keys.Add(key);
+                settings.DismissedWorkspaceAnnouncementKeys = keys.TakeLast(MaximumDismissedAnnouncementKeys).ToList();
+                if (!settingsStore.TrySave(settings))
                 {
-                    settings.DismissedWorkspaceAnnouncementKeys.Add(key);
-                    if (!settingsStore.TrySave(settings))
-                    {
-                        settings.DismissedWorkspaceAnnouncementKeys.Remove(key);
-                    }
+                    settings.DismissedWorkspaceAnnouncementKeys = previous ?? [];
                 }
             }
 
@@ -222,20 +261,84 @@ public sealed partial class ChatViewModel
         }).ConfigureAwait(false);
     }
 
-    private void ClearWorkspaceAnnouncements()
+    private void InvalidateWorkspaceAnnouncements()
     {
-        if (announcementScope is { } scope)
-        {
-            retiredAnnouncementScopes.Add(scope);
-        }
+        // Wait for a fresh Worker snapshot after account verification before accepting notifications.
+        announcementEpoch++;
+        announcementAwaitingSnapshot = true;
+        ClearWorkspaceAnnouncements();
+    }
 
+    private void ResetWorkspaceAnnouncementOwner()
+    {
+        announcementEpoch++;
+        announcementAwaitingSnapshot = false;
         announcementOwner = null;
         announcementScope = null;
         announcementRevision = 0;
+        dismissedWorkspaceAnnouncements.Clear();
+        ClearWorkspaceAnnouncements();
+    }
+
+    private async Task RefreshWorkspaceAnnouncementAccountAsync()
+    {
+        OwnerSnapshot owner = default;
+        IWorkerBridge? source = null;
+        long epoch = 0;
+        long accountRevision = 0;
+        try
+        {
+            await OnUiAsync(() =>
+            {
+                owner = CaptureOwnerSnapshot();
+                source = bridge;
+                epoch = announcementEpoch;
+                accountRevision = Interlocked.Read(ref accountStatusUpdateRevision);
+            }).ConfigureAwait(false);
+            if (source is not { } currentSource)
+            {
+                return;
+            }
+
+            AccountStatus value;
+            Interlocked.Increment(ref catalogAccountReadPendingCount);
+            try
+            {
+                value = await Task.Run(() => currentSource.GetAccountStatusAsync(lifetime.Token),
+                    lifetime.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref catalogAccountReadPendingCount);
+            }
+
+            await OnUiAsync(() =>
+            {
+                if (ReferenceEquals(currentSource, bridge) && IsCurrentOwner(owner) && epoch == announcementEpoch)
+                {
+                    UpdateAccountIfRevision(value, accountRevision);
+                }
+            }).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            await OnUiAsync(() =>
+            {
+                if (source is not null && ReferenceEquals(source, bridge) && IsCurrentOwner(owner) && epoch == announcementEpoch)
+                {
+                    announcementAccountRefreshRequired = true;
+                }
+            }).ConfigureAwait(false);
+        }
+    }
+
+    private void ClearWorkspaceAnnouncements()
+    {
+        // A temporary connection state can recover with the same scope and revision.
+        announcementPresentationCleared = true;
         announcementIndex = 0;
         announcementStale = false;
         workspaceAnnouncements.Clear();
-        dismissedWorkspaceAnnouncements.Clear();
         NotifyWorkspaceAnnouncements();
     }
 

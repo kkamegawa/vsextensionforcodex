@@ -18,6 +18,8 @@ public sealed partial class ChatViewModel
     private void ClearInteractionAuthConnectionState()
     {
         interactionAuthStatus = null;
+        lastGatewayAuthSnapshotRevision = 0;
+        lastMcpAuthSnapshotRevision = 0;
         InteractionAuthStatus = null;
         IsInteractionAuthStatusExpanded = false;
         OnPropertyChanged(nameof(InteractionAuthStatus));
@@ -55,10 +57,8 @@ public sealed partial class ChatViewModel
 
     private void CloseMcpLoginSuggestions()
     {
-        string text = ComposerText;
-        if (IsMcpArgumentDraft(text))
+        if (IsMcpArgumentDraft(ComposerText))
         {
-            dismissedMcpDraft = text;
             SlashCommands.CloseSuggestions();
         }
     }
@@ -213,7 +213,14 @@ public sealed partial class ChatViewModel
                 && string.Equals(SlashCommands.ArgumentText, argument, StringComparison.Ordinal)
                 && ReferenceEquals(SlashCommands.ActiveCommand, activeCommand);
 
-        if (!IsCurrentRequest())
+        async Task<bool> IsCurrentRequestAsync()
+        {
+            bool current = false;
+            await OnUiAsync(() => current = IsCurrentRequest()).ConfigureAwait(false);
+            return current;
+        }
+
+        if (!await IsCurrentRequestAsync().ConfigureAwait(false))
         {
             return false;
         }
@@ -231,14 +238,14 @@ public sealed partial class ChatViewModel
         }
         catch (Exception)
         {
-            if (IsCurrentRequest())
+            if (await IsCurrentRequestAsync().ConfigureAwait(false))
             {
                 await ShowSlashFailureAsync("MCP status could not be verified. Reconnect or refresh status before signing in.").ConfigureAwait(false);
             }
             return false;
         }
 
-        if (!IsCurrentRequest())
+        if (!await IsCurrentRequestAsync().ConfigureAwait(false))
         {
             return false;
         }
@@ -281,12 +288,15 @@ public sealed partial class ChatViewModel
 
         McpServerStatusInfo match = matches[0];
         McpServerAuthStatus serverStatus = CreateMcpLoginChoice(match, threadId, false);
-        if (!IsCurrentRequest())
+        Task<bool>? start = null;
+        await OnUiAsync(() =>
         {
-            return false;
-        }
-
-        return await StartMcpOAuthLoginAsync(serverStatus, owner).ConfigureAwait(false);
+            if (IsCurrentRequest())
+            {
+                start = StartMcpOAuthLoginAsync(serverStatus, owner);
+            }
+        }).ConfigureAwait(false);
+        return start is not null && await start.ConfigureAwait(false);
     }
 
     private async Task<bool> ShowMcpLoginChoicesAsync(

@@ -246,6 +246,9 @@ public enum InteractionAuthState
 
 public sealed class InteractionAuthStatus
 {
+    // Monotonically increasing within a Worker connection generation.
+    public long SnapshotRevision { get; set; }
+
     public bool IsLocal { get; set; }
 
     public bool IsSupported { get; set; }

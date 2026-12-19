@@ -12,7 +12,6 @@ public sealed partial class ChatViewModel
     private OwnerSnapshot? permissionEvidenceOwner;
     private EffectiveApprovalState? permissionEvidence;
     private bool permissionEvidenceConflict;
-    private bool permissionEvidenceMissing;
 
     private static bool SamePermissionEvidence(EffectiveApprovalState left, EffectiveApprovalState right)
         => left.IsConfirmed == right.IsConfirmed
@@ -36,10 +35,9 @@ public sealed partial class ChatViewModel
             permissionEvidenceOwner = owner;
             permissionEvidence = null;
             permissionEvidenceConflict = false;
-            permissionEvidenceMissing = false;
         }
 
-        if (incoming is null || !string.Equals(incoming.ThreadId, thread.Id, StringComparison.Ordinal))
+        if (incoming is null || incoming.WritableRoots is null || !string.Equals(incoming.ThreadId, thread.Id, StringComparison.Ordinal))
         {
             if (isResume)
             {
@@ -50,7 +48,6 @@ public sealed partial class ChatViewModel
                     permissionRecovery.Hold(thread.Id);
                 }
                 permissionEvidenceConflict = true;
-                permissionEvidenceMissing = true;
                 thread.EffectiveApprovalState = new EffectiveApprovalState { ThreadId = thread.Id };
                 NotifyPermissionRecoveryChanged();
             }
@@ -69,14 +66,16 @@ public sealed partial class ChatViewModel
 
         bool newer = current is not null && incoming.Revision > 0 && current.Revision > 0
             && incoming.Revision > current.Revision;
-        if (isResume && permissionEvidenceMissing && incoming.IsConfirmed
-            && (current is null || newer || SamePermissionEvidence(current, incoming)))
+        bool confirmedResume = isResume && incoming.IsConfirmed
+            && (current is null || newer || current.Revision == 0 || SamePermissionEvidence(current, incoming));
+        if (confirmedResume)
         {
+            // A fresh resume can resolve conflicting unversioned evidence.
+            permissionEvidence = current is { Revision: > 0 } && incoming.Revision == 0 ? current : incoming;
             permissionEvidenceConflict = false;
-            permissionEvidenceMissing = false;
         }
 
-        if (current is not null && !newer && !SamePermissionEvidence(current, incoming))
+        if (!confirmedResume && current is not null && !newer && !SamePermissionEvidence(current, incoming))
         {
             permissionEvidenceConflict = true;
         }
@@ -98,7 +97,7 @@ public sealed partial class ChatViewModel
         }
         else
         {
-            thread.EffectiveApprovalState = incoming;
+            thread.EffectiveApprovalState = confirmedResume ? permissionEvidence : incoming;
         }
     }
 
@@ -117,7 +116,7 @@ public sealed partial class ChatViewModel
         {
             if (permissionRecoverySnapshot is not null)
             {
-                return "Queued input is held until the original account and connection are verified. Discard held commands to continue with a different account or workspace.";
+                return "Queued input is held until the original account and connection are verified and the queues can be restored. Discard held commands to continue without them.";
             }
 
             EffectiveApprovalState? effective = GetSelectedEffectivePermissions();
@@ -257,11 +256,56 @@ public sealed partial class ChatViewModel
 
     private Task DiscardPermissionRecoveryAsync()
     {
-        permissionRecoverySnapshot = null;
-        permissionRecovery = new PermissionRecoveryState();
-        slashCommandCoordinator.CancelAll();
+        var discarded = new HashSet<string>(permissionRecovery.DiscardHolds(), StringComparer.Ordinal);
+        if (permissionRecoverySnapshot is { } snapshot)
+        {
+            discarded.UnionWith(snapshot.State.DiscardHolds());
+            permissionRecoverySnapshot = null;
+        }
+
+        foreach (string threadId in discarded)
+        {
+            slashCommandCoordinator.CancelThread(threadId);
+        }
+
+        string? evidenceThread = permissionEvidence?.ThreadId ?? SelectedThread?.Id;
+        if (evidenceThread is not null && discarded.Contains(evidenceThread))
+        {
+            permissionEvidenceConflict = false;
+            permissionEvidence = null;
+            permissionEvidenceOwner = null;
+        }
+
         NotifyPermissionRecoveryChanged();
         return Task.CompletedTask;
+    }
+
+    private async Task RefreshPermissionRecoveryOwnerAsync(OwnerSnapshot owner)
+    {
+        long revision = Interlocked.Read(ref accountStatusUpdateRevision);
+        Interlocked.Increment(ref catalogAccountReadPendingCount);
+        try
+        {
+            AccountStatus account = await bridge.GetAccountStatusAsync(lifetime.Token).ConfigureAwait(false);
+            await OnUiAsync(() =>
+            {
+                if (IsCurrentOwner(owner) && IsConnectedState(Status.State))
+                {
+                    UpdateAccountIfRevision(account, revision);
+                }
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            ExtensionDiagnostics.Write("Permission recovery account verification failed", ex);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref catalogAccountReadPendingCount);
+        }
     }
 
     private void CapturePermissionRecoveryOnDisconnect()
@@ -310,7 +354,7 @@ public sealed partial class ChatViewModel
 
         if (!IsConnectedState(Status.State))
         {
-            // A delayed account event from the retired connection cannot authorize recovery.
+            // Account evidence must be obtained after this connection becomes ready.
             pendingRecoveryOwner = null;
             return;
         }
@@ -358,8 +402,13 @@ public sealed partial class ChatViewModel
             return;
         }
 
+        if (!slashCommandCoordinator.TryRestoreAfterRecovery(snapshot.Queues))
+        {
+            NotifyPermissionRecoveryChanged();
+            return;
+        }
+
         permissionRecovery = snapshot.State;
-        slashCommandCoordinator.RestoreAfterRecovery(snapshot.Queues);
         permissionRecoverySnapshot = null;
         NotifyPermissionRecoveryChanged();
     }

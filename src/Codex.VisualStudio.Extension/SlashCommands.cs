@@ -585,7 +585,7 @@ internal sealed class SlashCommandCoordinator
 
             if (invocation.IsCoalescibleSetting)
             {
-                int existingIndex = queue.FindIndex(item => item.Definition.Id == invocation.Definition.Id);
+                int existingIndex = queue.FindIndex(item => item.IsCoalescibleSetting && item.Definition.Id == invocation.Definition.Id);
                 if (existingIndex >= 0)
                 {
                     queue[existingIndex] = invocation;
@@ -648,7 +648,7 @@ internal sealed class SlashCommandCoordinator
                 queues[key] = queue;
             }
 
-            if (invocation.IsCoalescibleSetting && queue.Any(item => item.Definition.Id == invocation.Definition.Id))
+            if (invocation.IsCoalescibleSetting && queue.Any(item => item.IsCoalescibleSetting && item.Definition.Id == invocation.Definition.Id))
             {
                 return true;
             }
@@ -721,17 +721,46 @@ internal sealed class SlashCommandCoordinator
         }
     }
 
-    public void RestoreAfterRecovery(IReadOnlyDictionary<string, SlashCommandInvocation[]> snapshot)
+    public bool TryRestoreAfterRecovery(IReadOnlyDictionary<string, SlashCommandInvocation[]> snapshot)
     {
         lock (gate)
         {
+            var restored = new Dictionary<string, List<SlashCommandInvocation>>(StringComparer.Ordinal);
             foreach (var pair in snapshot)
             {
-                if (!queues.ContainsKey(pair.Key) && pair.Value.Length <= MaximumQueuedCommands)
+                List<SlashCommandInvocation> merged = pair.Value.ToList();
+                if (queues.TryGetValue(pair.Key, out List<SlashCommandInvocation>? current))
                 {
-                    queues.Add(pair.Key, pair.Value.ToList());
+                    foreach (SlashCommandInvocation invocation in current)
+                    {
+                        int index = invocation.IsCoalescibleSetting
+                            ? merged.FindIndex(item => item.IsCoalescibleSetting && item.Definition.Id == invocation.Definition.Id) : -1;
+                        if (index >= 0)
+                        {
+                            merged[index] = invocation;
+                        }
+                        else
+                        {
+                            merged.Add(invocation);
+                        }
+                    }
                 }
+
+                // Keep the entire snapshot quarantined if any queue would overflow.
+                if (merged.Count > MaximumQueuedCommands)
+                {
+                    return false;
+                }
+
+                restored.Add(pair.Key, merged);
             }
+
+            foreach (var pair in restored)
+            {
+                queues[pair.Key] = pair.Value;
+            }
+
+            return true;
         }
     }
 

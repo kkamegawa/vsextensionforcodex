@@ -81,6 +81,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly ReentrantSemaphore profileOperationGate = ExtensionConcurrency.CreateSemaphore();
     private readonly ConnectionHealthPresentationViewModel connectionHealth;
     private RemoteProfileViewModel? observedHealthProfile;
+    private readonly Lock interactionPresentationGate = new();
     private readonly Dictionary<string, InteractionCardViewModel> interactionCards = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ThreadHistoryRowViewModel> threadRowsById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> threadReadStateSequences = new(StringComparer.Ordinal);
@@ -112,6 +113,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly BoundedOrderedMap<string, StringBuilder> agentRawText = new(MaximumEarlierAgentMessages + 1, StringComparer.Ordinal);
     private readonly Dictionary<string, StringBuilder> itemRawText = new(StringComparer.Ordinal);
     private InteractionAuthStatus? interactionAuthStatus;
+    private long lastGatewayAuthSnapshotRevision;
+    private long lastMcpAuthSnapshotRevision;
     private string? lastAgentRawKey;
     private int disposed;
     private int connecting;
@@ -795,7 +798,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 bool announcementBoundaryChanged = previousGeneration != value.Target?.Generation
                     || previousOwnerGeneration != currentOwnerGeneration
                     || !string.Equals(previousPartition, currentPartition, StringComparison.Ordinal);
-                if (announcementBoundaryChanged || value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded or WorkerConnectionState.Connecting)
+                if (announcementBoundaryChanged)
+                {
+                    announcementsSuspended = true;
+                    announcementAccountRefreshRequired = true;
+                    ResetWorkspaceAnnouncementOwner();
+                }
+                else if (value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded or WorkerConnectionState.Connecting)
                 {
                     ClearWorkspaceAnnouncements();
                 }
@@ -866,6 +875,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 if (value.State == WorkerConnectionState.Ready)
                 {
                     ClearConnectionFailureStatus();
+                    if (value.TurnId is null && IsMcpArgumentDraft(ComposerText) && !SlashCommands.IsSuggestionOpen)
+                    {
+                        UpdateComposerSuggestions(ComposerText);
+                    }
                 }
 
                 // A new connection generation makes any outstanding health result stale.
@@ -911,6 +924,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 OnDailyUseStatusChanged(previousGeneration, value);
                 OnPresetsStatusChanged(previousGeneration, value);
                 RestorePermissionRecoveryForReadyConnection();
+                if (announcementAccountRefreshRequired
+                    && value.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+                {
+                    announcementAccountRefreshRequired = false;
+                    _ = RefreshWorkspaceAnnouncementAccountAsync();
+                }
             }
         }
     }
@@ -2115,12 +2134,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasPendingSkill));
         ClearDailyUseOwnerState();
 
-        foreach (InteractionCardViewModel card in PendingInteractions)
+        lock (interactionPresentationGate)
         {
-            card.MarkResolved();
-        }
+            foreach (InteractionCardViewModel card in PendingInteractions.ToArray())
+            {
+                card.MarkResolved();
+            }
 
-        PendingInteractions.Clear();
+            interactionCards.Clear();
+            PendingInteractions.Clear();
+        }
         ClearInteractionAuthConnectionState();
 
         ClearApprovalModeConfirmation();
@@ -3017,6 +3040,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         recoveryCancellation = null;
         UnsubscribeBridge(bridge);
         UnregisterWorkspaceAnnouncementResume();
+        lock (interactionPresentationGate)
+        {
+            foreach (InteractionCardViewModel card in PendingInteractions.ToArray())
+            {
+                card.MarkResolved();
+            }
+        }
+
         lifetime.Cancel();
         CancelFileSuggestionRefresh();
         slashCommandCoordinator.CancelAll();
@@ -9455,6 +9486,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
         }).ConfigureAwait(false);
 
+        if (applied && reconnected && IsNotificationCurrent(notification) && permissionRecoverySnapshot is not null)
+        {
+            await RefreshPermissionRecoveryOwnerAsync(NotificationOwner(notification)).ConfigureAwait(false);
+        }
+
         if (applied && refreshThreadManagementData)
         {
             bool refreshIsCurrent = false;
@@ -9521,16 +9557,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (IsNotificationCurrent(notification))
             {
                 ExtensionDiagnostics.Write($"Account status notification received state={value.State} plan={value.PlanType ?? "none"}");
-                if (value.State is AccountState.SignedOut or AccountState.SigningIn)
-                {
-                    announcementsSuspended = true;
-                    ClearWorkspaceAnnouncements();
-                }
-                else if (value.State == AccountState.SignedIn)
-                {
-                    announcementsSuspended = false;
-                }
-
                 UpdateAccount(value);
             }
         }).ConfigureAwait(false);
@@ -10148,40 +10174,52 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void AddPendingInteraction(InteractionCardViewModel card)
     {
-        if (interactionCards.TryGetValue(card.RequestId, out InteractionCardViewModel? previous))
+        lock (interactionPresentationGate)
         {
-            previous.MarkResolved();
-            PendingInteractions.Remove(previous);
-        }
+            if (Volatile.Read(ref disposed) != 0)
+            {
+                card.MarkResolved();
+                return;
+            }
 
-        interactionCards[card.RequestId] = card;
-        var key = card.Approval?.GroupKey;
-        InteractionCardViewModel? last = key is null ? null
-            : PendingInteractions.LastOrDefault(item => item.Approval?.GroupKey == key);
-        if (last is null)
-        {
-            PendingInteractions.Add(card);
-        }
-        else
-        {
-            PendingInteractions.Insert(PendingInteractions.IndexOf(last) + 1, card);
-        }
+            if (interactionCards.TryGetValue(card.RequestId, out InteractionCardViewModel? previous))
+            {
+                previous.MarkResolved();
+                PendingInteractions.Remove(previous);
+            }
 
-        RefreshApprovalGroups();
+            interactionCards[card.RequestId] = card;
+            var key = card.Approval?.GroupKey;
+            InteractionCardViewModel? last = key is null ? null
+                : PendingInteractions.LastOrDefault(item => item.Approval?.GroupKey == key);
+            if (last is null)
+            {
+                PendingInteractions.Add(card);
+            }
+            else
+            {
+                PendingInteractions.Insert(PendingInteractions.IndexOf(last) + 1, card);
+            }
+
+            RefreshApprovalGroups();
+        }
     }
 
     private void SelectApprovalGroupCard(InteractionCardViewModel selected)
     {
-        var key = selected.Approval?.GroupKey;
-        if (key is null || !PendingInteractions.Contains(selected))
+        lock (interactionPresentationGate)
         {
-            return;
-        }
+            var key = selected.Approval?.GroupKey;
+            if (key is null || !PendingInteractions.Contains(selected))
+            {
+                return;
+            }
 
-        var group = PendingInteractions.Where(card => card.Approval?.GroupKey == key).ToArray();
-        for (int i = 0; i < group.Length; i++)
-        {
-            group[i].SetGroupPresentation(i + 1, group.Length, ReferenceEquals(group[i], selected));
+            var group = PendingInteractions.Where(card => card.Approval?.GroupKey == key).ToArray();
+            for (int i = 0; i < group.Length; i++)
+            {
+                group[i].SetGroupPresentation(i + 1, group.Length, ReferenceEquals(group[i], selected));
+            }
         }
     }
 
@@ -10202,16 +10240,19 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void RemovePendingInteraction(string requestId, string kind)
     {
-        if (!interactionCards.TryGetValue(requestId, out InteractionCardViewModel? card)
-            || !string.Equals(card.Kind, kind, StringComparison.Ordinal))
+        lock (interactionPresentationGate)
         {
-            return;
-        }
+            if (!interactionCards.TryGetValue(requestId, out InteractionCardViewModel? card)
+                || !string.Equals(card.Kind, kind, StringComparison.Ordinal))
+            {
+                return;
+            }
 
-        card.MarkResolved();
-        interactionCards.Remove(requestId);
-        PendingInteractions.Remove(card);
-        RefreshApprovalGroups();
+            card.MarkResolved();
+            interactionCards.Remove(requestId);
+            PendingInteractions.Remove(card);
+            RefreshApprovalGroups();
+        }
     }
 
     private void NotifyPendingInteractionProperties()
@@ -10387,6 +10428,31 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void SetInteractionAuthStatus(InteractionAuthStatus status, OwnerSnapshot owner)
     {
+        if (status.SnapshotRevision > 0)
+        {
+            bool gatewayCurrent = status.SnapshotRevision >= lastGatewayAuthSnapshotRevision;
+            bool mcpCurrent = status.SnapshotRevision >= lastMcpAuthSnapshotRevision;
+            if (!gatewayCurrent && !mcpCurrent)
+            {
+                return;
+            }
+
+            if (gatewayCurrent)
+            {
+                lastGatewayAuthSnapshotRevision = status.SnapshotRevision;
+            }
+
+            if (mcpCurrent)
+            {
+                lastMcpAuthSnapshotRevision = status.SnapshotRevision;
+            }
+
+            if (interactionAuthStatus is { } current && (!gatewayCurrent || !mcpCurrent))
+            {
+                status = CombineInteractionAuthStatus(gatewayCurrent ? status : current, mcpCurrent ? status : current);
+            }
+        }
+
         interactionAuthStatus = status;
         if (InteractionAuthStatus is null)
         {
@@ -10585,7 +10651,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         foreach (McpServerAuthStatus hydratedServer in hydratedServers)
         {
             McpServerAuthPresentationViewModel[] matchingRows = InteractionAuthStatus.McpServers
-                .Where(row => row.MatchesServerForHydration(hydratedServer.ServerName, hydratedServer.ThreadId))
+                .Where(row => row.MatchesServerForHydration(hydratedServer))
                 .ToArray();
             if (matchingRows.Length == 1)
             {
@@ -10767,22 +10833,34 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     // Gateway login/cancel responses update gateway state only. MCP rows are updated by the
     // dedicated status read and Worker status notifications, which also perform identity hydration.
-    private void SetGatewayOAuthStatusPreservingMcpRows(InteractionAuthStatus gatewayStatus, OwnerSnapshot owner)
-    {
-        var merged = new InteractionAuthStatus
+    private static InteractionAuthStatus CombineInteractionAuthStatus(InteractionAuthStatus gateway, InteractionAuthStatus mcp)
+        => new()
         {
-            IsLocal = gatewayStatus.IsLocal,
-            IsSupported = gatewayStatus.IsSupported,
-            ModelProviderId = gatewayStatus.ModelProviderId,
-            ModelProviderName = gatewayStatus.ModelProviderName,
-            McpEnvironmentIdentityEnabled = interactionAuthStatus?.McpEnvironmentIdentityEnabled ?? gatewayStatus.McpEnvironmentIdentityEnabled,
-            State = gatewayStatus.State,
-            Message = gatewayStatus.Message,
-            OriginDisplay = gatewayStatus.OriginDisplay,
-            OpenAuthorizationActionId = gatewayStatus.OpenAuthorizationActionId,
-            McpServers = interactionAuthStatus?.McpServers ?? gatewayStatus.McpServers,
+            IsLocal = gateway.IsLocal,
+            IsSupported = gateway.IsSupported,
+            ModelProviderId = gateway.ModelProviderId,
+            ModelProviderName = gateway.ModelProviderName,
+            McpEnvironmentIdentityEnabled = mcp.McpEnvironmentIdentityEnabled,
+            State = gateway.State,
+            Message = gateway.Message,
+            OriginDisplay = gateway.OriginDisplay,
+            OpenAuthorizationActionId = gateway.OpenAuthorizationActionId,
+            McpServers = mcp.McpServers,
         };
 
+    private void SetGatewayOAuthStatusPreservingMcpRows(InteractionAuthStatus gatewayStatus, OwnerSnapshot owner)
+    {
+        if (gatewayStatus.SnapshotRevision > 0)
+        {
+            if (gatewayStatus.SnapshotRevision < lastGatewayAuthSnapshotRevision)
+            {
+                return;
+            }
+
+            lastGatewayAuthSnapshotRevision = gatewayStatus.SnapshotRevision;
+        }
+
+        InteractionAuthStatus merged = CombineInteractionAuthStatus(gatewayStatus, interactionAuthStatus ?? gatewayStatus);
         interactionAuthStatus = merged;
         if (InteractionAuthStatus is null)
         {
@@ -10829,23 +10907,31 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 previousRevision = previous?.StatusRevision ?? 0;
             }
         }).ConfigureAwait(false);
-        if (!IsCurrentMcpThread(expectedThreadId, owner) || !CanStartMcpLogin()
-            || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration))
-        {
-            return false;
-        }
-
         try
         {
-            McpOAuthLoginStatus result = await bridge.StartMcpOAuthLoginAsync(
-                StampOwner(new StartMcpOAuthLoginRequest
+            Task<McpOAuthLoginStatus>? login = null;
+            await OnUiAsync(() =>
+            {
+                if (IsCurrentMcpThread(expectedThreadId, owner) && CanStartMcpLogin()
+                    && selectionGeneration == Interlocked.Read(ref selectedThreadGeneration))
                 {
-                    ServerName = server.ServerName,
-                    HasRegistrationIdentity = server.HasRegistrationIdentity,
-                    EnvironmentId = server.EnvironmentId,
-                    ThreadId = expectedThreadId,
-                }, owner),
-                lifetime.Token).ConfigureAwait(false);
+                    login = bridge.StartMcpOAuthLoginAsync(
+                        StampOwner(new StartMcpOAuthLoginRequest
+                        {
+                            ServerName = server.ServerName,
+                            HasRegistrationIdentity = server.HasRegistrationIdentity,
+                            EnvironmentId = server.EnvironmentId,
+                            ThreadId = expectedThreadId,
+                        }, owner),
+                        lifetime.Token);
+                }
+            }).ConfigureAwait(false);
+            if (login is null)
+            {
+                return false;
+            }
+
+            McpOAuthLoginStatus result = await login.ConfigureAwait(false);
             bool accepted = false;
             await OnUiAsync(() =>
             {
@@ -11317,11 +11403,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void RemovePlanImplementationOffers()
     {
-        foreach (string requestId in interactionCards.Keys
-            .Where(static id => id.StartsWith(ImplementPlanRequestPrefix, StringComparison.Ordinal))
-            .ToArray())
+        lock (interactionPresentationGate)
         {
-            RemoveUserInput(requestId);
+            foreach (string requestId in interactionCards.Keys
+                .Where(static id => id.StartsWith(ImplementPlanRequestPrefix, StringComparison.Ordinal))
+                .ToArray())
+            {
+                RemoveUserInput(requestId);
+            }
         }
     }
 
@@ -11902,6 +11991,18 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void UpdateAccountCore(AccountStatus value)
     {
+        bool wasSuspended = announcementsSuspended;
+        announcementsSuspended = value.State != AccountState.SignedIn;
+        if (announcementsSuspended && (!wasSuspended || value.State is AccountState.SignedOut or AccountState.SigningIn))
+        {
+            InvalidateWorkspaceAnnouncements();
+        }
+        else if (!announcementsSuspended && wasSuspended
+            && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+        {
+            _ = RefreshWorkspaceAnnouncementsAsync();
+        }
+
         bool wasSignedIn = Account.IsSignedIn;
         string? previousWorkspaceId = Account.WorkspaceId;
         // The workspace name comes from the app-server and is shown in the account header.

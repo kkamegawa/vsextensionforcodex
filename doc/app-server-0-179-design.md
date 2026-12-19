@@ -1,4 +1,4 @@
-# Codex CLI 0.179.0 Design
+﻿# Codex CLI 0.179.0 Design
 
 [日本語](app-server-0-179-design_ja.md)
 
@@ -10,7 +10,7 @@ The Visual Studio extension uses the connected app-server for permissions and au
 | --- | --- |
 | Formal minimum | Keep 0.171.0, the existing stable 0.170.x exception and prerelease rules |
 | Contract and schemas | Move from 0.175.0 to 0.179.0. Maintain the target independently of the recommended version |
-| CI and recommendation | #401 raises the CI maximum to 0.179.0. Evaluate only 0.171.0 and 0.179.0. Intermediate versions remain unevaluated. Keep recommending 0.177.3 until #406 verifies required evidence and publishes 0.179.0 guidance. |
+| CI and recommendation | #401 raises the CI maximum to 0.179.0. CI evaluates only 0.171.0 and 0.179.0. Intermediate versions have no systematic CI evaluation. Keep recommending 0.177.3 until #406 verifies required evidence and publishes 0.179.0 guidance. |
 | Runtime capabilities | Use the connected peer’s initialization result, negotiated capabilities and actual responses. A local installation cannot establish a remote peer’s version |
 
 Use `app-server-contract.json` to align version checks, schema generation and verification, official Windows x64 and Arm64 package and executable SHA-256 pins, CI, release settings and setup guidance. Keep older feature gates and recognize 0.179.0 as a known target. Do not enable new experimental APIs.
@@ -37,7 +37,7 @@ For a routable request with an invalid callback ID or a forged decision on a liv
 
 ### Approval UI and completion
 
-- Use interactionId alone as the Remote UI card key. Group by command for display only. Keep each callback independently actionable with its own five-minute deadline. Show “Additional approval required” and the redacted command and reason. Only describe escalation as confirmed when explicitly identified by the protocol. Within each thread and turn, group callbacks by itemId. Expand only the oldest pending card per group by default. Show the remaining count and allow direct selection. Never batch decisions or transfer focus to the next approval button. A queued card’s deadline starts on receipt.
+- Use interactionId alone as the Remote UI card key. Group by command for display only. Keep each callback independently actionable with its own five-minute deadline. Show “Additional approval required” and the redacted command and reason. Only describe escalation as confirmed when explicitly identified by the protocol. Within each thread and turn, group callbacks by itemId. Expand only the oldest pending card per group by default. Show the remaining count and allow direct selection. Never batch decisions or transfer focus to the next approval button. A queued card’s deadline starts on receipt. Warn when less than one minute remains. On expiry, return `cancel` for that command approval and ignore late replies.
 - Resolve each card once. A late reply, timeout or action after disconnection cannot resolve another card. Keep the existing five-minute timeout. Finalize the history item on the server completion event. Never reconstruct suppressed output after denial.
 - With no callback ID, use the ordinary checks in the table. Earlier peers may omit a retry prompt or provide no way to distinguish it. Starting in #401, before offering command session reuse on pre-0.179.0 or unknown peers, warn that retries may execute without a separate prompt. Repeat the limitation in #406. A supplied ID always follows the kind-specific rules above.
 
@@ -76,7 +76,7 @@ Share the existing `configRequirements/read` result after normal connection init
 
 - Preserve requirements.workspaceAnnouncements order. Missing, null or empty clears the list. Require nonblank ID and message. Count Unicode scalar values and reject malformed Unicode. Skip messages over 500 scalars without truncation. Keep the first valid instance per ID. Use a localized heading for missing, blank, invalid or over-100-scalar titles. Ignore buttonLabel and always use the localized Dismiss action. Notice errors cannot change managed policy.
 - Show one notice between connection status and conversation history. Include a count when multiple notices remain and advance on dismissal. Wrap text and keep the controls reachable at narrow widths. Render inert text, disable link activation and restrict the button to local dismissal. Preserve composer focus.
-- Store only hashes derived from endpoint, account, workspace, announcement ID and displayed content in the existing local settings area. Changed content under the same ID reappears. Keep dismissal in memory for the current connection when stable identity or storage is unavailable. Retain the last same-owner snapshot on read failure and never carry it to another owner. Mark retained notices as stale and remove them after three consecutive failed reads or 15 minutes from the first failure, whichever is earlier. Reset on success. Never mark expired notices as dismissed.
+- Store only hashes derived from endpoint, account, workspace, announcement ID and displayed content in the existing local settings area. Changed content under the same ID reappears. Keep dismissal in memory for the current connection when stable identity or storage is unavailable. Retain the last same-owner snapshot on read failure and never carry it to another owner. Mark retained notices as stale and remove them after three consecutive failed reads or 15 minutes from the first failure, whichever is earlier. The connection-scoped Worker store owns the expiry timer and publishes removal even if no further read occurs. Reset on success. Never mark expired notices as dismissed.
 - Serialize all Remote UI properties and actions. The Worker binds an opaque dismissal token to the owner session, notice ID and displayed content hash. Keep it stable across identical reloads and invalidate it on removal, replacement or owner change. Read generations filter incoming snapshots only. If a stale action arrives, refresh the visible card without dismissing its replacement.
 
 ## 6. Monthly spending and Persistent mode investigation
@@ -109,6 +109,12 @@ For both endpoints, record methods, fields, stable or experimental designation, 
 - Verify the packages on Windows x64 and Arm64. Test clean sandbox setup separately from an upgrade. Check offline loopback blocking, allowed proxy traffic and normal development workflows.
 - Inspect actual server reapproval requests, offered decisions and completion after denial. Verify recovery on the next turn after HTTP 503, the 401 authentication prompt and OAuth callbacks over IPv4, IPv6 and explicit ports. Separately verify permissions and server-native workspace roots on remote sessions.
 - Use the VS 2026 Experimental Instance. Capture Light, Dark and narrow-width evidence for additional approvals, login suggestions, notices and held input. Judge keyboard behavior, focus, wrapping and control reachability. Separate simulated and live evidence.
+
+The recommendation remains 0.177.3 until the live approval, permission and connection checks below pass on 0.179.0. The prior 0.177.3 recommendation includes a limited Windows x64 Astra smoke check. It does not establish full compatibility or replace the CI endpoint checks.
+
+- **Approval** — A distinct callback presents a fresh decision after session approval. Denial stops the requested action. Older peers show the retry warning.
+- **Permissions** — Local and remote switch, resume and fork use the matching server-reported roots and policy. A disconnected, unconfirmed change holds input without duplicate delivery.
+- **Connection** — Verify the Windows x64 and Arm64 packages and sandbox startup, the next-turn recovery after HTTP 503, the 401 prompt, OAuth callbacks on IPv4, IPv6 and explicit ports, and remote server-native roots. Each scenario must complete with the expected status and no automatic sign-in or replay.
 
 After design approval, order dependent changes as design and ADR, contract and approval code with tests, recovery and permission code with tests, completion, managed notices and user documentation. Run both investigations independently. Hold the recommendation change until required approval, permission and connection checks pass. Keep unexecuted scenarios explicitly unverified.
 

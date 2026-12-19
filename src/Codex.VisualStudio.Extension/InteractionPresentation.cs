@@ -52,12 +52,16 @@ public sealed class InteractionCardViewModel : ObservableObject
 
     internal void SetGroupPresentation(int index, int count, bool expanded)
     {
-        if (SetProperty(ref groupIndex, index, nameof(GroupSelectionLabel)))
+        bool indexChanged = groupIndex != index;
+        bool countChanged = groupCount != count;
+        groupIndex = index;
+        groupCount = count;
+        if (countChanged)
         {
-            OnPropertyChanged(nameof(GroupSelectionLabel));
+            OnPropertyChanged(nameof(ShowGroupSelector));
         }
 
-        if (SetProperty(ref groupCount, count, nameof(ShowGroupSelector)))
+        if (indexChanged || countChanged)
         {
             OnPropertyChanged(nameof(GroupSelectionLabel));
         }
@@ -1359,11 +1363,14 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
         => string.Equals(serverName, value.ServerName, StringComparison.Ordinal)
             && (value.ThreadId is null || string.Equals(ThreadId, value.ThreadId, StringComparison.Ordinal));
 
-    internal bool MatchesServerForHydration(string expectedServerName, string? expectedThreadId)
+    internal bool MatchesServerForHydration(McpServerAuthStatus status)
         => !HasRegistrationIdentity
-            && string.Equals(serverName, expectedServerName, StringComparison.Ordinal)
-            && (string.Equals(ThreadId, expectedThreadId, StringComparison.Ordinal)
-                || (ThreadId is null && expectedThreadId is not null));
+            && string.Equals(serverName, status.ServerName, StringComparison.Ordinal)
+            && (string.Equals(ThreadId, status.ThreadId, StringComparison.Ordinal)
+                || (ThreadId is null && status.ThreadId is not null))
+            && State == status.State
+            && string.Equals(operationId, status.OperationId, StringComparison.Ordinal)
+            && string.Equals(authorizationActionId, status.OpenAuthorizationActionId, StringComparison.Ordinal);
 
     internal void ApplyHydratedRegistrationIdentity(McpServerAuthStatus status, SafeMarkdownService markdown)
     {

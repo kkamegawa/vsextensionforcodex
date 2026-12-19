@@ -73,10 +73,20 @@ public sealed class ManagedWorkspaceAnnouncementTests
     }
 
     [TestMethod]
-    public async Task Refresh_CoalescesChangesAndSharesRequirementsRead()
+    public void BeforeSignIn_RefreshDoesNotReadOrPublishAnnouncements()
     {
         using var harness = new Harness();
         harness.Store.Refresh();
+        Assert.IsFalse(harness.Reads.Reader.TryRead(out _));
+        Assert.IsFalse(harness.Snapshots.Reader.TryRead(out _));
+        Assert.AreEqual(0, harness.Store.GetSnapshot().Items.Count);
+    }
+
+    [TestMethod]
+    public async Task Refresh_CoalescesChangesAndSharesRequirementsRead()
+    {
+        using var harness = new Harness();
+        harness.Start();
         TaskCompletionSource<JsonElement> first = await harness.NextReadAsync();
         Task<JsonElement> diagnostic = harness.Store.ReadRequirementsAsync(CancellationToken.None);
         harness.Store.Refresh();
@@ -132,7 +142,7 @@ public sealed class ManagedWorkspaceAnnouncementTests
     public async Task Failures_RetainThenExpireAndSuccessCancelsExpiry()
     {
         using var harness = new Harness();
-        harness.Store.Refresh();
+        harness.Start();
         (await harness.NextReadAsync()).SetResult(Response("notice"));
         string action = (await harness.NextSnapshotAsync()).Items.Single().ActionId;
 
@@ -172,13 +182,34 @@ public sealed class ManagedWorkspaceAnnouncementTests
     public async Task DiagnosticReadBeforeReloadCannotPublishAsTheReload()
     {
         using var harness = new Harness();
+        harness.Start();
         Task<JsonElement> diagnostic = harness.Store.ReadRequirementsAsync(CancellationToken.None);
         TaskCompletionSource<JsonElement> old = await harness.NextReadAsync();
         harness.Store.Refresh();
+        Task<JsonElement> refreshedDiagnostic = harness.Store.ReadRequirementsAsync(CancellationToken.None);
         old.SetResult(Response("before reload"));
         await diagnostic;
-        (await harness.NextReadAsync()).SetResult(Response("after reload"));
+        TaskCompletionSource<JsonElement> fresh = await harness.NextReadAsync();
+        Assert.IsFalse(refreshedDiagnostic.IsCompleted);
+        fresh.SetResult(Response("after reload"));
+        Assert.AreEqual("after reload", ManagedWorkspaceAnnouncementStore.Parse(await refreshedDiagnostic).Single().Message);
         Assert.AreEqual("after reload", (await harness.NextSnapshotAsync()).Items.Single().Message);
+    }
+
+    [TestMethod]
+    public async Task FailedOldRead_DoesNotLoopOrSatisfyNewGeneration()
+    {
+        using var harness = new Harness();
+        harness.Start();
+        TaskCompletionSource<JsonElement> old = await harness.NextReadAsync();
+        harness.Store.Refresh();
+        Task<JsonElement> diagnostic = harness.Store.ReadRequirementsAsync(CancellationToken.None);
+        old.SetException(new TimeoutException());
+        TaskCompletionSource<JsonElement> fresh = await harness.NextReadAsync();
+        fresh.SetResult(Response("fresh"));
+        Assert.AreEqual("fresh", ManagedWorkspaceAnnouncementStore.Parse(await diagnostic.WaitAsync(TimeSpan.FromSeconds(5))).Single().Message);
+        Assert.AreEqual("fresh", (await harness.NextSnapshotAsync()).Items.Single().Message);
+        Assert.IsFalse(harness.Reads.Reader.TryRead(out _));
     }
 
     [TestMethod]
@@ -191,6 +222,10 @@ public sealed class ManagedWorkspaceAnnouncementTests
             _ => fail ? Task.FromException<JsonElement>(new TimeoutException()) : Task.FromResult(Response("notice")),
             snapshot => { snapshots.Writer.TryWrite(snapshot); return Task.CompletedTask; },
             clock, "endpoint", CancellationToken.None);
+
+        store.SetOwner("owner", false);
+        await snapshots.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        await snapshots.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
         async Task<ManagedWorkspaceAnnouncements> RefreshAsync()
         {
@@ -274,6 +309,12 @@ public sealed class ManagedWorkspaceAnnouncementTests
                 Clock,
                 "endpoint",
                 CancellationToken.None);
+        }
+
+        public void Start()
+        {
+            Store.SetOwner("owner", false);
+            Assert.IsTrue(Snapshots.Reader.TryRead(out _));
         }
 
         public Task<TaskCompletionSource<JsonElement>> NextReadAsync()
