@@ -4,7 +4,8 @@
 public static class SupportedCodexVersions
 {
     public const string Minimum = "0.171.0";
-    public const string Target = "0.175.0";
+    public const string Target = "0.179.0";
+    public const string Recommended = "0.177.3";
     public const string Tier170 = "0.170.0";
     public const string Tier171 = "0.171.0";
     public const string Tier172 = "0.172.0";

@@ -302,7 +302,8 @@ public sealed class WorkerRpcServiceTests
     [DataRow("0.173.0", CodexFeatureTier.Tier173, false)]
     [DataRow("0.174.0", CodexFeatureTier.Tier174, false)]
     [DataRow("0.175.0", CodexFeatureTier.Tier175, false)]
-    [DataRow("0.176.0", CodexFeatureTier.Tier175, true)]
+    [DataRow("0.176.0", CodexFeatureTier.Tier175, false)]
+    [DataRow("0.180.0", CodexFeatureTier.Tier175, true)]
     public async Task LocalConnectPublishesTheFeatureTierWhenReady(string version, CodexFeatureTier expectedTier, bool newer)
     {
         var connection = new StubConnection
@@ -507,6 +508,63 @@ public sealed class WorkerRpcServiceTests
         Assert.AreEqual("Provider discovery failed: Bearer [REDACTED]\nendpoint_[endpoint redacted]\nwebsocket=[endpoint redacted]\nunix=[endpoint redacted]\nrelative=[endpoint redacted]\nhost=[endpoint redacted]\nhostOnly=[endpoint redacted]\nterminalDot=[endpoint redacted].\nupper=[endpoint redacted]\ntwoLabel=[endpoint redacted]\nlocalName=[endpoint redacted]\nlocal=[endpoint redacted]\nipv4=[endpoint redacted]\nipv4Terminal=[endpoint redacted].\nipv6=[endpoint redacted]\nipv6Bare=[endpoint redacted]\nipv6Unbracketed=[endpoint redacted]", exception.Message);
         Assert.IsFalse(exception.Message.Contains(secret, StringComparison.Ordinal));
         Assert.IsFalse(exception.Message.Contains("example.invalid", StringComparison.Ordinal));
+        Assert.IsNull(exception.ErrorData);
+    }
+
+    [TestMethod]
+    [DataRow("g::1", "g[endpoint redacted]")]
+    [DataRow("zab::1", "z[endpoint redacted]")]
+    [DataRow("a//host", "a[endpoint redacted]")]
+    [DataRow("[::1]localhost:4312,::1;//host", "[endpoint redacted][endpoint redacted],[endpoint redacted];[endpoint redacted]")]
+    public async Task ListModelProviders_RedactsAdjacentAddressCandidates(string message, string expected)
+    {
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(-32000, message),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(expected, exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_RejectsOversizedRemoteErrorWithoutExposingDetails()
+    {
+        string message = "https://private.example.invalid/token " + new string('x', 16 * 1024);
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(-32000, message),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(WorkerErrorCodes.UpstreamOperationFailed, exception.ErrorCode);
+        Assert.AreEqual("The app-server returned an error whose details could not be safely processed.", exception.Message);
         Assert.IsNull(exception.ErrorData);
     }
 
@@ -1809,7 +1867,8 @@ public sealed class WorkerRpcServiceTests
     [DataRow("0.174.0", CodexFeatureTier.Tier174, false)]
     [DataRow("0.175.0-alpha.1", CodexFeatureTier.Tier174, false)]
     [DataRow("0.175.0", CodexFeatureTier.Tier175, false)]
-    [DataRow("0.176.0", CodexFeatureTier.Tier175, true)]
+    [DataRow("0.176.0", CodexFeatureTier.Tier175, false)]
+    [DataRow("0.180.0", CodexFeatureTier.Tier175, true)]
     public async Task RemoteConnectWithBothRootsIsAccepted(string version, CodexFeatureTier expectedTier, bool newer)
     {
         var connection = new StubConnection

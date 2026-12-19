@@ -1,0 +1,134 @@
+﻿using System.Reflection;
+using Codex.VisualStudio.Contracts;
+using Codex.VisualStudio.Extension;
+using Codex.VisualStudio.TestSupport;
+
+namespace Codex.VisualStudio.Ui.Tests;
+
+public sealed partial class ViewModelTests
+{
+    [TestMethod]
+    public async Task ApprovalGroups_ExpandOldestAndSelectOnlyOneIndependentCard()
+    {
+        using var vm = new ChatViewModel();
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo resolved = typeof(ChatViewModel).GetMethod(
+            "OnApprovalResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        static ApprovalRequest Request(string id, string thread, string turn, string item) => new()
+        {
+            RequestId = id,
+            Method = "item/commandExecution/requestApproval",
+            ThreadId = thread,
+            TurnId = turn,
+            ItemId = item,
+            IsAdditionalApproval = true,
+            DisplayText = "dotnet build",
+            Reason = "Additional permission requested",
+        };
+
+        foreach (ApprovalRequest request in new[]
+        {
+            Request("a1", "thread", "turn", "item"),
+            Request("b1", "thread", "turn", "other"),
+            Request("a2", "thread", "turn", "item"),
+            Request("a3", "thread", "turn", "item"),
+            Request("c1", "thread", "other-turn", "item"),
+            Request("d1", "other-thread", "turn", "item"),
+        })
+        {
+            await (Task)requested.Invoke(vm, [Notification(request)])!;
+        }
+
+        Assert.IsTrue(vm.PendingInteractions.Select(card => card.RequestId)
+            .SequenceEqual(["a1", "a2", "a3", "b1", "c1", "d1"]));
+        InteractionCardViewModel first = vm.PendingInteractions[0];
+        InteractionCardViewModel second = vm.PendingInteractions[1];
+        InteractionCardViewModel third = vm.PendingInteractions[2];
+        Assert.IsTrue(first.ShowGroupSelector);
+        Assert.AreEqual("Approval 1 of 3", first.GroupSelectionLabel);
+        Assert.AreEqual("Approval 2 of 3", second.GroupSelectionLabel);
+        Assert.IsTrue(first.IsGroupExpanded);
+        Assert.IsFalse(second.IsGroupExpanded);
+        Assert.IsFalse(third.IsGroupExpanded);
+        Assert.IsTrue(vm.PendingInteractions.Skip(3).All(card => card.IsGroupExpanded && !card.ShowGroupSelector));
+        Assert.IsTrue(second.Approval!.IsAdditionalApproval);
+        Assert.AreEqual("dotnet build", second.Approval.DisplayText);
+
+        await RunCommandAsync(second.SelectGroupCommand);
+        Assert.IsFalse(first.IsGroupExpanded);
+        Assert.IsTrue(second.IsGroupExpanded);
+        Assert.IsFalse(third.IsGroupExpanded);
+        Assert.IsTrue(second.Approval.CanResolve);
+
+        await (Task)resolved.Invoke(vm, [Notification("a2")])!;
+        Assert.IsTrue(second.Approval.IsResolved);
+        Assert.IsTrue(first.IsGroupExpanded);
+        Assert.IsFalse(third.IsGroupExpanded);
+        Assert.AreEqual("Approval 2 of 2", third.GroupSelectionLabel);
+        await (Task)resolved.Invoke(vm, [Notification("a2")])!;
+        Assert.AreEqual(5, vm.PendingInteractions.Count);
+    }
+
+    [TestMethod]
+    public async Task Dispose_ResolvesPendingApprovalCards()
+    {
+        var vm = new ChatViewModel();
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(new ApprovalRequest
+        {
+            RequestId = "pending",
+            Method = "item/commandExecution/requestApproval",
+            ThreadId = "thread",
+            TurnId = "turn",
+            ItemId = "item",
+            ExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(5),
+        })])!;
+
+        ApprovalViewModel approval = vm.PendingInteractions.Single().Approval!;
+        vm.Dispose();
+        Assert.IsTrue(approval.IsResolved);
+        vm.Dispose();
+    }
+
+    [TestMethod]
+    public void ApprovalGroup_NotifiesLabelOnceAfterUpdatingIndexAndCount()
+    {
+        var card = new InteractionCardViewModel("Approval", "a");
+        var labels = new List<string>();
+        card.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(card.GroupSelectionLabel))
+            {
+                labels.Add(card.GroupSelectionLabel);
+            }
+        };
+
+        card.SetGroupPresentation(2, 3, false);
+        card.SetGroupPresentation(2, 3, false);
+
+        Assert.AreEqual("Approval 2 of 3", labels.Single());
+    }
+
+    [TestMethod]
+    public void ApprovalDeadlineWarning_UsesReceiptDeadlineAndStopsOnResolution()
+    {
+        DateTimeOffset now = new(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
+        var clock = new ApprovalTestTimeProvider(now);
+        using var first = new ApprovalViewModel(
+            new ApprovalRequest { RequestId = "a", ExpiresAtUtc = now.AddMinutes(5) },
+            (_, _, _) => Task.CompletedTask, new SafeMarkdownService(), clock);
+        using var resolved = new ApprovalViewModel(
+            new ApprovalRequest { RequestId = "b", ExpiresAtUtc = now.AddMinutes(5) },
+            (_, _, _) => Task.CompletedTask, new SafeMarkdownService(), clock);
+        clock.Advance(TimeSpan.FromMinutes(3) + TimeSpan.FromSeconds(59));
+        Assert.IsFalse(first.IsDeadlineWarning);
+        resolved.MarkResolved();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.IsTrue(first.IsDeadlineWarning);
+        Assert.IsFalse(resolved.IsDeadlineWarning);
+        Assert.IsTrue(resolved.IsResolved);
+    }
+}

@@ -81,6 +81,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly ReentrantSemaphore profileOperationGate = ExtensionConcurrency.CreateSemaphore();
     private readonly ConnectionHealthPresentationViewModel connectionHealth;
     private RemoteProfileViewModel? observedHealthProfile;
+    private readonly Lock interactionPresentationGate = new();
     private readonly Dictionary<string, InteractionCardViewModel> interactionCards = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ThreadHistoryRowViewModel> threadRowsById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> threadReadStateSequences = new(StringComparer.Ordinal);
@@ -1533,7 +1534,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         WorkerRecoveryFailureKind.RootChanged => "The working directory changed. Choose a working directory and connect manually.",
         WorkerRecoveryFailureKind.OwnerChanged => "The app-server owner changed. Select a conversation to inspect history; no conversation was resumed.",
         WorkerRecoveryFailureKind.ConfigurationChanged => "The connection configuration changed. Review it and connect manually.",
-        WorkerRecoveryFailureKind.UnsupportedServerVersion => $"The Codex CLI is not supported. Use Codex CLI {SupportedCodexVersions.Minimum} or later (recommended {SupportedCodexVersions.Target}), then connect manually.",
+        WorkerRecoveryFailureKind.UnsupportedServerVersion => $"The Codex CLI is not supported. Use Codex CLI {SupportedCodexVersions.Minimum} or later (recommended {SupportedCodexVersions.Recommended}), then connect manually.",
         WorkerRecoveryFailureKind.None => "Reconnection stopped. Connect manually to continue.",
         _ => "Automatic reconnection stopped. Check the connection and connect manually.",
     };
@@ -2069,12 +2070,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasPendingSkill));
         ClearDailyUseOwnerState();
 
-        foreach (InteractionCardViewModel card in PendingInteractions)
+        lock (interactionPresentationGate)
         {
-            card.MarkResolved();
-        }
+            foreach (InteractionCardViewModel card in PendingInteractions.ToArray())
+            {
+                card.MarkResolved();
+            }
 
-        PendingInteractions.Clear();
+            interactionCards.Clear();
+            PendingInteractions.Clear();
+        }
         InteractionAuthStatus = null;
         IsInteractionAuthStatusExpanded = false;
         OnPropertyChanged(nameof(HasInteractionAuthStatus));
@@ -2970,6 +2975,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         recoveryCancellation?.Dispose();
         recoveryCancellation = null;
         UnsubscribeBridge(bridge);
+        lock (interactionPresentationGate)
+        {
+            foreach (InteractionCardViewModel card in PendingInteractions.ToArray())
+            {
+                card.MarkResolved();
+            }
+        }
+
         lifetime.Cancel();
         CancelFileSuggestionRefresh();
         slashCommandCoordinator.CancelAll();
@@ -9911,8 +9924,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             var approvalViewModel = new ApprovalViewModel(
                 approval,
                 (requestId, decision, choiceId) => ResolveApprovalAsync(requestId, decision, choiceId, owner),
-                markdown);
-            AddPendingInteraction(new InteractionCardViewModel("Approval", approval.RequestId, approval: approvalViewModel));
+                markdown,
+                timeProvider);
+            AddPendingInteraction(new InteractionCardViewModel("Approval", approval.RequestId, approval: approvalViewModel,
+                selectGroup: card => OnUiAsync(() => SelectApprovalGroupCard(card))));
         });
 
     private Task OnApprovalAuditReceivedAsync(WorkerNotification<ApprovalAuditRecord> notification)
@@ -9945,27 +9960,85 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void AddPendingInteraction(InteractionCardViewModel card)
     {
-        if (interactionCards.TryGetValue(card.RequestId, out InteractionCardViewModel? previous))
+        lock (interactionPresentationGate)
         {
-            previous.MarkResolved();
-            PendingInteractions.Remove(previous);
-        }
+            if (Volatile.Read(ref disposed) != 0)
+            {
+                card.MarkResolved();
+                return;
+            }
 
-        interactionCards[card.RequestId] = card;
-        PendingInteractions.Add(card);
+            if (interactionCards.TryGetValue(card.RequestId, out InteractionCardViewModel? previous))
+            {
+                previous.MarkResolved();
+                PendingInteractions.Remove(previous);
+            }
+
+            interactionCards[card.RequestId] = card;
+            var key = card.Approval?.GroupKey;
+            InteractionCardViewModel? last = key is null ? null
+                : PendingInteractions.LastOrDefault(item => item.Approval?.GroupKey == key);
+            if (last is null)
+            {
+                PendingInteractions.Add(card);
+            }
+            else
+            {
+                PendingInteractions.Insert(PendingInteractions.IndexOf(last) + 1, card);
+            }
+
+            RefreshApprovalGroups();
+        }
+    }
+
+    private void SelectApprovalGroupCard(InteractionCardViewModel selected)
+    {
+        lock (interactionPresentationGate)
+        {
+            var key = selected.Approval?.GroupKey;
+            if (key is null || !PendingInteractions.Contains(selected))
+            {
+                return;
+            }
+
+            var group = PendingInteractions.Where(card => card.Approval?.GroupKey == key).ToArray();
+            for (int i = 0; i < group.Length; i++)
+            {
+                group[i].SetGroupPresentation(i + 1, group.Length, ReferenceEquals(group[i], selected));
+            }
+        }
+    }
+
+    private void RefreshApprovalGroups()
+    {
+        var groups = PendingInteractions.Where(card => card.Approval?.GroupKey is not null)
+            .GroupBy(card => card.Approval!.GroupKey);
+        foreach (var group in groups)
+        {
+            var cards = group.ToArray();
+            InteractionCardViewModel selected = cards.FirstOrDefault(card => card.IsGroupExpanded) ?? cards[0];
+            for (int i = 0; i < cards.Length; i++)
+            {
+                cards[i].SetGroupPresentation(i + 1, cards.Length, ReferenceEquals(cards[i], selected));
+            }
+        }
     }
 
     private void RemovePendingInteraction(string requestId, string kind)
     {
-        if (!interactionCards.TryGetValue(requestId, out InteractionCardViewModel? card)
-            || !string.Equals(card.Kind, kind, StringComparison.Ordinal))
+        lock (interactionPresentationGate)
         {
-            return;
-        }
+            if (!interactionCards.TryGetValue(requestId, out InteractionCardViewModel? card)
+                || !string.Equals(card.Kind, kind, StringComparison.Ordinal))
+            {
+                return;
+            }
 
-        card.MarkResolved();
-        interactionCards.Remove(requestId);
-        PendingInteractions.Remove(card);
+            card.MarkResolved();
+            interactionCards.Remove(requestId);
+            PendingInteractions.Remove(card);
+            RefreshApprovalGroups();
+        }
     }
 
     private void NotifyPendingInteractionProperties()
@@ -11007,11 +11080,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void RemovePlanImplementationOffers()
     {
-        foreach (string requestId in interactionCards.Keys
-            .Where(static id => id.StartsWith(ImplementPlanRequestPrefix, StringComparison.Ordinal))
-            .ToArray())
+        lock (interactionPresentationGate)
         {
-            RemoveUserInput(requestId);
+            foreach (string requestId in interactionCards.Keys
+                .Where(static id => id.StartsWith(ImplementPlanRequestPrefix, StringComparison.Ordinal))
+                .ToArray())
+            {
+                RemoveUserInput(requestId);
+            }
         }
     }
 
@@ -12750,20 +12826,64 @@ public sealed partial class ChatBlockViewModel : ObservableObject
 }
 
 [DataContract]
-public sealed class ApprovalViewModel : ObservableObject
+public sealed class ApprovalViewModel : ObservableObject, IDisposable
 {
     private readonly Func<string, ApprovalDecision, string?, Task> resolver;
+    private ITimer? deadlineTimer;
+    private int deadlineStopped;
     private int resolving;
 
-    public ApprovalViewModel(ApprovalRequest request, Func<string, ApprovalDecision, string?, Task> resolver, SafeMarkdownService markdown)
+    internal (string Thread, string Turn, string Item)? GroupKey { get; }
+
+    [DataMember]
+    public bool IsAdditionalApproval { get; }
+
+    [DataMember]
+    public bool ShowTitle => IsHumanCommand || IsAdditionalApproval;
+
+    [DataMember]
+    public bool IsDeadlineWarning
+    {
+        get => field;
+        private set => SetProperty(ref field, value);
+    }
+
+    public ApprovalViewModel(
+        ApprovalRequest request,
+        Func<string, ApprovalDecision, string?, Task> resolver,
+        SafeMarkdownService markdown,
+        TimeProvider? timeProvider = null)
     {
         this.resolver = resolver;
+        TimeProvider clock = timeProvider ?? TimeProvider.System;
         RequestId = request.RequestId;
         IsHumanCommand = request.IsHumanCommand;
+        IsAdditionalApproval = request.IsAdditionalApproval;
+        GroupKey = request.Method == "item/commandExecution/requestApproval" && !string.IsNullOrWhiteSpace(request.ItemId)
+            ? (request.ThreadId, request.TurnId, request.ItemId)
+            : null;
+        if (request.ExpiresAtUtc is DateTimeOffset expires)
+        {
+            TimeSpan untilWarning = expires - clock.GetUtcNow() - TimeSpan.FromMinutes(1);
+            IsDeadlineWarning = untilWarning <= TimeSpan.Zero;
+            if (!IsDeadlineWarning)
+            {
+                deadlineTimer = clock.CreateTimer(_ =>
+                {
+                    if (Volatile.Read(ref deadlineStopped) == 0)
+                    {
+                        IsDeadlineWarning = true;
+                    }
+                    Interlocked.Exchange(ref deadlineTimer, null)?.Dispose();
+                }, null, untilWarning, Timeout.InfiniteTimeSpan);
+            }
+        }
         bool isJapanese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ja";
-        Title = request.IsHumanCommand
-            ? isJapanese ? "組織ポリシーによる承認が必要です" : "Approval required by your organization"
-            : string.Empty;
+        Title = request.IsAdditionalApproval
+            ? isJapanese ? "追加の承認が必要です" : "Additional approval required"
+            : request.IsHumanCommand
+                ? isJapanese ? "組織ポリシーによる承認が必要です" : "Approval required by your organization"
+                : string.Empty;
         ApproveLabel = request.IsHumanCommand ? (isJapanese ? "承認" : "Approve") : "Accept";
         DeclineLabel = request.IsHumanCommand ? (isJapanese ? "拒否" : "Decline") : "Decline";
         CancelLabel = request.IsHumanCommand ? (isJapanese ? "キャンセル" : "Cancel") : "Cancel";
@@ -12911,7 +13031,18 @@ public sealed class ApprovalViewModel : ObservableObject
     [DataMember]
     public AsyncCommand CancelCommand { get; }
 
-    public void MarkResolved() => IsResolved = true;
+    public void MarkResolved()
+    {
+        Dispose();
+        IsResolved = true;
+    }
+
+    public void Dispose()
+    {
+        Interlocked.Exchange(ref deadlineStopped, 1);
+        Interlocked.Exchange(ref deadlineTimer, null)?.Dispose();
+        GC.SuppressFinalize(this);
+    }
 
     internal Task ResolveChoiceAsync(string choiceId)
         => ResolveOnceAsync(ApprovalDecision.Accept, choiceId);
@@ -12923,7 +13054,7 @@ public sealed class ApprovalViewModel : ObservableObject
             return;
         }
 
-        IsResolved = true;
+        MarkResolved();
         await resolver(RequestId, decision, choiceId).ConfigureAwait(false);
     }
 }
