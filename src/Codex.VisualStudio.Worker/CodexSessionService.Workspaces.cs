@@ -68,7 +68,7 @@ public sealed partial class CodexSessionService
             }
 
             context.WorkspaceSwitchRequested = true;
-            context.Announcements.SetOwner(null, suspend: true);
+            SuspendWorkspaceAnnouncements(context);
             var parameters = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["sessionId"] = request.SessionId,

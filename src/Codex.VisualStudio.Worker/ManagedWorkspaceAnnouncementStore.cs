@@ -25,7 +25,7 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
     private long revision;
     private long publishedRevision;
     private bool processing;
-    private bool suspended;
+    private bool suspended = true;
     private bool disposed;
     private int failures;
     private DateTimeOffset? firstFailure;
@@ -33,20 +33,57 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
 
     private sealed record Entry(string Id, string Title, string Message, string ContentHash, string ActionId);
 
-    public Task<JsonElement> ReadRequirementsAsync(CancellationToken cancellationToken)
+    public async Task<JsonElement> ReadRequirementsAsync(CancellationToken cancellationToken)
     {
-        Task<JsonElement> task;
+        long readEpoch;
+        long generation;
         lock (gate)
         {
             if (disposed)
             {
-                return Task.FromCanceled<JsonElement>(new CancellationToken(true));
+                throw new OperationCanceledException();
             }
 
-            task = GetReadLocked();
+            readEpoch = epoch;
+            generation = requested;
         }
 
-        return task.WaitAsync(cancellationToken);
+        while (true)
+        {
+            Task<JsonElement> task;
+            long readGeneration;
+            lock (gate)
+            {
+                if (disposed || epoch != readEpoch)
+                {
+                    throw new OperationCanceledException();
+                }
+
+                task = GetReadLocked();
+                readGeneration = sharedReadGeneration;
+            }
+
+            try
+            {
+                JsonElement result = await task.WaitAsync(cancellationToken).ConfigureAwait(false);
+                lock (gate)
+                {
+                    if (disposed || epoch != readEpoch)
+                    {
+                        throw new OperationCanceledException();
+                    }
+                }
+
+                if (readGeneration >= generation)
+                {
+                    return result;
+                }
+            }
+            catch (Exception) when (readGeneration < generation && !cancellationToken.IsCancellationRequested)
+            {
+                // A read started before the reload cannot satisfy the new generation.
+            }
+        }
     }
 
     private Task<JsonElement> GetReadLocked()

@@ -1668,6 +1668,12 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             ConnectionContext context = RequireContext();
             observedContext = context;
+            long announcementAccountEpoch;
+            lock (context.SecuritySetupGate)
+            {
+                announcementAccountEpoch = context.AnnouncementAccountEpoch;
+            }
+
             JsonElement result = await context.Connection.SendReadOnlyRequestAsync(
                 "account/read",
                 new { refreshToken = false },
@@ -1711,15 +1717,6 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 };
                 bool changedStatusAccepted = TryUpdateLatestAccountStatus(context, changed, readGeneration, out AccountStatus currentStatus);
                 return (currentStatus, null, changedStatusAccepted, true);
-            }
-
-            if (status.State == AccountState.SignedIn)
-            {
-                context.Announcements.SetOwner(status.RecoveryOwnerIdentity, suspend: false);
-            }
-            else if (status.State == AccountState.SignedOut)
-            {
-                context.Announcements.SetOwner(null, suspend: true);
             }
 
             string? currentAccountId = ReadWorkspaceAccountId(result);
@@ -1781,6 +1778,26 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     : null;
 
             bool accepted = TryUpdateLatestAccountStatus(context, status, readGeneration, out AccountStatus updatedStatus);
+            if (accepted)
+            {
+                lock (context.SecuritySetupGate)
+                {
+                    if (IsCurrent(context) && announcementAccountEpoch == context.AnnouncementAccountEpoch
+                        && readGeneration == Interlocked.Read(ref accountStatusReadGeneration))
+                    {
+                        if (status.State == AccountState.SignedIn)
+                        {
+                            // A missing identity permits session-only dismissal.
+                            context.Announcements.SetOwner(status.RecoveryOwnerIdentity, suspend: false);
+                        }
+                        else if (status.State == AccountState.SignedOut)
+                        {
+                            context.Announcements.SetOwner(null, suspend: true);
+                        }
+                    }
+                }
+            }
+
             return (updatedStatus, pendingRead, accepted, false);
         }
         catch (JsonRpcConnectionClosedException)
@@ -1820,7 +1837,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             ConnectionContext activeContext = RequireContext();
             context = activeContext;
-            activeContext.Announcements.SetOwner(null, suspend: true);
+            SuspendWorkspaceAnnouncements(activeContext);
             await accountStatusReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -1900,7 +1917,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             ConnectionContext context = RequireContext();
             logoutContext = context;
-            context.Announcements.SetOwner(null, suspend: true);
+            SuspendWorkspaceAnnouncements(context);
 
             // An account notification for this logout can be processed before the response. Marking
             // the request first lets that path retire the owner as the owner's own logout.
@@ -5136,7 +5153,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         if (method is "account/login/completed" or "account/updated")
         {
-            context.Announcements.SetOwner(null, suspend: true);
+            SuspendWorkspaceAnnouncements(context);
             InvalidatePendingSecuritySetupRead(context);
 
             // The pinned notification carries only auth mode and plan, so it cannot prove that
@@ -7723,6 +7740,15 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         => IsCurrent(context)
             && Interlocked.Read(ref context.SecuritySetupReadGeneration) == requestGeneration;
 
+    private static void SuspendWorkspaceAnnouncements(ConnectionContext context)
+    {
+        lock (context.SecuritySetupGate)
+        {
+            context.AnnouncementAccountEpoch++;
+            context.Announcements.SetOwner(null, suspend: true);
+        }
+    }
+
     private static void InvalidatePendingSecuritySetupRead(ConnectionContext context)
     {
         lock (context.SecuritySetupGate)
@@ -9939,6 +9965,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public long OwnerGeneration { get; }
         public ApprovalGrantStore ApprovalGrants { get; }
         public ManagedWorkspaceAnnouncementStore Announcements { get; set; } = null!;
+        public long AnnouncementAccountEpoch { get; set; }
         public bool NotifyPendingResolution { get; set; }
         public bool OwnerInvalidated { get; set; }
         public string? PendingLoginId { get; set; }

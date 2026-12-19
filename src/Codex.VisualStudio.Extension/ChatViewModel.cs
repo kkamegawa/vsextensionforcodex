@@ -795,7 +795,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 bool announcementBoundaryChanged = previousGeneration != value.Target?.Generation
                     || previousOwnerGeneration != currentOwnerGeneration
                     || !string.Equals(previousPartition, currentPartition, StringComparison.Ordinal);
-                if (announcementBoundaryChanged || value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded or WorkerConnectionState.Connecting)
+                if (announcementBoundaryChanged)
+                {
+                    announcementsSuspended = true;
+                    announcementAccountRefreshRequired = true;
+                    ResetWorkspaceAnnouncementOwner();
+                }
+                else if (value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded or WorkerConnectionState.Connecting)
                 {
                     ClearWorkspaceAnnouncements();
                 }
@@ -911,6 +917,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 OnDailyUseStatusChanged(previousGeneration, value);
                 OnPresetsStatusChanged(previousGeneration, value);
                 RestorePermissionRecoveryForReadyConnection();
+                if (announcementAccountRefreshRequired
+                    && value.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+                {
+                    announcementAccountRefreshRequired = false;
+                    _ = RefreshWorkspaceAnnouncementAccountAsync();
+                }
             }
         }
     }
@@ -9521,16 +9533,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (IsNotificationCurrent(notification))
             {
                 ExtensionDiagnostics.Write($"Account status notification received state={value.State} plan={value.PlanType ?? "none"}");
-                if (value.State is AccountState.SignedOut or AccountState.SigningIn)
-                {
-                    announcementsSuspended = true;
-                    ClearWorkspaceAnnouncements();
-                }
-                else if (value.State == AccountState.SignedIn)
-                {
-                    announcementsSuspended = false;
-                }
-
                 UpdateAccount(value);
             }
         }).ConfigureAwait(false);
@@ -11902,6 +11904,18 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void UpdateAccountCore(AccountStatus value)
     {
+        bool wasSuspended = announcementsSuspended;
+        announcementsSuspended = value.State != AccountState.SignedIn;
+        if (announcementsSuspended && (!wasSuspended || value.State is AccountState.SignedOut or AccountState.SigningIn))
+        {
+            InvalidateWorkspaceAnnouncements();
+        }
+        else if (!announcementsSuspended && wasSuspended
+            && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+        {
+            _ = RefreshWorkspaceAnnouncementsAsync();
+        }
+
         bool wasSignedIn = Account.IsSignedIn;
         string? previousWorkspaceId = Account.WorkspaceId;
         // The workspace name comes from the app-server and is shown in the account header.

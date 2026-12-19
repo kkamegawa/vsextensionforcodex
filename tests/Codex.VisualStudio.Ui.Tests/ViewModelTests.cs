@@ -12854,6 +12854,12 @@ public sealed partial class ViewModelTests
 
         public event Func<WorkerNotification<ManagedWorkspaceAnnouncements>, Task>? WorkspaceAnnouncementsChanged;
 
+        public Func<GetWorkspaceAnnouncementsRequest, CancellationToken, Task<ManagedWorkspaceAnnouncements>>? GetWorkspaceAnnouncementsHandler { get; set; }
+
+        public Task<ManagedWorkspaceAnnouncements> GetWorkspaceAnnouncementsAsync(
+            GetWorkspaceAnnouncementsRequest request, CancellationToken cancellationToken)
+            => GetWorkspaceAnnouncementsHandler?.Invoke(request, cancellationToken) ?? Task.FromResult(new ManagedWorkspaceAnnouncements());
+
         public Func<DismissWorkspaceAnnouncementRequest, Task<bool>>? ValidateAnnouncementHandler { get; set; }
 
         public Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
