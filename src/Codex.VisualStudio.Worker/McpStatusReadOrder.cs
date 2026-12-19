@@ -98,6 +98,20 @@ internal sealed class McpStatusReadOrder
         }
     }
 
+    // A completed login supersedes earlier status reads without proving a live connection.
+    internal void FenceLoginCompletion(CodexSessionService.McpRegistrationKey key)
+    {
+        lock (gate)
+        {
+            Entry entry = GetEntry(key);
+            entry.Revision = ++revision;
+            entry.UncertainRevision = null;
+            entry.Pending = false;
+            entry.Status = null;
+            entry.Duration = null;
+        }
+    }
+
     // Check staged pages without changing the state before the complete inventory is available.
     internal bool IsCurrent(Query query, CodexSessionService.McpRegistrationKey key)
     {

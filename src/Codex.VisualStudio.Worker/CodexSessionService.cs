@@ -3157,12 +3157,25 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         bool hasRegistrationIdentity,
         string? environmentId,
         bool markFailureUncertain,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        McpRegistrationKey? ambiguousRefreshKey = null,
+        string? expectedOperationId = null)
     {
         bool environmentIdentityEnabled = IsMcpEnvironmentIdentityEnabled(context);
         McpStatusReadOrder.Query query;
         lock (context.McpOAuthCompletionLock)
         {
+            // A queued refresh belongs to the operation that requested it. Do not
+            // dispatch it after that operation has completed or been replaced.
+            if (ambiguousRefreshKey is McpRegistrationKey refreshKey
+                && (!IsCurrent(context)
+                    || (context.McpOAuthOperationsByServer.TryGetValue(refreshKey, out string? currentOperationId)
+                        ? !string.Equals(currentOperationId, expectedOperationId, StringComparison.Ordinal)
+                        : expectedOperationId is not null)))
+            {
+                return [];
+            }
+
             query = context.McpStatusOrder.Begin(key =>
                 string.Equals(key.ThreadId, threadId, StringComparison.Ordinal)
                 && (serverName is null || !environmentIdentityEnabled || string.Equals(key.ServerName, serverName, StringComparison.Ordinal))
@@ -5590,6 +5603,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         ConnectionContext context, string name, string? threadId, bool hasIdentity, string? environmentId)
     {
         List<McpRegistrationKey> keys;
+        List<(McpRegistrationKey Key, string? OperationId)> refreshes = [];
         lock (context.McpOAuthCompletionLock)
         {
             keys = context.McpOAuthOperations.Values
@@ -5630,21 +5644,23 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
                 context.McpOAuthAmbiguousRefreshes.Add(key);
                 context.McpOAuthAmbiguousRefreshAt[key] = now;
+                context.McpOAuthOperationsByServer.TryGetValue(key, out string? operationId);
+                refreshes.Add((key, operationId));
             }
         }
 
-        foreach (McpRegistrationKey key in keys)
+        foreach ((McpRegistrationKey key, string? operationId) in refreshes)
         {
-            _ = Task.Run(() => RefreshAmbiguousMcpOAuthStatusAsync(context, key), CancellationToken.None);
+            _ = Task.Run(() => RefreshAmbiguousMcpOAuthStatusAsync(context, key, operationId), CancellationToken.None);
         }
     }
 
-    private async Task RefreshAmbiguousMcpOAuthStatusAsync(ConnectionContext context, McpRegistrationKey key)
+    private async Task RefreshAmbiguousMcpOAuthStatusAsync(ConnectionContext context, McpRegistrationKey key, string? operationId)
     {
         try
         {
             await ReadAllMcpServersAsync(context, key.ThreadId, key.ServerName, key.HasRegistrationIdentity,
-                key.EnvironmentId, true, context.Lifetime.Token).ConfigureAwait(false);
+                key.EnvironmentId, true, context.Lifetime.Token, key, operationId).ConfigureAwait(false);
             await EmitInteractionAuthStatusAsync(context, context.Lifetime.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (context.Lifetime.IsCancellationRequested)
@@ -5799,6 +5815,14 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             PurgeExpiredMcpOAuthOperationsLocked(context);
             changed = IsCurrent(context) && ReleaseMcpOAuthOperationLocked(context, operation);
+            if (changed)
+            {
+                context.McpStatusOrder.FenceLoginCompletion(operation.RegistrationKey);
+                // A later inventory may omit runtime status. Do not reuse a startup
+                // snapshot from before this login completed.
+                context.McpStartupRuntimeStatuses.TryRemove(operation.RegistrationKey, out _);
+            }
+
             if (changed && !operation.ReauthenticationRequiredObserved)
             {
                 SetMcpOAuthWaitStatusLocked(context, operation,
@@ -5898,8 +5922,17 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 (_, "cancelled") => McpRuntimeStatus.Cancelled,
                 _ => McpRuntimeStatus.Failed,
             };
-            scheduleReconciliation = context.McpStatusOrder.Observe(registrationKey, runtimeStatus, durationMs);
-            if (context.McpStartupRuntimeStatuses.ContainsKey(registrationKey)
+            bool preservePending = wireStatus == "ready" && !needsReauthentication
+                && context.McpOAuthOperationsByServer.ContainsKey(registrationKey);
+            // An uncorrelated ready notification can predate the current login.
+            // Fence older reads without confirming a connection for that login.
+            scheduleReconciliation = context.McpStatusOrder.Observe(
+                registrationKey, preservePending ? McpRuntimeStatus.Unknown : runtimeStatus, preservePending ? null : durationMs);
+            if (preservePending)
+            {
+                context.McpStartupRuntimeStatuses.TryRemove(registrationKey, out _);
+            }
+            else if (context.McpStartupRuntimeStatuses.ContainsKey(registrationKey)
                 || context.McpStartupRuntimeStatuses.Count < MaximumMcpAuthStatuses)
             {
                 context.McpStartupRuntimeStatuses[registrationKey] = new McpStartupRuntimeStatusSnapshot(
@@ -5909,27 +5942,27 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             }
 
             context.McpAuthStatuses.TryGetValue(registrationKey, out McpServerAuthStatus? previousStatus);
-            if (wireStatus == "ready" && context.McpOAuthOperationsByServer.TryGetValue(registrationKey, out string? readyOperationId)
-                && context.McpOAuthOperations.TryGetValue(readyOperationId, out McpOAuthOperation? readyOperation))
+            // A startup notification has no login identity and can be delayed.
+            // Keep the current sign-in action until a correlated completion or a
+            // post-dispatch inventory confirms the connection.
+            if (!preservePending)
             {
-                ReleaseMcpOAuthOperationLocked(context, readyOperation);
-                previousStatus = null;
+                TryStoreMcpAuthStatus(context, registrationKey, new McpServerAuthStatus
+                {
+                    ServerName = rawName,
+                    DisplayServerName = redactor.Redact(rawName) ?? string.Empty,
+                    HasRegistrationIdentity = hasRegistrationIdentity,
+                    EnvironmentId = hasRegistrationIdentity ? environmentId : null,
+                    DisplayEnvironmentId = hasRegistrationIdentity && environmentId is not null ? redactor.Redact(environmentId) : null,
+                    ThreadId = threadId,
+                    State = state,
+                    Message = message,
+                    OriginDisplay = previousStatus?.OriginDisplay,
+                    OpenAuthorizationActionId = previousStatus?.OpenAuthorizationActionId,
+                });
             }
 
-            TryStoreMcpAuthStatus(context, registrationKey, new McpServerAuthStatus
-            {
-                ServerName = rawName,
-                DisplayServerName = redactor.Redact(rawName) ?? string.Empty,
-                HasRegistrationIdentity = hasRegistrationIdentity,
-                EnvironmentId = hasRegistrationIdentity ? environmentId : null,
-                DisplayEnvironmentId = hasRegistrationIdentity && environmentId is not null ? redactor.Redact(environmentId) : null,
-                ThreadId = threadId,
-                State = state,
-                Message = message,
-                OriginDisplay = previousStatus?.OriginDisplay,
-                OpenAuthorizationActionId = previousStatus?.OpenAuthorizationActionId,
-            });
-            if (context.McpOAuthOperationsByServer.TryGetValue(registrationKey, out string? operationId)
+            if (!preservePending && context.McpOAuthOperationsByServer.TryGetValue(registrationKey, out string? operationId)
                 && context.McpOAuthOperations.TryGetValue(operationId, out McpOAuthOperation? operation))
             {
                 operation.NotificationObserved = true;
@@ -8645,6 +8678,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             }
 
             string authStatus = NormalizeWireIdentifier(GetString(server, "authStatus")) ?? string.Empty;
+            bool inventorySuperseded = false;
             bool hasRuntimeStatus = server.TryGetProperty("runtimeStatus", out JsonElement wireRuntimeStatus)
                 && wireRuntimeStatus.ValueKind == JsonValueKind.String;
             McpRuntimeStatus runtimeStatus = ReadMcpRuntimeStatus(server);
@@ -8667,10 +8701,25 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                         query, registrationKey, hasRuntimeStatus ? runtimeStatus : null, startupDurationMs);
                     if (!canApply)
                     {
-                        (McpRuntimeStatus? latest, long? duration) = context.McpStatusOrder.Latest(registrationKey);
-                        runtimeStatus = latest ?? McpRuntimeStatus.Unknown;
-                        runtimeStatusConfirmed = latest is not null and not McpRuntimeStatus.Unknown;
-                        startupDurationMs = duration;
+                        // A superseded inventory cannot confirm authentication or details.
+                        // While login is active, a newer uncorrelated ready notification
+                        // cannot confirm that login either.
+                        inventorySuperseded = true;
+                        authStatus = string.Empty;
+                        tools.Clear();
+                        if (context.McpOAuthOperationsByServer.ContainsKey(registrationKey))
+                        {
+                            runtimeStatus = McpRuntimeStatus.Unknown;
+                            runtimeStatusConfirmed = false;
+                            startupDurationMs = null;
+                        }
+                        else
+                        {
+                            (McpRuntimeStatus? latest, long? duration) = context.McpStatusOrder.Latest(registrationKey);
+                            runtimeStatus = latest ?? McpRuntimeStatus.Unknown;
+                            runtimeStatusConfirmed = latest is not null and not McpRuntimeStatus.Unknown;
+                            startupDurationMs = duration;
+                        }
                     }
                     else
                     {
@@ -8680,7 +8729,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                             {
                                 observedStatuses?.Add(registrationKey);
                             }
-                            UpdateMcpAuthFromInventory(context, registrationKey, runtimeStatus);
+                            UpdateMcpAuthFromInventory(context, registrationKey, runtimeStatus, query?.Revision);
                         }
                     }
 
@@ -8737,29 +8786,30 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 HasRegistrationIdentity = hasRegistrationIdentity,
                 EnvironmentId = hasRegistrationIdentity ? environmentId : null,
                 DisplayEnvironmentId = hasRegistrationIdentity && environmentId is not null ? redactor.Redact(environmentId) : null,
-                DisplayName = redactor.Redact(displayName ?? rawName),
+                DisplayName = redactor.Redact(inventorySuperseded ? rawName : displayName ?? rawName),
                 DisplayServerName = redactor.Redact(rawName),
                 CanInsertServerName = string.Equals(rawName, rawName.Trim(), StringComparison.Ordinal)
                     && string.Equals(rawName, redactor.Redact(rawName), StringComparison.Ordinal),
                 IsRuntimeStatusConfirmed = runtimeStatusConfirmed,
                 AuthStatus = authStatus,
                 ToolNames = tools,
-                ResourceCount = GetArrayLength(server, "resources"),
-                ResourceTemplateCount = GetArrayLength(server, "resourceTemplates"),
-                HttpOrigin = ReadHttpOrigin(server),
-                ServerCapabilities = ReadMcpServerCapabilities(server),
-                HasRuntimeDetails = true,
+                ResourceCount = inventorySuperseded ? 0 : GetArrayLength(server, "resources"),
+                ResourceTemplateCount = inventorySuperseded ? 0 : GetArrayLength(server, "resourceTemplates"),
+                HttpOrigin = inventorySuperseded ? null : ReadHttpOrigin(server),
+                ServerCapabilities = inventorySuperseded ? [] : ReadMcpServerCapabilities(server),
+                HasRuntimeDetails = !inventorySuperseded,
                 RuntimeStatus = runtimeStatus,
                 ToolCount = tools.Count,
                 StartupDurationMs = startupDurationMs,
-                ToolsError = ReadMcpToolsError(server),
+                ToolsError = inventorySuperseded ? null : ReadMcpToolsError(server),
             });
         }
 
         return servers;
     }
 
-    private void UpdateMcpAuthFromInventory(ConnectionContext context, McpRegistrationKey key, McpRuntimeStatus runtime)
+    private void UpdateMcpAuthFromInventory(
+        ConnectionContext context, McpRegistrationKey key, McpRuntimeStatus runtime, long? queryRevision)
     {
         InteractionAuthState? state = runtime switch
         {
@@ -8776,8 +8826,10 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         context.McpAuthStatuses.TryGetValue(key, out McpServerAuthStatus? previousStatus);
         if (runtime == McpRuntimeStatus.Connected
+            && queryRevision is long revision
             && context.McpOAuthOperationsByServer.TryGetValue(key, out string? operationId)
-            && context.McpOAuthOperations.TryGetValue(operationId, out McpOAuthOperation? operation))
+            && context.McpOAuthOperations.TryGetValue(operationId, out McpOAuthOperation? operation)
+            && operation.Dispatched && revision > operation.DispatchRevision)
         {
             ReleaseMcpOAuthOperationLocked(context, operation);
         }

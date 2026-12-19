@@ -726,6 +726,13 @@ public sealed class InteractionAuthenticationTests
         });
         Assert.IsTrue(statuses.Count > previousStatusCount,
             "A valid thread+environment notification is the positive control proving the notification handler ran.");
+        Assert.AreEqual(InteractionAuthState.LoginPending,
+            statuses.Last().McpServers.Single(server => server.ThreadId == "thread-a").State,
+            "A startup notification cannot complete an uncorrelated sign-in.");
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+        {
+            name = "docs", threadId = "thread-a", environmentId = "env-a", success = true, loginId = "login-a",
+        });
         Assert.AreEqual(InteractionAuthState.Authenticated,
             statuses.Last().McpServers.Single(server => server.ThreadId == "thread-a").State);
     }
@@ -1885,6 +1892,301 @@ public sealed class InteractionAuthenticationTests
     }
 
     [TestMethod]
+    public async Task McpDelayedStartupReady_DoesNotCompleteNewerLogin()
+    {
+        int nextLogin = 0;
+        bool omitRuntimeStatus = false;
+        var connection = EnvironmentIdentityConnection(
+            new { name = "docs", environmentId = "env-a" },
+            oauthLoginIdFactory: _ => "login-" + Interlocked.Increment(ref nextLogin),
+            runtimeStatusFactory: () => omitRuntimeStatus ? null : "authenticationRequired");
+        var statuses = new ConcurrentQueue<InteractionAuthStatus>();
+        await using var service = CreateService();
+        service.InteractionAuthStatusChanged += (status, _) =>
+        {
+            statuses.Enqueue(status);
+            return Task.CompletedTask;
+        };
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+        var request = new StartMcpOAuthLoginRequest
+        {
+            ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        };
+        McpOAuthLoginStatus first = await service.StartMcpOAuthLoginAsync(request, CancellationToken.None);
+        await service.DismissMcpOAuthLoginAsync(new DismissMcpOAuthLoginRequest { OperationId = first.OperationId }, CancellationToken.None);
+        McpOAuthLoginStatus second = await service.StartMcpOAuthLoginAsync(request, CancellationToken.None);
+
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "docs", threadId = "thread-1", environmentId = "env-a", status = "ready",
+        });
+        McpServerAuthStatus pending = statuses.Last().McpServers.Single();
+        Assert.AreEqual(InteractionAuthState.LoginPending, pending.State);
+        Assert.AreEqual(second.OpenAuthorizationActionId, pending.OpenAuthorizationActionId);
+        Assert.IsNotNull(pending.OpenAuthorizationActionId);
+        omitRuntimeStatus = true;
+        McpServerStatusInfo inventory = (await service.ListMcpServersAsync(new ListMcpServersRequest
+        {
+            ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        }, CancellationToken.None)).Servers.Single();
+        Assert.IsFalse(inventory.IsRuntimeStatusConfirmed,
+            "An uncorrelated ready notification cannot confirm the newer login.");
+        Assert.AreNotEqual(McpRuntimeStatus.Connected, inventory.RuntimeStatus);
+
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+        {
+            name = "docs", threadId = "thread-1", environmentId = "env-a", success = true, loginId = "login-2",
+        });
+        Assert.AreEqual(InteractionAuthState.Authenticated, statuses.Last().McpServers.Single().State);
+    }
+
+    [TestMethod]
+    public async Task McpSupersededInventory_DoesNotReturnStaleCredentialsOrDetails()
+    {
+        var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "env-a" });
+        var originalHandler = connection.AsyncHandler!;
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var readResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool holdRead = false;
+#pragma warning disable VSTHRD003 // The test controls the pending inventory response.
+        connection.AsyncHandler = (method, parameters, token) =>
+        {
+            if (holdRead && method == "mcpServerStatus/list")
+            {
+                readStarted.TrySetResult();
+                return readResponse.Task;
+            }
+
+            return originalHandler(method, parameters, token);
+        };
+#pragma warning restore VSTHRD003
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+        var request = new StartMcpOAuthLoginRequest
+        {
+            ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        };
+        await service.StartMcpOAuthLoginAsync(request, CancellationToken.None);
+
+        holdRead = true;
+        Task<McpServerListResult> read = service.ListMcpServersAsync(new ListMcpServersRequest
+        {
+            ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        }, CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the inventory dispatch signal.
+        await readStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+        {
+            name = "docs", threadId = "thread-1", environmentId = "env-a", success = true, loginId = "env-a",
+        });
+        readResponse.TrySetResult(JsonSerializer.SerializeToElement(new
+        {
+            data = new[]
+            {
+                new
+                {
+                    name = "docs", environmentId = "env-a", authStatus = "notLoggedIn", runtimeStatus = "authenticationRequired",
+                    serverInfo = new { title = "Stale title" }, tools = new { stale = new { } },
+                    resources = new[] { new { name = "stale" } }, resourceTemplates = new[] { new { name = "stale" } },
+                },
+            },
+        }));
+#pragma warning disable VSTHRD003 // The test controls the inventory response.
+        McpServerStatusInfo stale = (await read.WaitAsync(TimeSpan.FromSeconds(5))).Servers.Single();
+#pragma warning restore VSTHRD003
+        Assert.AreEqual(string.Empty, stale.AuthStatus);
+        Assert.AreEqual("docs", stale.DisplayName);
+        Assert.AreEqual(0, stale.ToolNames.Count);
+        Assert.AreEqual(0, stale.ResourceCount);
+        Assert.AreEqual(0, stale.ResourceTemplateCount);
+        Assert.IsFalse(stale.IsRuntimeStatusConfirmed);
+        Assert.AreEqual(McpRuntimeStatus.Unknown, stale.RuntimeStatus);
+    }
+
+    [TestMethod]
+    public async Task McpLoginPreflight_SupersededConnectedInventoryCannotCompleteReservation()
+    {
+        var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "env-a" });
+        var originalHandler = connection.AsyncHandler!;
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var readResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int interceptedReads = 0;
+#pragma warning disable VSTHRD003 // The test controls the pending preflight response.
+        connection.AsyncHandler = (method, parameters, token) =>
+        {
+            if (method == "mcpServerStatus/list" && Interlocked.Increment(ref interceptedReads) == 1)
+            {
+                readStarted.TrySetResult();
+                return readResponse.Task;
+            }
+
+            return originalHandler(method, parameters, token);
+        };
+#pragma warning restore VSTHRD003
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+        Task<McpOAuthLoginStatus> login = service.StartMcpOAuthLoginAsync(new StartMcpOAuthLoginRequest
+        {
+            ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        }, CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the preflight dispatch signal.
+        await readStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "docs", threadId = "thread-1", environmentId = "env-a", status = "ready",
+        });
+        readResponse.TrySetResult(JsonSerializer.SerializeToElement(new
+        {
+            data = new[] { new { name = "docs", environmentId = "env-a", authStatus = "oAuth", runtimeStatus = "connected" } },
+        }));
+#pragma warning disable VSTHRD003 // The test controls the preflight response.
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () =>
+        {
+            await login.WaitAsync(TimeSpan.FromSeconds(5));
+        });
+#pragma warning restore VSTHRD003
+        Assert.IsFalse(connection.Requests.Any(request => request.Method == "mcpServer/oauth/login"),
+            "A superseded inventory and an uncorrelated ready event cannot complete the reservation.");
+    }
+
+    [TestMethod]
+    public async Task McpLoginCompletion_DoesNotReuseEarlierStartupSnapshot()
+    {
+        foreach (bool reauthenticationRequired in new[] { false, true })
+        {
+            bool omitRuntimeStatus = false;
+            var connection = EnvironmentIdentityConnection(
+                new { name = "docs", environmentId = "env-a" },
+                runtimeStatusFactory: () => omitRuntimeStatus ? null : "authenticationRequired");
+            var statuses = new ConcurrentQueue<InteractionAuthStatus>();
+            await using var service = CreateService();
+            service.InteractionAuthStatusChanged += (status, _) =>
+            {
+                statuses.Enqueue(status);
+                return Task.CompletedTask;
+            };
+            await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+            await service.StartMcpOAuthLoginAsync(new StartMcpOAuthLoginRequest
+            {
+                ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+            }, CancellationToken.None);
+
+            await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+            {
+                name = "docs", threadId = "thread-1", environmentId = "env-a", status = "failed",
+                failureReason = reauthenticationRequired ? "reauthenticationRequired" : null, durationMs = 1234,
+            });
+            await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+            {
+                name = "docs", threadId = "thread-1", environmentId = "env-a", success = true, loginId = "env-a",
+            });
+
+            InteractionAuthState expected = reauthenticationRequired
+                ? InteractionAuthState.ReauthenticationRequired
+                : InteractionAuthState.Authenticated;
+            Assert.AreEqual(expected, statuses.Last().McpServers.Single().State);
+
+            omitRuntimeStatus = true;
+            McpServerStatusInfo refreshed = (await service.ListMcpServersAsync(new ListMcpServersRequest
+            {
+                ThreadId = "thread-1", ServerName = "docs", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+            }, CancellationToken.None)).Servers.Single();
+            Assert.IsFalse(refreshed.IsRuntimeStatusConfirmed);
+            Assert.AreNotEqual(McpRuntimeStatus.Failed, refreshed.RuntimeStatus);
+            Assert.AreNotEqual(McpRuntimeStatus.AuthenticationRequired, refreshed.RuntimeStatus);
+            Assert.IsNull(refreshed.StartupDurationMs);
+            Assert.AreEqual(expected, statuses.Last().McpServers.Single().State,
+                "An explicitly observed reauthentication requirement must remain visible.");
+        }
+    }
+
+    [TestMethod]
+    public async Task McpLoginCompletion_FencesEarlierAmbiguousStatusReads()
+    {
+        var connection = new RecordingConnection
+        {
+            InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" }),
+        };
+        var readsStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishReads = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var readsPublished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int holdReads = 0;
+        int startedReads = 0;
+        int releasedReads = 0;
+        int publishedReads = 0;
+        connection.AsyncHandler = (method, parameters, _) =>
+        {
+            if (method == "mcpServerStatus/list" && Volatile.Read(ref holdReads) != 0)
+            {
+                if (Interlocked.Increment(ref startedReads) == 2)
+                {
+                    readsStarted.TrySetResult();
+                }
+
+                return finishReads.Task;
+            }
+
+            if (method == "mcpServer/oauth/login")
+            {
+                JsonElement request = JsonSerializer.SerializeToElement(parameters);
+                string threadId = request.GetProperty("threadId").GetString()!;
+                return Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    loginId = "login-" + threadId,
+                    authorizationUrl = "https://login.example.test/" + threadId,
+                }));
+            }
+
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+        };
+
+        var statuses = new ConcurrentQueue<InteractionAuthStatus>();
+        await using var service = CreateService();
+        service.InteractionAuthStatusChanged += (status, _) =>
+        {
+            statuses.Enqueue(status);
+            if (Volatile.Read(ref releasedReads) != 0 && Interlocked.Increment(ref publishedReads) == 2)
+            {
+                readsPublished.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        };
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+        foreach (string threadId in new[] { "thread-a", "thread-b" })
+        {
+            await service.StartMcpOAuthLoginAsync(new StartMcpOAuthLoginRequest
+            {
+                ServerName = "docs", ThreadId = threadId, HasRegistrationIdentity = true, EnvironmentId = "env-shared",
+            }, CancellationToken.None);
+        }
+
+        Volatile.Write(ref holdReads, 1);
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+        {
+            name = "docs", environmentId = "env-shared", success = true, loginId = "unknown",
+        });
+        await readsStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+        {
+            name = "docs", threadId = "thread-b", environmentId = "env-shared", success = true, loginId = "login-thread-b",
+        });
+
+        Volatile.Write(ref releasedReads, 1);
+        finishReads.TrySetResult(JsonSerializer.SerializeToElement(new
+        {
+            data = new[] { new { name = "docs", environmentId = "env-shared", authStatus = "notLoggedIn", runtimeStatus = "authenticationRequired" } },
+        }));
+        await readsPublished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        InteractionAuthStatus final = statuses.Last();
+        Assert.AreEqual(InteractionAuthState.LoginPending, final.McpServers.Single(server => server.ThreadId == "thread-a").State);
+        Assert.AreEqual(InteractionAuthState.Authenticated, final.McpServers.Single(server => server.ThreadId == "thread-b").State);
+    }
+
+    [TestMethod]
     public async Task McpDeferredOAuthCompletions_DoNotAssignAmbiguousCallbacksToFirstResponse()
     {
         var connection = new RecordingConnection
@@ -2027,8 +2329,15 @@ public sealed class InteractionAuthenticationTests
             name = "docs", threadId = "thread-0", environmentId = "environment-0", status = "ready",
         });
         InteractionAuthStatus afterIdentifiedUpdate = await service.ReadGatewayOAuthAsync(CancellationToken.None);
-        Assert.AreEqual(InteractionAuthState.Authenticated, afterIdentifiedUpdate.McpServers.Single(server => server.ServerName == "docs").State,
-            "An explicitly identified existing registration remains routable after overflow.");
+        Assert.AreEqual(InteractionAuthState.LoginPending, afterIdentifiedUpdate.McpServers.Single(server => server.ServerName == "docs").State,
+            "A startup notification cannot complete an uncorrelated sign-in.");
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+        {
+            name = "docs", threadId = "thread-0", environmentId = "environment-0", success = true, loginId = "docs-login",
+        });
+        InteractionAuthStatus afterCompletion = await service.ReadGatewayOAuthAsync(CancellationToken.None);
+        Assert.AreEqual(InteractionAuthState.Authenticated, afterCompletion.McpServers.Single(server => server.ServerName == "docs").State,
+            "An explicitly identified completion remains routable after overflow.");
 
         McpOAuthLoginStatus newExplicitLogin = await service.StartMcpOAuthLoginAsync(
             new StartMcpOAuthLoginRequest
