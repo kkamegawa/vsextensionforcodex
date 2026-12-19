@@ -7765,6 +7765,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         // Commands that await before their side effect recheck this fence immediately before
         // dispatch, so a Stop that begins during the await still prevents the work.
         long dispatchFence = expectedGoalStopFenceVersion ?? CaptureGoalStopFenceVersion();
+        long mcpSelectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
         try
         {
             return invocation.Definition.Id switch
@@ -7797,8 +7798,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             ExtensionDiagnostics.Write($"Slash command /{invocation.Definition.Name} failed", ex);
-            await ShowSlashFailureAsync(
-                $"The /{invocation.Definition.Name} command failed. See diagnostics.log.").ConfigureAwait(false);
+            await OnUiAsync(() =>
+            {
+                if (invocation.Definition.Id != SlashCommandId.Mcp
+                    || ((expectedOwner is null || IsCurrentOwner(expectedOwner.Value))
+                        && mcpSelectionGeneration == Interlocked.Read(ref selectedThreadGeneration)
+                        && string.Equals(SelectedThread?.Id ?? Status.ThreadId, targetThreadId, StringComparison.Ordinal)))
+                {
+                    ShowSlashFailureOnUi($"The /{invocation.Definition.Name} command failed. See diagnostics.log.");
+                }
+            }).ConfigureAwait(false);
             return false;
         }
     }
@@ -8073,34 +8082,64 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private async Task<bool> ExecuteMcpAsync(string? threadId, long goalStopFence)
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        long selectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
+        bool IsCurrentRequest()
+            => IsCurrentOwner(owner)
+                && selectionGeneration == Interlocked.Read(ref selectedThreadGeneration)
+                && string.Equals(SelectedThread?.Id ?? Status.ThreadId, threadId, StringComparison.Ordinal);
         if (!await EnsureGoalStopFenceAsync(goalStopFence, threadId).ConfigureAwait(false))
         {
             return false;
         }
 
-        McpServerListResult result = await bridge.ListMcpServersAsync(StampOwner(new ListMcpServersRequest { ThreadId = threadId }, owner), lifetime.Token).ConfigureAwait(false);
-        if (!IsCurrentOwner(owner))
+        McpServerListResult result = await bridge.ListMcpServersAsync(
+            StampOwner(new ListMcpServersRequest { ThreadId = threadId, IsInventoryDisplay = true }, owner),
+            lifetime.Token).ConfigureAwait(false);
+        if (!IsCurrentRequest())
         {
             return false;
         }
 
-        if (!await EnsureOperationSupportedAsync(SlashCommandId.Mcp, result).ConfigureAwait(false))
+        if (!await EnsureOperationSupportedAsync(SlashCommandId.Mcp, result, IsCurrentRequest).ConfigureAwait(false))
         {
             return false;
         }
 
-        string message = result.Servers.Count == 0
+        string message = FormatMcpServerList(result);
+        bool displayed = false;
+        await OnUiAsync(() =>
+        {
+            if (IsCurrentRequest())
+            {
+                ShowSlashStatusOnUi(message);
+                displayed = true;
+            }
+        }).ConfigureAwait(false);
+        return displayed;
+    }
+
+    internal static string FormatMcpServerList(McpServerListResult result)
+    {
+        if (result.IsPartial)
+        {
+            const string warning = "MCP server list retrieval timed out. The inventory is incomplete. Unconfirmed entries may change. Refresh /mcp to check again.";
+            return result.Servers.Count == 0
+                ? warning
+                : warning + "\r\n" + string.Join("\r\n", result.Servers.Select(
+                    server => FormatMcpServerStatus(server, server.HasInventoryDetails)));
+        }
+
+        return result.Servers.Count == 0
             ? "No MCP servers are configured."
-            : string.Join(
-                "\r\n",
-                result.Servers.Select(FormatMcpServerStatus));
-        await ShowSlashStatusAsync(message).ConfigureAwait(false);
-        return true;
+            : string.Join("\r\n", result.Servers.Select(FormatMcpServerStatus));
     }
 
     // 0.164.0+ servers report authentication, runtime state, and tool discovery separately. A tool
     // count of zero never implies a failed or unauthenticated server.
     internal static string FormatMcpServerStatus(McpServerStatusInfo server)
+        => FormatMcpServerStatus(server, hasInventoryDetails: true);
+
+    private static string FormatMcpServerStatus(McpServerStatusInfo server, bool hasInventoryDetails)
     {
         string name = server.DisplayName ?? server.Name;
         string resources = $"{server.ResourceCount} resources, {server.ResourceTemplateCount} templates";
@@ -8117,6 +8156,15 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             McpRuntimeStatus.Disabled => "disabled",
             _ => "unknown",
         };
+        if (!hasInventoryDetails)
+        {
+            return server.RuntimeStatus == McpRuntimeStatus.Unknown
+                ? $"- {name}: status unknown."
+                : server.IsRuntimeStatusConfirmed
+                    ? $"- {name}: runtime {runtime}."
+                    : $"- {name}: runtime {runtime} (observed, unconfirmed).";
+        }
+
         if (!server.HasRuntimeDetails)
         {
             if (string.IsNullOrWhiteSpace(server.AuthStatus))
@@ -10567,6 +10615,17 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         {
                             server.IsRegistrationAmbiguous = true;
                             server.Message = "Registration identity could not be verified. Sign-in is disabled.";
+                        }
+
+                        continue;
+                    }
+
+                    if (inventory.IsPartial)
+                    {
+                        foreach (McpServerAuthStatus server in threadGroup)
+                        {
+                            server.IsRegistrationAmbiguous = true;
+                            server.Message = "MCP server list retrieval timed out. Refresh /mcp before signing in.";
                         }
 
                         continue;
