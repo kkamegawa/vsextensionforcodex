@@ -88,7 +88,7 @@ enabled exact `Name + Scope + Path` identity.
 ## Worker contract
 
 Worker contract version 32 adds scoped managed announcement snapshots and dismissal
-validation. Version 18 added captured-owner request and notification scopes.
+validation. The following entries describe selected earlier changes. Version 18 added captured-owner request and notification scopes.
 Version 15 added structured skill invocation, catalog freshness,
 invalidation, and exact live identity validation. Version 9 added the validated connected Codex version to
 `WorkerStatus` for Remote UI status presentation. Version 8 added typed DTOs

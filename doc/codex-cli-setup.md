@@ -193,7 +193,7 @@ When command approval can be reused for a session, peers older than 0.179.0 or w
 
 Use `/mcp` to inspect status during a turn. MCP sign-in can start only when no turn is active. **Cancel sign-in** stops local waiting only. The CLI listener may remain active. Refresh status before manually retrying a busy listener, and retry later if it is still busy. See the [command guide](slash-commands.md) for login syntax.
 
-Managed workspace announcements use a fixed **Dismiss** action. Links in announcement text are displayed as inert text. Dismissals are stored as hashes scoped to the endpoint, account and workspace, with an in-memory fallback when stable identity or storage is unavailable. Changed content under the same ID appears again. After three consecutive read failures or 15 minutes from the first failure, whichever comes first, stale announcements disappear. A successful read resets the failure period. See the [design](app-server-0-179-design.md).
+Use **Next** to cycle through managed workspace announcements and **Dismiss** to hide the current one. Links in announcement text are displayed as inert text. Dismissals are stored as hashes scoped to the endpoint, account and workspace, with an in-memory fallback when stable identity or storage is unavailable. Changed content under the same ID appears again. After three consecutive read failures or 15 minutes from the first failure, whichever comes first, stale announcements disappear. A successful read resets the failure period. See the [design](app-server-0-179-design.md).
 
 ### Windows sandbox
 

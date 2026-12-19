@@ -81,7 +81,7 @@ memory snapshotを現在の所有者ごとに保持します。固定account契�
 ## Worker契約
 
 Worker契約バージョン32で、所有者ごとの管理通知スナップショットと閉じる操作の検証を追加しました。
-バージョン18で、要求と通知に捕捉した所有者のscopeを追加しました。
+以下は過去の主な変更です。バージョン18で、要求と通知に捕捉した所有者のscopeを追加しました。
 バージョン15で、構造化skill呼び出し、catalog freshness、invalidation、
 live identityの完全一致検証を追加しました。バージョン9で接続中Codex versionを、
 バージョン8でcompact、review、fork、goal、MCP状態、feedback、
