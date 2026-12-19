@@ -8,7 +8,7 @@ namespace Codex.VisualStudio.Contracts;
 
 public static class ContractVersions
 {
-    public const int Current = 31;
+    public const int Current = 32;
 }
 
 public enum GoalStopStepOutcome
