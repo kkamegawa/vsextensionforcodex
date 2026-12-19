@@ -49,6 +49,12 @@ The proposed plan is shown as a Markdown "Proposed plan" entry, and when the Pla
 completes an **Implement this plan?** card offers to switch to default mode and start
 implementing. See the approved [design and plan](interaction-theme-plan.md).
 
+## MCP sign-in and approvals
+
+`/mcp` shows status even during an active turn. `/mcp login` opens MCP details for selection, and `/mcp login <server>` starts sign-in only when it identifies one eligible registration. Login is unavailable during an active turn and is never queued. Argument completion and paste do not start sign-in. If registrations are ambiguous, use MCP details to select the intended server.
+
+**Cancel sign-in** stops local waiting. The CLI listener may remain active. Refresh status before a manual retry. If the listener is busy, wait and retry manually. Each distinct command approval callback requires its own decision. A warning appears when an approval has less than one minute left. Expired requests cannot be answered. On CLI versions below 0.179.0 or when the version is unknown, the session-reuse choice warns that retries may run without another prompt. See the [design](app-server-0-179-design.md).
+
 ## Routing and queueing
 
 `SlashCommandParser` separates normal prompts, escaped prompts, supported
@@ -56,8 +62,9 @@ commands, unsupported commands, and unknown commands. Unknown commands return
 up to three candidates within a bounded edit distance and never reach
 `turn/start` or `turn/steer`.
 
-While a turn is active, `/status`, `/mcp`, and goal display execute immediately.
-Other commands enter a per-thread FIFO queue with a limit of ten; commands
+While a turn is active, `/status`, `/mcp` status, and goal display execute immediately.
+MCP login is rejected during a turn and is never queued. Other commands enter a per-thread
+FIFO queue with a limit of ten; commands
 issued before any thread exists use a session-scoped queue. Pending setting
 commands with the same identity are replaced in place by their newest value.
 Queue draining begins after the active turn completes, covers the completed
@@ -80,7 +87,8 @@ enabled exact `Name + Scope + Path` identity.
 
 ## Worker contract
 
-Worker contract version 18 adds captured-owner request and notification scopes.
+Worker contract version 32 adds scoped managed announcement snapshots and dismissal
+validation. The following entries describe selected earlier changes. Version 18 added captured-owner request and notification scopes.
 Version 15 added structured skill invocation, catalog freshness,
 invalidation, and exact live identity validation. Version 9 added the validated connected Codex version to
 `WorkerStatus` for Remote UI status presentation. Version 8 added typed DTOs
