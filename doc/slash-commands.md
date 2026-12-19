@@ -53,7 +53,7 @@ implementing. See the approved [design and plan](interaction-theme-plan.md).
 
 `/mcp` shows status even during an active turn. `/mcp login` opens MCP details for selection, and `/mcp login <server>` starts sign-in only when it identifies one eligible registration. Login is unavailable during an active turn and is never queued. Argument completion and paste do not start sign-in. If registrations are ambiguous, use MCP details to select the intended server.
 
-**Cancel sign-in** stops local waiting. The CLI listener may remain active. Refresh status before a manual retry. If the listener is busy, wait and retry manually. Each distinct command approval callback requires its own decision. On CLI versions below 0.179.0 or when the version is unknown, the session-reuse choice warns that retries may run without another prompt. See the [design](app-server-0-179-design.md).
+**Cancel sign-in** stops local waiting. The CLI listener may remain active. Refresh status before a manual retry. If the listener is busy, wait and retry manually. Each distinct command approval callback requires its own decision. A warning appears when an approval has less than one minute left. Expired requests cannot be answered. On CLI versions below 0.179.0 or when the version is unknown, the session-reuse choice warns that retries may run without another prompt. See the [design](app-server-0-179-design.md).
 
 ## Routing and queueing
 

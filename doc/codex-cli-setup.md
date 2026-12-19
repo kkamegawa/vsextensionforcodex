@@ -189,7 +189,7 @@ Agent permission choices are **Ask for approval**, **Approve on my behalf**, **F
 
 ### Approval retries, MCP sign-in and workspace announcements
 
-When command approval can be reused for a session, peers older than 0.179.0 or with an unknown version show a warning that retries may execute without a separate approval prompt. A distinct command callback requires its own one-time decision, even for the same command. Each pending approval has its own deadline.
+When command approval can be reused for a session, peers older than 0.179.0 or with an unknown version show a warning that retries may execute without a separate approval prompt. A distinct command callback requires its own one-time decision, even for the same command. Each pending approval has its own deadline. A warning appears when less than one minute remains. An expired request cannot be answered.
 
 Use `/mcp` to inspect status during a turn. MCP sign-in can start only when no turn is active. **Cancel sign-in** stops local waiting only. The CLI listener may remain active. Refresh status before manually retrying a busy listener, and retry later if it is still busy. See the [command guide](slash-commands.md) for login syntax.
 

@@ -154,7 +154,7 @@ The stop request is sent to Codex, but a running command or model response can k
 **Can I stop being asked for approval on every command?**
 Use `/permissions` (alias `/approve`) in the chat input, or the approval-mode picker in the tool window. `ask`, `auto`, `full`, and `custom` are the built-in modes. `full` disables the Codex sandbox and normal approval prompts, so it requires an explicit confirmation. See [doc/slash-commands.md](doc/slash-commands.md) for the full command catalog, including `/model`, `/reasoning`, and `/review`.
 
-Older CLI versions can retry a command without a separate approval prompt. Review the warning before granting session approval. A new approval request from a supporting CLI is evaluated separately.
+Older CLI versions can retry a command without a separate approval prompt. Review the warning before granting session approval. Each approval also warns when less than one minute remains. A new approval request from a supporting CLI is evaluated separately.
 
 **How do I sign in to an MCP server?**
 Use `/mcp` to inspect status and `/mcp login` to choose a registration. You can also use `/mcp login <server>` when the name identifies a single registration. Sign-in starts only when no turn is active. Open the authorization page explicitly, or cancel the local wait. The CLI listener may remain active after cancellation. If it is busy, check status and retry manually later. See [slash commands](doc/slash-commands.md).
