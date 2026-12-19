@@ -8100,6 +8100,23 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return false;
         }
 
+        if (result.CredentialFailure != McpCredentialFailure.None)
+        {
+            string failure = result.CredentialFailure switch
+            {
+                McpCredentialFailure.TimedOut => "MCP credential preparation timed out. Check the Codex connection and refresh /mcp when it is ready.",
+                _ => "MCP credentials could not be prepared. Check your Codex sign-in and connection settings, reconnect, then refresh /mcp.",
+            };
+            await OnUiAsync(() =>
+            {
+                if (IsCurrentRequest())
+                {
+                    ShowSlashFailureOnUi(failure);
+                }
+            }).ConfigureAwait(false);
+            return false;
+        }
+
         if (!await EnsureOperationSupportedAsync(SlashCommandId.Mcp, result, IsCurrentRequest).ConfigureAwait(false))
         {
             return false;

@@ -44,10 +44,11 @@ Before adding or updating any NuGet package:
 - Pass log text through `ISecretRedactor` before writing.
 - Route all destructive operations through `IApprovalPolicyEngine`.
 
-## VSIX test builds
+## VSIX versions
 
-- For each newly requested VSIX, increment the fourth component of VersionPrefix before packaging. For example, advance 0.7.0.1 to 0.7.0.2.
-- Use a version explicitly requested by the user when provided. Rebuilds to verify the same artifact and ordinary CI builds keep the selected version.
+- During development only, increment the fourth component of VersionPrefix for each new test VSIX. For example, advance 0.7.0.2 to 0.7.0.3.
+- The planned stable release is 0.8.0.0. Use the exact release version for official packages without incrementing the fourth component.
+- Honor an explicitly requested version. Rebuilds of the same artifact and ordinary CI builds keep the selected version.
 
 ## Docs
 

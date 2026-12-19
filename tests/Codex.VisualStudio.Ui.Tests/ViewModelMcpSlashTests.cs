@@ -94,11 +94,13 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    [DataRow(false, false)]
-    [DataRow(true, false)]
-    [DataRow(false, true)]
-    [DataRow(true, true)]
-    public async Task McpList_ChangingOwnerOrThreadDoesNotDisplayStaleNames(bool changeOwner, bool failRead)
+    [DataRow(false, 0)]
+    [DataRow(true, 0)]
+    [DataRow(false, 1)]
+    [DataRow(true, 1)]
+    [DataRow(false, 2)]
+    [DataRow(true, 2)]
+    public async Task McpList_ChangingOwnerOrThreadDoesNotDisplayStaleNames(bool changeOwner, int outcome)
     {
         var bridge = new FakeWorkerBridge();
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
@@ -133,9 +135,13 @@ public sealed partial class ViewModelTests
             vm.SelectedThread = new ThreadSummary { Id = "thread-new" };
         }
 
-        if (failRead)
+        if (outcome == 1)
         {
             response.TrySetException(new InvalidOperationException("Old inventory failed."));
+        }
+        else if (outcome == 2)
+        {
+            response.TrySetResult(new McpServerListResult { CredentialFailure = McpCredentialFailure.TimedOut });
         }
         else
         {
@@ -145,6 +151,38 @@ public sealed partial class ViewModelTests
         await send;
         Assert.IsFalse(vm.Items.Any(item => item.Text.Contains("private-old-server", StringComparison.Ordinal)));
         Assert.IsFalse(vm.Items.Any(item => item.Text.Contains("The /mcp command failed", StringComparison.Ordinal)));
+        Assert.IsFalse(vm.Items.Any(item => item.Text.Contains("MCP credential preparation timed out", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DataRow(McpCredentialFailure.Failed, "MCP credentials could not be prepared")]
+    [DataRow(McpCredentialFailure.TimedOut, "MCP credential preparation timed out")]
+    public async Task McpList_CredentialFailureShowsSafeRecoveryGuidance(McpCredentialFailure failure, string expected)
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ListMcpServersHandler = (request, _) =>
+            {
+                Assert.IsTrue(request.IsInventoryDisplay);
+                return Task.FromResult(new McpServerListResult
+                {
+                    CredentialFailure = failure,
+                    UnavailableReason = "private-credential-error",
+                });
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "mcp-credential-owner"));
+        vm.ComposerText = "/mcp";
+
+        await InvokeComposerSendAsync(vm);
+
+        string text = vm.Items.Last().Text;
+        StringAssert.Contains(text, expected);
+        StringAssert.Contains(text, "refresh /mcp");
+        Assert.IsFalse(text.Contains("private-credential-error", StringComparison.Ordinal));
+        Assert.IsFalse(text.Contains("No MCP servers are configured", StringComparison.Ordinal));
+        Assert.AreEqual("/mcp", vm.ComposerText);
     }
 
     [TestMethod]

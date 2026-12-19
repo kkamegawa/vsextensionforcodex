@@ -1617,8 +1617,17 @@ public enum McpRuntimeStatus
     Disabled,
 }
 
+public enum McpCredentialFailure
+{
+    None,
+    Failed,
+    TimedOut,
+}
+
 public sealed class McpServerListResult : AppServerOperationResult
 {
+    public McpCredentialFailure CredentialFailure { get; set; }
+
     public IReadOnlyList<McpServerStatusInfo> Servers { get; set; } = Array.Empty<McpServerStatusInfo>();
 
     // An incomplete inventory cannot establish authentication eligibility.
