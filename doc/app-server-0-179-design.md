@@ -54,11 +54,11 @@ Match MCP registrations by connection generation, environment, thread and server
 
 ### MCP inventory startup and incomplete results
 
-Use a five-minute total deadline for the user-requested MCP inventory, including all pages. This allows a server configured with a 180-second startup timeout to finish. Pass the remaining budget to each RPC. Keep targeted authoritative authentication checks bounded by their existing 30-second limit. Targeted authentication checks have their own 30-second deadline. Cancellation and connection loss discard the inventory and terminate the request.
+Use a five-minute total deadline for the user-requested MCP inventory, including all pages. This allows a server configured with a 180-second startup timeout to finish. Pass the remaining budget to each RPC. Targeted authentication checks have an independent 30-second deadline. A timeout leaves authentication unconfirmed and prevents login. Cancellation or an owner change terminates both inventory and authentication checks and discards their results.
 
 If the inventory deadline expires, return an explicitly incomplete result containing only validated pages and startup statuses observed for the current connection, thread and environment. Apply the same owner and latest-revision checks to partial observations. Mark entries with uncertain ordering as unconfirmed. Show that the inventory timed out and that unconfirmed entries may change. If no information is available, show the timeout without claiming there are no servers. Partial results never establish authentication eligibility or remove registrations. A successful complete read remains the authority for updating the inventory.
 
-Keep pagination limits and cursor validation. Discard stale responses after ownership changes. The extension sends no start request for inventory display. It waits for servers already starting for other reasons. Do not retry automatically or open an authentication browser.
+Keep pagination limits and cursor validation. Cancel outstanding inventory RPCs on deadline and discard all late responses, even for the same owner. Discard responses after ownership changes. The extension sends no start request for inventory display. It waits for servers already starting for other reasons. Do not retry automatically or open an authentication browser.
 
 ## 4. MCP login completion
 
