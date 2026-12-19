@@ -52,6 +52,14 @@ For a routable request with an invalid callback ID or a forged decision on a liv
 
 Match MCP registrations by connection generation, environment, thread and server identity. Leave retry of HTTP 408, 429, 500, 502, 503 and 504 to the CLI. Add no retry timer. Status checks and completion leave lazy servers idle. The CLI owns Windows network filters and OAuth listener ports. The extension adds no exceptions. For each generation and registration, advance a local revision on query dispatch and notification receipt. Apply only the latest revision on a serialized consumer. Discard stale owners and reconcile ambiguous event order by a fresh status read. Coalesce ambiguous events per registration into one in-flight read and at most one follow-up per 30 seconds. A stale result never triggers another read. After the limit, indicate uncertainty until a definitive event or manual refresh.
 
+### MCP inventory startup and incomplete results
+
+Use a five-minute total deadline for the user-requested MCP inventory, including all pages. This allows a server configured with a 180-second startup timeout to finish. Pass the remaining budget to each RPC. Keep targeted authoritative authentication checks bounded by their existing 30-second limit. Cancellation and connection loss still terminate the request.
+
+If the inventory deadline expires, return an explicitly incomplete result containing only validated pages and startup statuses observed for the current connection, thread and environment. Show that the inventory is incomplete and that unconfirmed entries may change. If no information is available, show the timeout without claiming there are no servers. Partial results never establish authentication eligibility or remove registrations. A successful complete read remains the authority for updating the inventory.
+
+Keep pagination limits and cursor validation. Discard stale responses after ownership changes. Do not start servers, retry automatically or open an authentication browser as a result of displaying the inventory.
+
 ## 4. MCP login completion
 
 | Input | Behavior |
