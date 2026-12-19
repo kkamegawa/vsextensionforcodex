@@ -73,6 +73,14 @@ try {
     $checks.Add([ordered]@{ dotnetTargetVersions = 'net10.0'; status = 'passed' })
     $checks.Add([ordered]@{ prerequisite = 'Microsoft.VisualStudio.Component.CoreEditor'; version = '[18.0,)'; status = 'passed' })
     $checks.Add([ordered]@{ packageManifestSdk = [string]$packageManifest.sdk; coreEditorDependency = [string]$packageManifest.dependencies.'Microsoft.VisualStudio.Component.CoreEditor'; status = 'passed' })
+    $previewNodes = @($vsixManifest.SelectNodes('/v:PackageManifest/v:Metadata/v:Preview', $namespaces))
+    if ($previewNodes.Count -gt 1) { throw 'VSIX contains multiple Preview elements.' }
+    if ($previewNodes.Count -eq 1) {
+        try { $isPreview = [Xml.XmlConvert]::ToBoolean($previewNodes[0].InnerText.Trim()) }
+        catch [FormatException] { throw 'VSIX Preview must be a valid XML boolean.' }
+        if ($isPreview) { throw 'VSIX must not be marked as preview.' }
+    }
+    $checks.Add([ordered]@{ preview = $false; status = 'passed' })
     $identity = $vsixManifest.SelectSingleNode('//v:PackageManifest/v:Metadata/v:Identity', $namespaces)
     if ($null -eq $identity) { throw 'VSIX identity is missing.' }
     $identitySource = Get-Content -LiteralPath (Join-Path $root 'src/Codex.VisualStudio.Extension/CodexExtension.cs') -Raw
