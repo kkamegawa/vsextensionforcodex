@@ -94,7 +94,10 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task PermissionRecovery_UnknownOwnerQuarantinesPendingChangesAndQueues()
     {
-        var bridge = new FakeWorkerBridge();
+        var bridge = new FakeWorkerBridge
+        {
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "account-a" },
+        };
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         typeof(ChatViewModel).GetField("workingDirectory", BindingFlags.NonPublic | BindingFlags.Instance)!
             .SetValue(vm, "workspace");

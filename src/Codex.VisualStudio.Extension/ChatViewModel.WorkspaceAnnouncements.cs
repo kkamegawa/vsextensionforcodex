@@ -285,6 +285,7 @@ public sealed partial class ChatViewModel
         OwnerSnapshot owner = default;
         IWorkerBridge? source = null;
         long epoch = 0;
+        long accountRevision = 0;
         try
         {
             await OnUiAsync(() =>
@@ -292,19 +293,30 @@ public sealed partial class ChatViewModel
                 owner = CaptureOwnerSnapshot();
                 source = bridge;
                 epoch = announcementEpoch;
+                accountRevision = Interlocked.Read(ref accountStatusUpdateRevision);
             }).ConfigureAwait(false);
             if (source is not { } currentSource)
             {
                 return;
             }
 
-            AccountStatus value = await Task.Run(() => currentSource.GetAccountStatusAsync(lifetime.Token),
-                lifetime.Token).ConfigureAwait(false);
+            AccountStatus value;
+            Interlocked.Increment(ref catalogAccountReadPendingCount);
+            try
+            {
+                value = await Task.Run(() => currentSource.GetAccountStatusAsync(lifetime.Token),
+                    lifetime.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref catalogAccountReadPendingCount);
+            }
+
             await OnUiAsync(() =>
             {
                 if (ReferenceEquals(currentSource, bridge) && IsCurrentOwner(owner) && epoch == announcementEpoch)
                 {
-                    UpdateAccount(value);
+                    UpdateAccountIfRevision(value, accountRevision);
                 }
             }).ConfigureAwait(false);
         }

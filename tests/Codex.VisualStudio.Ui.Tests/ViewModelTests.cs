@@ -966,7 +966,10 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task ChatViewModel_DiscardsLogoutCompletedForPreviousOwner()
     {
-        var bridge = new FakeWorkerBridge();
+        var accountRead = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // Keep the replacement owner's account read pending during the logout race.
+        var bridge = new FakeWorkerBridge { GetAccountStatusHandler = _ => accountRead.Task };
+#pragma warning restore VSTHRD003
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         await bridge.PublishStateAsync(OwnerStatus("owner-a", 1, 4));
 
@@ -991,6 +994,7 @@ public sealed partial class ViewModelTests
 #pragma warning restore VSTHRD003
 
         Assert.AreEqual(AccountState.Checking, vm.Account.State);
+        accountRead.TrySetCanceled();
     }
 
     [TestMethod]
