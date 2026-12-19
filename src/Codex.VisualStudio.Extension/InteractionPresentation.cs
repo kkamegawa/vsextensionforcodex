@@ -52,12 +52,16 @@ public sealed class InteractionCardViewModel : ObservableObject
 
     internal void SetGroupPresentation(int index, int count, bool expanded)
     {
-        if (SetProperty(ref groupIndex, index, nameof(GroupSelectionLabel)))
+        bool indexChanged = groupIndex != index;
+        bool countChanged = groupCount != count;
+        groupIndex = index;
+        groupCount = count;
+        if (countChanged)
         {
-            OnPropertyChanged(nameof(GroupSelectionLabel));
+            OnPropertyChanged(nameof(ShowGroupSelector));
         }
 
-        if (SetProperty(ref groupCount, count, nameof(ShowGroupSelector)))
+        if (indexChanged || countChanged)
         {
             OnPropertyChanged(nameof(GroupSelectionLabel));
         }

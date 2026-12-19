@@ -65,7 +65,20 @@ internal sealed class PermissionRecoveryState
         pending.Clear();
     }
 
-    internal void Hold(string threadId) => holds[threadId] = null;
+    internal void Hold(string threadId) => holds.TryAdd(threadId, null);
+
+    internal string[] DiscardHolds()
+    {
+        string[] threads = holds.Keys.ToArray();
+        foreach (string thread in threads)
+        {
+            holds.Remove(thread);
+            useReported.Remove(thread);
+            accepted.Remove(thread);
+        }
+
+        return threads;
+    }
 
     internal bool IsHeld(string? threadId) => threadId is not null && holds.ContainsKey(threadId);
 
@@ -137,5 +150,5 @@ internal sealed class PermissionRecoveryState
     }
 
     internal static bool IsConfirmedFor(string threadId, EffectiveApprovalState? state)
-        => state is { IsConfirmed: true } && string.Equals(threadId, state.ThreadId, StringComparison.Ordinal);
+        => state is { IsConfirmed: true, WritableRoots: not null } && string.Equals(threadId, state.ThreadId, StringComparison.Ordinal);
 }

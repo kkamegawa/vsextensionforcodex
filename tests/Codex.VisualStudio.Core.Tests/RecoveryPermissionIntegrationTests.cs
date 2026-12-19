@@ -85,6 +85,36 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task FilteredMcpInventoryPreservesUnrelatedReturnedStatuses()
+    {
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) => method == "mcpServerStatus/list"
+                ? JsonSerializer.SerializeToElement(new
+                {
+                    data = new[]
+                    {
+                        new { name = "docs", environmentId = "env-a", runtimeStatus = "authenticationRequired" },
+                        new { name = "docs", environmentId = "env-b", runtimeStatus = "connected" },
+                    },
+                    nextCursor = (string?)null,
+                })
+                : JsonSerializer.SerializeToElement(new { }),
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        McpServerListResult result = await service.ListMcpServersAsync(new ListMcpServersRequest
+        {
+            ThreadId = "thread-a", ServerName = "docs", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        }, CancellationToken.None);
+        Assert.AreEqual(McpRuntimeStatus.AuthenticationRequired,
+            result.Servers.Single(server => server.EnvironmentId == "env-a").RuntimeStatus);
+        Assert.AreEqual(McpRuntimeStatus.Connected,
+            result.Servers.Single(server => server.EnvironmentId == "env-b").RuntimeStatus);
+    }
+
+    [TestMethod]
     public async Task McpNotificationAfterFirstPageWinsAtFinalPublicationAndReconcilesOnce()
     {
         var secondPageStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -268,6 +298,56 @@ public sealed partial class CodexSessionServiceTests
             },
         });
         Assert.IsFalse(service.EffectiveApprovalState!.IsConfirmed, "Server paths must be absolute.");
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task FailedOrCanceledResumeReleasesTheSelectionFence(bool canceled)
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) =>
+            {
+                if (method == "thread/resume")
+                {
+                    started.TrySetResult();
+                    return response.Task;
+                }
+
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        Task<ThreadSummary> resuming = service.ResumeThreadAsync("thread-a", CancellationToken.None);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (canceled)
+        {
+            response.TrySetCanceled();
+        }
+        else
+        {
+            response.TrySetException(new IOException("Resume failed."));
+        }
+
+        try
+        {
+            await resuming.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Fail("The resume must fail.");
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException)
+        {
+        }
+
+        const System.Reflection.BindingFlags instance = System.Reflection.BindingFlags.Instance;
+        object context = typeof(CodexSessionService).GetField("connectionContext", instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(service)!;
+        bool pending = (bool)context.GetType().GetField("ThreadSelectionPending", instance | System.Reflection.BindingFlags.Public)!
+            .GetValue(context)!;
+        Assert.IsFalse(pending);
     }
 
     [TestMethod]

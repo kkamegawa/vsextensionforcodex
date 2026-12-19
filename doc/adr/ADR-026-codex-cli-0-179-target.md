@@ -1,4 +1,4 @@
-# ADR-026: Codex CLI 0.179.0 contract and compatibility
+﻿# ADR-026: Codex CLI 0.179.0 contract and compatibility
 
 [日本語](ADR-026-codex-cli-0-179-target_ja.md)
 
@@ -14,4 +14,4 @@ Individual command approvals cannot reuse session grants. Keep stdin grants sepa
 
 ## Consequences
 
-Intermediate versions remain unevaluated. Warn when offering grants to older peers because retry reapproval cannot be guaranteed. The [design](../app-server-0-179-design.md) defines behavior and verification.
+CI does not systematically evaluate intermediate versions. The prior 0.177.3 recommendation has a limited Windows x64 Astra smoke check. Full live approval, permission and connection evidence remains necessary for 0.179.0. Warn when offering grants to older peers because retry reapproval cannot be guaranteed. The [design](../app-server-0-179-design.md) defines behavior and verification.

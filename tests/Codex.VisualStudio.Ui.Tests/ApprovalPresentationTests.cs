@@ -72,6 +72,47 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task Dispose_ResolvesPendingApprovalCards()
+    {
+        var vm = new ChatViewModel();
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(new ApprovalRequest
+        {
+            RequestId = "pending",
+            Method = "item/commandExecution/requestApproval",
+            ThreadId = "thread",
+            TurnId = "turn",
+            ItemId = "item",
+            ExpiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(5),
+        })])!;
+
+        ApprovalViewModel approval = vm.PendingInteractions.Single().Approval!;
+        vm.Dispose();
+        Assert.IsTrue(approval.IsResolved);
+        vm.Dispose();
+    }
+
+    [TestMethod]
+    public void ApprovalGroup_NotifiesLabelOnceAfterUpdatingIndexAndCount()
+    {
+        var card = new InteractionCardViewModel("Approval", "a");
+        var labels = new List<string>();
+        card.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(card.GroupSelectionLabel))
+            {
+                labels.Add(card.GroupSelectionLabel);
+            }
+        };
+
+        card.SetGroupPresentation(2, 3, false);
+        card.SetGroupPresentation(2, 3, false);
+
+        Assert.AreEqual("Approval 2 of 3", labels.Single());
+    }
+
+    [TestMethod]
     public void ApprovalDeadlineWarning_UsesReceiptDeadlineAndStopsOnResolution()
     {
         DateTimeOffset now = new(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
