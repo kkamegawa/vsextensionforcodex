@@ -100,6 +100,27 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public void McpStatus_UnknownInventoryDoesNotReportZeroTools()
+    {
+        string text = ChatViewModel.FormatMcpServerStatus(new McpServerStatusInfo { Name = "docs" });
+
+        Assert.AreEqual("- docs: status unknown. Refresh to confirm.", text);
+    }
+
+    [TestMethod]
+    public void McpStatus_ConfirmedRuntimeWithoutInventoryDoesNotReportToolCounts()
+    {
+        string text = ChatViewModel.FormatMcpServerStatus(new McpServerStatusInfo
+        {
+            Name = "docs",
+            IsRuntimeStatusConfirmed = true,
+            RuntimeStatus = McpRuntimeStatus.Connected,
+        });
+
+        Assert.AreEqual("- docs: runtime connected.", text);
+    }
+
+    [TestMethod]
     public void McpStatus_OlderTierKeepsAuthenticationOnlyFormat()
     {
         string text = ChatViewModel.FormatMcpServerStatus(new McpServerStatusInfo { Name = "docs", AuthStatus = "oAuth", ToolNames = ["a", "b"] });

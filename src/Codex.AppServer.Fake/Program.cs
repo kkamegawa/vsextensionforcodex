@@ -447,7 +447,16 @@ while (await Console.In.ReadLineAsync().ConfigureAwait(false) is { } line)
         },
         "mcpServerStatus/list" when scenario == "interaction" => new
         {
-            data = new object[] { new { name = "docs", serverInfo = new { name = "docs" } } },
+            data = new object[]
+            {
+                new
+                {
+                    name = "docs",
+                    serverInfo = new { name = "docs" },
+                    authStatus = "oAuth",
+                    runtimeStatus = "authenticationRequired",
+                },
+            },
             nextCursor = (string?)null,
         },
         "fake/mcp/state" => new { startupAttempts = lazyMcpStartupAttempts },

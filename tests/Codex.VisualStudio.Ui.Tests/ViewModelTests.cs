@@ -2401,6 +2401,54 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_HydrationHandlesNewerMatchingSnapshotWithoutOverwritingChangedOperation()
+    {
+        foreach (bool operationChanged in new[] { false, true })
+        {
+            var bridge = new FakeWorkerBridge();
+            using var vm = new ChatViewModel(bridge, autoConnect: false);
+            await bridge.PublishStateAsync(ReadyOwnerStatus(1, "auth-owner-hydration-order"));
+            vm.SelectedThread = new ThreadSummary { Id = "thread-1" };
+            InteractionAuthStatus Snapshot(long revision, string operationId) => new()
+            {
+                SnapshotRevision = revision, IsLocal = true, IsSupported = true, McpEnvironmentIdentityEnabled = true,
+                McpServers =
+                [
+                    new McpServerAuthStatus
+                    {
+                        ServerName = "docs", DisplayServerName = "docs", ThreadId = "thread-1",
+                        OperationId = operationId, State = InteractionAuthState.LoginPending,
+                    },
+                ],
+            };
+            bridge.ReadGatewayOAuthHandler = (_, _) => Task.FromResult(Snapshot(10, "operation-a"));
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var inventory = new TaskCompletionSource<McpServerListResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // This test controls completion of the inventory RPC.
+            bridge.ListMcpServersHandler = (_, _) =>
+            {
+                started.TrySetResult();
+                return inventory.Task;
+            };
+            MethodInfo readStatus = typeof(ChatViewModel).GetMethod("ReadGatewayOAuthAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            Task read = (Task)readStatus.Invoke(vm, null)!;
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+#pragma warning restore VSTHRD003
+            await bridge.PublishInteractionAuthStatusAsync(Snapshot(20, operationChanged ? "operation-b" : "operation-a"));
+            inventory.TrySetResult(new McpServerListResult
+            {
+                Servers = [new McpServerStatusInfo { Name = "docs", HasRegistrationIdentity = true, EnvironmentId = "env-a" }],
+            });
+#pragma warning disable VSTHRD003 // This task is the private read invoked above.
+            await read.WaitAsync(TimeSpan.FromSeconds(2));
+#pragma warning restore VSTHRD003
+            McpServerAuthPresentationViewModel row = vm.InteractionAuthStatus!.McpServers.Single();
+            Assert.AreEqual(!operationChanged, row.HasRegistrationIdentity);
+            Assert.AreEqual(InteractionAuthState.LoginPending, row.State);
+        }
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_ReadGatewayOAuth_PinsHydratedThreadAndPreservesPendingAction()
     {
         var bridge = new FakeWorkerBridge();
@@ -2470,7 +2518,10 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("thread-original", row.ThreadId);
         Assert.AreEqual("environment-original", row.EnvironmentId);
         Assert.AreEqual(InteractionAuthState.ReauthenticationRequired, row.State);
-        Assert.IsTrue(row.CanOpenAuthorization, "Hydration through the ViewModel must preserve the pending authorization action.");
+        Assert.IsFalse(row.CanOpenAuthorization, "Actions for another conversation stay disabled.");
+        Assert.IsFalse(row.LoginCommand.CanExecute);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-original" };
+        Assert.IsTrue(row.CanOpenAuthorization, "Returning to the conversation restores its authorization action.");
         await RunCommandAsync(row.LoginCommand);
         Assert.IsNotNull(loginRequest);
         Assert.AreEqual("thread-original", loginRequest!.ThreadId, "Changing SelectedThread while hydration is pending must not retarget the action.");
@@ -2608,7 +2659,13 @@ public sealed partial class ViewModelTests
         McpServerAuthPresentationViewModel[] rows = vm.InteractionAuthStatus!.McpServers.ToArray();
         McpServerAuthPresentationViewModel threadA = rows.Single(row => row.ThreadId == "thread-a" && row.HasRegistrationIdentity);
         McpServerAuthPresentationViewModel threadB = rows.Single(row => row.ThreadId == "thread-b" && row.HasRegistrationIdentity);
+        Assert.IsFalse(threadA.CanOpenAuthorization);
+        Assert.IsFalse(threadB.CanOpenAuthorization);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-a" };
         Assert.IsTrue(threadA.CanOpenAuthorization);
+        Assert.IsFalse(threadB.CanOpenAuthorization);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-b" };
+        Assert.IsFalse(threadA.CanOpenAuthorization);
         Assert.IsTrue(threadB.CanOpenAuthorization);
         Assert.AreEqual(InteractionAuthState.LoginPending, threadA.State);
         Assert.AreEqual(InteractionAuthState.LoginPending, threadB.State);
@@ -2651,8 +2708,11 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("thread-b", rows.Single(row => row.ThreadId == "thread-b").ThreadId);
         Assert.IsTrue(rows.All(row => row.State == InteractionAuthState.ReauthenticationRequired),
             "A threadless legacy update is not applied to a row from an unknown thread.");
-        Assert.IsTrue(rows.All(row => !row.IsRegistrationAmbiguous && row.CanStartLogin),
-            "Legacy routing has no environment identity ambiguity state and must not permanently disable sign-in.");
+        Assert.IsTrue(rows.All(row => !row.IsRegistrationAmbiguous && !row.CanStartLogin),
+            "Legacy rows remain unambiguous while their conversations are not selected.");
+        vm.SelectedThread = new ThreadSummary { Id = "thread-a" };
+        Assert.IsTrue(rows.Single(row => row.ThreadId == "thread-a").CanStartLogin);
+        Assert.IsFalse(rows.Single(row => row.ThreadId == "thread-b").CanStartLogin);
     }
 
     [TestMethod]
@@ -2718,6 +2778,49 @@ public sealed partial class ViewModelTests
             "SetInteractionAuthStatus notification updates must keep an identity-less same-name row ambiguous.");
         Assert.IsFalse(rows[0].LoginCommand.CanExecute,
             "A Worker status notification without a registration identity cannot enable a name-only action.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_IgnoresStaleAuthSnapshotsWithoutDroppingNewMcpRows()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "auth-owner-snapshot-order"));
+        await bridge.PublishInteractionAuthStatusAsync(new InteractionAuthStatus
+        {
+            SnapshotRevision = 10, IsLocal = true, IsSupported = true,
+            State = InteractionAuthState.ReauthenticationRequired,
+        });
+        bridge.LoginGatewayOAuthHandler = (_, _) => Task.FromResult(new InteractionAuthStatus
+        {
+            SnapshotRevision = 30, IsLocal = true, IsSupported = true,
+            State = InteractionAuthState.LoginPending,
+        });
+        await RunCommandAsync(vm.LoginGatewayOAuthCommand);
+
+        await bridge.PublishInteractionAuthStatusAsync(new InteractionAuthStatus
+        {
+            SnapshotRevision = 25, IsLocal = true, IsSupported = true,
+            State = InteractionAuthState.Failed,
+            McpServers =
+            [
+                new McpServerAuthStatus
+                {
+                    ServerName = "docs", DisplayServerName = "docs", HasRegistrationIdentity = true,
+                    EnvironmentId = "env-a", State = InteractionAuthState.Authenticated,
+                },
+            ],
+        });
+        Assert.AreEqual(InteractionAuthState.LoginPending, vm.InteractionAuthStatus!.State);
+        Assert.AreEqual(InteractionAuthState.Authenticated, vm.InteractionAuthStatus.McpServers.Single().State);
+
+        await bridge.PublishInteractionAuthStatusAsync(new InteractionAuthStatus
+        {
+            SnapshotRevision = 20, IsLocal = true, IsSupported = true,
+            State = InteractionAuthState.Failed,
+        });
+        Assert.AreEqual(InteractionAuthState.LoginPending, vm.InteractionAuthStatus.State);
+        Assert.AreEqual(InteractionAuthState.Authenticated, vm.InteractionAuthStatus.McpServers.Single().State);
     }
 
     [TestMethod]
@@ -2833,7 +2936,7 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(resolved.ServerName.Contains("private-env-a", StringComparison.Ordinal));
         Assert.IsTrue(resolved.ServerName.Contains("[REDACTED]", StringComparison.Ordinal));
         Assert.IsFalse(resolved.IsRegistrationAmbiguous, "Hydration of a same-name unresolved row must not disable an already-resolved environment row.");
-        Assert.IsTrue(resolved.LoginCommand.CanExecute);
+        Assert.IsTrue(resolved.LoginCommand.CanExecute, "The selected conversation's resolved registration remains actionable.");
         Assert.IsTrue(unresolved.IsRegistrationAmbiguous);
         Assert.IsFalse(unresolved.LoginCommand.CanExecute);
         Assert.IsFalse(rows.SelectMany(row => new[] { row.ServerName, row.StatusText, row.OriginDisplay })
@@ -2900,6 +3003,8 @@ public sealed partial class ViewModelTests
         await login.WaitAsync(TimeSpan.FromSeconds(2));
 #pragma warning restore VSTHRD003
 
+        Assert.IsFalse(original.CanOpenAuthorization, "The original conversation is no longer selected.");
+        vm.SelectedThread = new ThreadSummary { Id = "thread-original" };
         Assert.IsTrue(original.CanOpenAuthorization);
         await RunCommandAsync(original.OpenAuthorizationCommand);
         Assert.AreEqual("legacy-action", openedActionId, "The login result must pass the action ID installed by the VM to the worker bridge.");

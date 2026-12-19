@@ -829,18 +829,21 @@ public sealed class InteractionAuthStatusPresentationViewModel : ObservableObjec
     private readonly Func<McpServerAuthStatus, Task> startMcpLogin;
     private readonly Func<string, Task> dismissMcpLogin;
     private readonly Func<string, Task> openAuthorization;
+    private readonly Func<string?, bool> canActForThread;
 
     public InteractionAuthStatusPresentationViewModel(
         InteractionAuthStatus status,
         SafeMarkdownService markdown,
         Func<McpServerAuthStatus, Task> startMcpLogin,
         Func<string, Task> dismissMcpLogin,
-        Func<string, Task> openAuthorization)
+        Func<string, Task> openAuthorization,
+        Func<string?, bool>? canActForThread = null)
     {
         this.markdown = markdown;
         this.startMcpLogin = startMcpLogin;
         this.dismissMcpLogin = dismissMcpLogin;
         this.openAuthorization = openAuthorization;
+        this.canActForThread = canActForThread ?? (_ => true);
         IsLocal = status.IsLocal;
         IsSupported = status.IsSupported;
         State = status.State;
@@ -888,6 +891,72 @@ public sealed class InteractionAuthStatusPresentationViewModel : ObservableObjec
         }
     }
 
+    internal void ShowMcpLoginChoices(IReadOnlyList<McpServerAuthStatus> choices)
+    {
+        foreach (McpServerAuthStatus choice in choices)
+        {
+            McpServerAuthPresentationViewModel? existing = McpServers.FirstOrDefault(item => item.MatchesServer(choice));
+            if (existing is null)
+            {
+                var row = new McpServerAuthPresentationViewModel(
+                    choice, markdown, startMcpLogin, dismissMcpLogin, openAuthorization, canActForThread);
+                row.MarkLoginChoice();
+                row.PropertyChanged += OnMcpServerPropertyChanged;
+                McpServers.Add(row);
+            }
+            else if (!existing.HasLiveLoginOperation && !existing.CanOpenAuthorization
+                && existing.State != InteractionAuthState.LoginPending)
+            {
+                existing.Update(choice, markdown);
+                existing.MarkLoginChoice();
+            }
+        }
+
+        foreach (IGrouping<string, McpServerAuthPresentationViewModel> group in McpServers
+            .GroupBy(row => row.SafeDisplayServerName, StringComparer.Ordinal))
+        {
+            McpServerAuthPresentationViewModel[] rows = group.ToArray();
+            var threads = rows.Select(row => row.ThreadId).Distinct(StringComparer.Ordinal).ToList();
+            for (int index = 0; index < rows.Length; index++)
+            {
+                McpServerAuthPresentationViewModel row = rows[index];
+                string thread = threads.Count > 1 ? $"Conversation {threads.IndexOf(row.ThreadId) + 1}" : string.Empty;
+                string environment = rows.Length > threads.Count
+                    ? row.HasRegistrationIdentity
+                        ? string.IsNullOrWhiteSpace(row.DisplayEnvironmentId) ? "Thread-wide" : $"Environment {row.DisplayEnvironmentId}"
+                        : "Unknown registration scope"
+                    : string.Empty;
+                string context = rows.Length > 1
+                    ? string.Join(" · ", new[] { thread, environment, $"Registration {index + 1}" }.Where(value => value.Length > 0))
+                    : string.Empty;
+                row.SetRegistrationContext(context);
+            }
+        }
+
+        RefreshPendingMcpAuthAction();
+    }
+
+    internal void InvalidateMcpLoginChoices(string? currentThreadId)
+    {
+        foreach (McpServerAuthPresentationViewModel row in McpServers
+            .Where(row => row.IsLoginChoice && !string.Equals(row.ThreadId, currentThreadId, StringComparison.Ordinal))
+            .ToArray())
+        {
+            row.SetRegistrationAmbiguous(true);
+            RemoveMcpServer(row);
+        }
+
+        NotifyMcpThreadChanged();
+    }
+
+    internal void NotifyMcpThreadChanged()
+    {
+        foreach (McpServerAuthPresentationViewModel row in McpServers)
+        {
+            row.NotifyThreadChanged();
+        }
+    }
+
     public void Update(InteractionAuthStatus status)
     {
         IsLocal = status.IsLocal;
@@ -920,6 +989,7 @@ public sealed class InteractionAuthStatusPresentationViewModel : ObservableObjec
                     retainedForMissingThread.Add(existing);
                     updateStatus = new McpServerAuthStatus
                     {
+                        OperationId = server.OperationId,
                         ServerName = server.ServerName,
                         DisplayServerName = server.DisplayServerName,
                         HasRegistrationIdentity = existing.HasRegistrationIdentity,
@@ -988,7 +1058,8 @@ public sealed class InteractionAuthStatusPresentationViewModel : ObservableObjec
                     server.IsRegistrationAmbiguous = true;
                 }
 
-                var added = new McpServerAuthPresentationViewModel(server, markdown, startMcpLogin, dismissMcpLogin, openAuthorization);
+                var added = new McpServerAuthPresentationViewModel(
+                    server, markdown, startMcpLogin, dismissMcpLogin, openAuthorization, canActForThread);
                 added.PropertyChanged += OnMcpServerPropertyChanged;
                 McpServers.Add(added);
             }
@@ -1065,32 +1136,39 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
     private readonly Func<McpServerAuthStatus, Task> startMcpLogin;
     private readonly Func<string, Task> dismissMcpLogin;
     private readonly Func<string, Task> openAuthorization;
+    private readonly Func<string?, bool> canActForThread;
     private string? operationId;
     private string? authorizationActionId;
     private InteractionAuthState state;
     private string displayServerName = string.Empty;
     private string statusText = string.Empty;
     private string originDisplay = string.Empty;
+    private string registrationContext = string.Empty;
     private bool registrationAmbiguous;
+    private long statusRevision;
 
     public McpServerAuthPresentationViewModel(
         McpServerAuthStatus status,
         SafeMarkdownService markdown,
         Func<McpServerAuthStatus, Task> startMcpLogin,
         Func<string, Task> dismissMcpLogin,
-        Func<string, Task> openAuthorization)
+        Func<string, Task> openAuthorization,
+        Func<string?, bool>? canActForThread = null)
     {
         this.startMcpLogin = startMcpLogin;
         this.dismissMcpLogin = dismissMcpLogin;
         this.openAuthorization = openAuthorization;
+        this.canActForThread = canActForThread ?? (_ => true);
         serverName = status.ServerName;
         safeDisplayServerName = markdown.ToSafeText(status.DisplayServerName.Length == 0 ? status.ServerName : status.DisplayServerName).Trim();
         UpdateRegistrationIdentity(status.HasRegistrationIdentity, status.EnvironmentId, status.DisplayEnvironmentId, status.ThreadId, markdown);
         registrationAmbiguous = status.IsRegistrationAmbiguous;
         state = status.State;
+        operationId = string.IsNullOrWhiteSpace(status.OperationId) ? null : status.OperationId;
         statusText = markdown.ToSafeText(status.Message ?? status.State.ToString()).Trim();
         originDisplay = markdown.ToSafeText(status.OriginDisplay ?? string.Empty).Trim();
-        authorizationActionId = status.OpenAuthorizationActionId;
+        authorizationActionId = operationId is not null || status.State is not (InteractionAuthState.Authenticated or InteractionAuthState.Failed
+            or InteractionAuthState.Unavailable) ? status.OpenAuthorizationActionId : null;
         LoginCommand = new AsyncCommand(() => this.startMcpLogin(CreateLoginRequestSnapshot()), () => CanStartLogin);
         DismissCommand = new AsyncCommand(DismissAsync, () => CanDismiss);
         OpenAuthorizationCommand = new AsyncCommand(OpenAuthorizationAsync, () => CanOpenAuthorization);
@@ -1100,6 +1178,16 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
     public string ServerName { get => displayServerName; private set => SetProperty(ref displayServerName, value); }
 
     internal string RawServerName => serverName;
+
+    internal string SafeDisplayServerName => safeDisplayServerName;
+
+    internal long StatusRevision => statusRevision;
+
+    internal bool HasLiveLoginOperation => operationId is not null;
+
+    internal bool IsLoginChoice { get; private set; }
+
+    internal void MarkLoginChoice() => IsLoginChoice = true;
 
     [DataMember]
     public bool HasRegistrationIdentity { get; private set; }
@@ -1120,14 +1208,33 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
     public string OriginDisplay { get => originDisplay; private set => SetProperty(ref originDisplay, value); }
 
     [DataMember]
-    public bool CanStartLogin => !registrationAmbiguous
+    public string RegistrationContext { get => registrationContext; private set => SetProperty(ref registrationContext, value); }
+
+    internal void SetRegistrationContext(string value)
+    {
+        RegistrationContext = value;
+        ServerName = safeDisplayServerName;
+    }
+
+    [DataMember]
+    public bool CanStartLogin => canActForThread(ThreadId) && !registrationAmbiguous && operationId is null
         && (State is InteractionAuthState.ReauthenticationRequired or InteractionAuthState.Unavailable or InteractionAuthState.Failed);
 
     [DataMember]
-    public bool CanDismiss => operationId is not null;
+    public bool CanDismiss => canActForThread(ThreadId) && operationId is not null;
 
     [DataMember]
-    public bool CanOpenAuthorization => authorizationActionId is not null;
+    public bool CanOpenAuthorization => canActForThread(ThreadId) && authorizationActionId is not null;
+
+    internal void NotifyThreadChanged()
+    {
+        OnPropertyChanged(nameof(CanStartLogin));
+        OnPropertyChanged(nameof(CanDismiss));
+        OnPropertyChanged(nameof(CanOpenAuthorization));
+        LoginCommand.RaiseCanExecuteChanged();
+        DismissCommand.RaiseCanExecuteChanged();
+        OpenAuthorizationCommand.RaiseCanExecuteChanged();
+    }
 
     [DataMember]
     public bool IsRegistrationAmbiguous => registrationAmbiguous;
@@ -1137,6 +1244,7 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
     private McpServerAuthStatus CreateLoginRequestSnapshot()
         => new()
         {
+            OperationId = operationId,
             ServerName = serverName,
             DisplayServerName = safeDisplayServerName,
             IsRegistrationAmbiguous = registrationAmbiguous,
@@ -1161,6 +1269,8 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
 
     public void Update(McpOAuthLoginStatus status, SafeMarkdownService markdown)
     {
+        statusRevision++;
+        IsLoginChoice = false;
         operationId = status.State == InteractionAuthState.LoginPending ? status.OperationId : null;
         serverName = status.ServerName;
         safeDisplayServerName = markdown.ToSafeText(status.DisplayServerName.Length == 0 ? status.ServerName : status.DisplayServerName).Trim();
@@ -1168,7 +1278,8 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
         State = status.State;
         StatusText = markdown.ToSafeText(status.Message ?? status.State.ToString()).Trim();
         OriginDisplay = markdown.ToSafeText(status.OriginDisplay ?? string.Empty).Trim();
-        authorizationActionId = status.OpenAuthorizationActionId;
+        authorizationActionId = status.State is not (InteractionAuthState.Authenticated or InteractionAuthState.Failed
+            or InteractionAuthState.Unavailable) ? status.OpenAuthorizationActionId : null;
         OnPropertyChanged(nameof(CanDismiss));
         OnPropertyChanged(nameof(CanOpenAuthorization));
         OnPropertyChanged(nameof(CanStartLogin));
@@ -1182,7 +1293,17 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
 
     internal void Update(McpServerAuthStatus status, SafeMarkdownService markdown, string? expectedThreadId)
     {
-        if (status.State != InteractionAuthState.LoginPending)
+        statusRevision++;
+        IsLoginChoice = false;
+        if (!string.IsNullOrWhiteSpace(status.OperationId))
+        {
+            operationId = status.OperationId;
+        }
+        else if (status.State != InteractionAuthState.LoginPending)
+        {
+            operationId = null;
+        }
+        else if (expectedThreadId is null)
         {
             operationId = null;
         }
@@ -1193,13 +1314,30 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
         State = status.State;
         StatusText = markdown.ToSafeText(status.Message ?? status.State.ToString()).Trim();
         OriginDisplay = markdown.ToSafeText(status.OriginDisplay ?? string.Empty).Trim();
-        authorizationActionId = status.OpenAuthorizationActionId;
+        authorizationActionId = operationId is not null || status.State is not (InteractionAuthState.Authenticated or InteractionAuthState.Failed
+            or InteractionAuthState.Unavailable) ? status.OpenAuthorizationActionId : null;
         OnPropertyChanged(nameof(CanDismiss));
         OnPropertyChanged(nameof(CanOpenAuthorization));
         OnPropertyChanged(nameof(CanStartLogin));
         LoginCommand.RaiseCanExecuteChanged();
         DismissCommand.RaiseCanExecuteChanged();
         OpenAuthorizationCommand.RaiseCanExecuteChanged();
+    }
+
+    internal void MergeMatchingLoginOperation(McpOAuthLoginStatus status)
+    {
+        // A newer notification may already have completed or replaced this operation.
+        if (State != InteractionAuthState.LoginPending || status.State != InteractionAuthState.LoginPending
+            || !string.IsNullOrWhiteSpace(operationId)
+            || string.IsNullOrWhiteSpace(authorizationActionId)
+            || !string.Equals(authorizationActionId, status.OpenAuthorizationActionId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        operationId = status.OperationId;
+        OnPropertyChanged(nameof(CanDismiss));
+        DismissCommand.RaiseCanExecuteChanged();
     }
 
     public bool MatchesServer(string value)
@@ -1225,11 +1363,14 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
         => string.Equals(serverName, value.ServerName, StringComparison.Ordinal)
             && (value.ThreadId is null || string.Equals(ThreadId, value.ThreadId, StringComparison.Ordinal));
 
-    internal bool MatchesServerForHydration(string expectedServerName, string? expectedThreadId)
+    internal bool MatchesServerForHydration(McpServerAuthStatus status)
         => !HasRegistrationIdentity
-            && string.Equals(serverName, expectedServerName, StringComparison.Ordinal)
-            && (string.Equals(ThreadId, expectedThreadId, StringComparison.Ordinal)
-                || (ThreadId is null && expectedThreadId is not null));
+            && string.Equals(serverName, status.ServerName, StringComparison.Ordinal)
+            && (string.Equals(ThreadId, status.ThreadId, StringComparison.Ordinal)
+                || (ThreadId is null && status.ThreadId is not null))
+            && State == status.State
+            && string.Equals(operationId, status.OperationId, StringComparison.Ordinal)
+            && string.Equals(authorizationActionId, status.OpenAuthorizationActionId, StringComparison.Ordinal);
 
     internal void ApplyHydratedRegistrationIdentity(McpServerAuthStatus status, SafeMarkdownService markdown)
     {
@@ -1323,20 +1464,25 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
 
     private async Task DismissAsync()
     {
-        if (operationId is not { Length: > 0 } id)
+        if (!CanDismiss || operationId is not { Length: > 0 } id)
         {
             return;
         }
 
-        await dismissMcpLogin(id).ConfigureAwait(false);
+        await dismissMcpLogin(id);
         if (string.Equals(operationId, id, StringComparison.Ordinal))
         {
             operationId = null;
+            authorizationActionId = null;
             OnPropertyChanged(nameof(CanDismiss));
+            OnPropertyChanged(nameof(CanOpenAuthorization));
+            OnPropertyChanged(nameof(CanStartLogin));
             DismissCommand.RaiseCanExecuteChanged();
+            OpenAuthorizationCommand.RaiseCanExecuteChanged();
+            LoginCommand.RaiseCanExecuteChanged();
         }
     }
 
     private Task OpenAuthorizationAsync()
-        => authorizationActionId is { Length: > 0 } id ? openAuthorization(id) : Task.CompletedTask;
+        => CanOpenAuthorization && authorizationActionId is { Length: > 0 } id ? openAuthorization(id) : Task.CompletedTask;
 }
