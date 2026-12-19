@@ -8057,14 +8057,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string resources = $"{server.ResourceCount} resources, {server.ResourceTemplateCount} templates";
         string startupDuration = FormatMcpStartupDuration(server.StartupDurationMs);
         string measuredStartup = startupDuration.Length > 0 ? $"; startup {startupDuration}" : string.Empty;
-        if (!server.HasRuntimeDetails)
-        {
-            return $"- {name}: {server.AuthStatus}; {server.ToolNames.Count} tools, {resources}{measuredStartup}";
-        }
-
-        string authentication = server.RuntimeStatus == McpRuntimeStatus.AuthenticationRequired
-            ? "sign-in required"
-            : string.IsNullOrWhiteSpace(server.AuthStatus) ? "unknown" : server.AuthStatus;
         string runtime = server.RuntimeStatus switch
         {
             McpRuntimeStatus.NotStarted => "not started",
@@ -8076,6 +8068,21 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             McpRuntimeStatus.Disabled => "disabled",
             _ => "unknown",
         };
+        if (!server.HasRuntimeDetails)
+        {
+            if (string.IsNullOrWhiteSpace(server.AuthStatus))
+            {
+                return server.IsRuntimeStatusConfirmed
+                    ? $"- {name}: runtime {runtime}."
+                    : $"- {name}: status unknown. Refresh to confirm.";
+            }
+
+            return $"- {name}: {server.AuthStatus}; {server.ToolNames.Count} tools, {resources}{measuredStartup}";
+        }
+
+        string authentication = server.RuntimeStatus == McpRuntimeStatus.AuthenticationRequired
+            ? "sign-in required"
+            : string.IsNullOrWhiteSpace(server.AuthStatus) ? "unknown" : server.AuthStatus;
         string tools = server.ToolsError is { Length: > 0 } toolsError
             ? $"tool discovery failed: {toolsError}"
             : server.ToolCount == 1 ? "1 tool" : $"{server.ToolCount} tools";
