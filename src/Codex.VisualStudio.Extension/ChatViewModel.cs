@@ -81,6 +81,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly ReentrantSemaphore profileOperationGate = ExtensionConcurrency.CreateSemaphore();
     private readonly ConnectionHealthPresentationViewModel connectionHealth;
     private RemoteProfileViewModel? observedHealthProfile;
+    private readonly Lock interactionPresentationGate = new();
     private readonly Dictionary<string, InteractionCardViewModel> interactionCards = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ThreadHistoryRowViewModel> threadRowsById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> threadReadStateSequences = new(StringComparer.Ordinal);
@@ -2085,12 +2086,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasPendingSkill));
         ClearDailyUseOwnerState();
 
-        foreach (InteractionCardViewModel card in PendingInteractions)
+        lock (interactionPresentationGate)
         {
-            card.MarkResolved();
-        }
+            foreach (InteractionCardViewModel card in PendingInteractions.ToArray())
+            {
+                card.MarkResolved();
+            }
 
-        PendingInteractions.Clear();
+            interactionCards.Clear();
+            PendingInteractions.Clear();
+        }
         InteractionAuthStatus = null;
         IsInteractionAuthStatusExpanded = false;
         OnPropertyChanged(nameof(HasInteractionAuthStatus));
@@ -2987,6 +2992,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         recoveryCancellation?.Dispose();
         recoveryCancellation = null;
         UnsubscribeBridge(bridge);
+        lock (interactionPresentationGate)
+        {
+            foreach (InteractionCardViewModel card in PendingInteractions.ToArray())
+            {
+                card.MarkResolved();
+            }
+        }
+
         lifetime.Cancel();
         CancelFileSuggestionRefresh();
         slashCommandCoordinator.CancelAll();
@@ -10055,40 +10068,52 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void AddPendingInteraction(InteractionCardViewModel card)
     {
-        if (interactionCards.TryGetValue(card.RequestId, out InteractionCardViewModel? previous))
+        lock (interactionPresentationGate)
         {
-            previous.MarkResolved();
-            PendingInteractions.Remove(previous);
-        }
+            if (Volatile.Read(ref disposed) != 0)
+            {
+                card.MarkResolved();
+                return;
+            }
 
-        interactionCards[card.RequestId] = card;
-        var key = card.Approval?.GroupKey;
-        InteractionCardViewModel? last = key is null ? null
-            : PendingInteractions.LastOrDefault(item => item.Approval?.GroupKey == key);
-        if (last is null)
-        {
-            PendingInteractions.Add(card);
-        }
-        else
-        {
-            PendingInteractions.Insert(PendingInteractions.IndexOf(last) + 1, card);
-        }
+            if (interactionCards.TryGetValue(card.RequestId, out InteractionCardViewModel? previous))
+            {
+                previous.MarkResolved();
+                PendingInteractions.Remove(previous);
+            }
 
-        RefreshApprovalGroups();
+            interactionCards[card.RequestId] = card;
+            var key = card.Approval?.GroupKey;
+            InteractionCardViewModel? last = key is null ? null
+                : PendingInteractions.LastOrDefault(item => item.Approval?.GroupKey == key);
+            if (last is null)
+            {
+                PendingInteractions.Add(card);
+            }
+            else
+            {
+                PendingInteractions.Insert(PendingInteractions.IndexOf(last) + 1, card);
+            }
+
+            RefreshApprovalGroups();
+        }
     }
 
     private void SelectApprovalGroupCard(InteractionCardViewModel selected)
     {
-        var key = selected.Approval?.GroupKey;
-        if (key is null || !PendingInteractions.Contains(selected))
+        lock (interactionPresentationGate)
         {
-            return;
-        }
+            var key = selected.Approval?.GroupKey;
+            if (key is null || !PendingInteractions.Contains(selected))
+            {
+                return;
+            }
 
-        var group = PendingInteractions.Where(card => card.Approval?.GroupKey == key).ToArray();
-        for (int i = 0; i < group.Length; i++)
-        {
-            group[i].SetGroupPresentation(i + 1, group.Length, ReferenceEquals(group[i], selected));
+            var group = PendingInteractions.Where(card => card.Approval?.GroupKey == key).ToArray();
+            for (int i = 0; i < group.Length; i++)
+            {
+                group[i].SetGroupPresentation(i + 1, group.Length, ReferenceEquals(group[i], selected));
+            }
         }
     }
 
@@ -10109,16 +10134,19 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void RemovePendingInteraction(string requestId, string kind)
     {
-        if (!interactionCards.TryGetValue(requestId, out InteractionCardViewModel? card)
-            || !string.Equals(card.Kind, kind, StringComparison.Ordinal))
+        lock (interactionPresentationGate)
         {
-            return;
-        }
+            if (!interactionCards.TryGetValue(requestId, out InteractionCardViewModel? card)
+                || !string.Equals(card.Kind, kind, StringComparison.Ordinal))
+            {
+                return;
+            }
 
-        card.MarkResolved();
-        interactionCards.Remove(requestId);
-        PendingInteractions.Remove(card);
-        RefreshApprovalGroups();
+            card.MarkResolved();
+            interactionCards.Remove(requestId);
+            PendingInteractions.Remove(card);
+            RefreshApprovalGroups();
+        }
     }
 
     private void NotifyPendingInteractionProperties()
@@ -11160,11 +11188,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void RemovePlanImplementationOffers()
     {
-        foreach (string requestId in interactionCards.Keys
-            .Where(static id => id.StartsWith(ImplementPlanRequestPrefix, StringComparison.Ordinal))
-            .ToArray())
+        lock (interactionPresentationGate)
         {
-            RemoveUserInput(requestId);
+            foreach (string requestId in interactionCards.Keys
+                .Where(static id => id.StartsWith(ImplementPlanRequestPrefix, StringComparison.Ordinal))
+                .ToArray())
+            {
+                RemoveUserInput(requestId);
+            }
         }
     }
 

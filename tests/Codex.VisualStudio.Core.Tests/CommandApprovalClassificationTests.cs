@@ -41,6 +41,18 @@ public sealed class CommandApprovalClassificationTests
     }
 
     [TestMethod]
+    [DataRow("null")]
+    [DataRow("[]")]
+    [DataRow("\"invalid\"")]
+    public void Refusal_WithNonObjectParametersReturnsInvalidParams(string json)
+    {
+        using JsonDocument document = JsonDocument.Parse(json);
+        JsonRpcRemoteException error = Assert.ThrowsExactly<JsonRpcRemoteException>(
+            () => CommandApprovalClassification.Refusal(document.RootElement));
+        Assert.AreEqual(-32602, error.Code);
+    }
+
+    [TestMethod]
     public void Refusal_WithoutAnAllowedDecisionFails()
     {
         using JsonDocument document = JsonDocument.Parse("""{"availableDecisions":["acceptForSession"]}""");
