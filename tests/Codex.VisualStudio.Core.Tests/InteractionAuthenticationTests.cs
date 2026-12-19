@@ -285,43 +285,44 @@ public sealed class InteractionAuthenticationTests
     }
 
     [TestMethod]
-    public async Task McpEnvironmentIdentity_RequiresVersionAndExperimentalCapability()
+    public async Task McpEnvironmentIdentity_StableTier171DoesNotRequireExperimentalApi()
     {
-        var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "ignored" });
+        var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "env-a" });
         await using var service = CreateService();
         await service.InitializeAsync(connection, Options(experimentalApi: false), CancellationToken.None);
         McpServerListResult result = await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None);
-        Assert.IsFalse(result.Servers.Single().HasRegistrationIdentity);
-        await service.StartMcpOAuthLoginAsync(new StartMcpOAuthLoginRequest { ServerName = "docs" }, CancellationToken.None);
+        Assert.IsTrue(result.Servers.Single().HasRegistrationIdentity);
+        Assert.AreEqual("env-a", result.Servers.Single().EnvironmentId);
+        await service.StartMcpOAuthLoginAsync(
+            new StartMcpOAuthLoginRequest { ServerName = "docs", ThreadId = "thread-a" }, CancellationToken.None);
         JsonElement parameters = JsonSerializer.SerializeToElement(connection.Requests.Single(request => request.Method == "mcpServer/oauth/login").Parameters);
-        Assert.IsFalse(parameters.TryGetProperty("environmentId", out _));
+        Assert.AreEqual("env-a", parameters.GetProperty("environmentId").GetString());
     }
 
     [TestMethod]
-    public async Task McpEnvironmentIdentity_Tier171WithoutExperimentalCapabilityUsesUnprimedLegacyLiteralRoute()
+    public async Task McpEnvironmentIdentity_Tier171WithoutExperimentalCapabilityPrimesRegistration()
     {
-        var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "ignored" });
+        var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "env-a" });
         await using var service = CreateService();
         await service.InitializeAsync(connection, Options(experimentalApi: false), CancellationToken.None);
 
-        await service.StartMcpOAuthLoginAsync(new StartMcpOAuthLoginRequest { ServerName = "docs" }, CancellationToken.None);
+        await service.StartMcpOAuthLoginAsync(
+            new StartMcpOAuthLoginRequest { ServerName = "docs", ThreadId = "thread-a" }, CancellationToken.None);
 
         JsonElement parameters = JsonSerializer.SerializeToElement(connection.Requests.Single(request => request.Method == "mcpServer/oauth/login").Parameters);
-        Assert.AreEqual("docs", parameters.GetProperty("name").GetString(),
-            "With the negotiated capability disabled, Tier 171 uses the existing literal-name route even without inventory priming.");
-        Assert.IsFalse(parameters.TryGetProperty("environmentId", out _));
-        Assert.IsFalse(connection.Requests.Any(request => request.Method == "mcpServerStatus/list"),
-            "Capability-off legacy routing must not issue the 0.171 environment inventory RPC.");
+        Assert.AreEqual("docs", parameters.GetProperty("name").GetString());
+        Assert.AreEqual("env-a", parameters.GetProperty("environmentId").GetString());
+        Assert.IsTrue(connection.Requests.Any(request => request.Method == "mcpServerStatus/list"));
     }
 
     [TestMethod]
-    public async Task McpServerInventory_ExposesRoutingIdentityOnlyForNegotiatedTier171()
+    public async Task McpServerInventory_ExposesRoutingIdentityForStableTier171()
     {
         foreach ((string version, bool experimentalApi, bool identityEnabled) in new[]
         {
             ("0.170.0", true, false),
             ("0.170.2", true, false),
-            ("0.171.0", false, false),
+            ("0.171.0", false, true),
             ("0.171.0", true, true),
         })
         {
@@ -336,7 +337,7 @@ public sealed class InteractionAuthenticationTests
 
             McpServerStatusInfo server = (await service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None)).Servers.Single();
 
-            Assert.AreEqual(identityEnabled ? "docs-private" : "[REDACTED]", server.Name, $"Routing identity follows the negotiated capability for CLI {version}.");
+            Assert.AreEqual(identityEnabled ? "docs-private" : "[REDACTED]", server.Name, $"Routing identity follows the stable version for CLI {version}.");
             Assert.AreEqual(identityEnabled, server.HasRegistrationIdentity);
             Assert.AreEqual(identityEnabled ? "environment-private" : null, server.EnvironmentId);
             Assert.AreEqual("[REDACTED]", server.DisplayName);
@@ -374,7 +375,7 @@ public sealed class InteractionAuthenticationTests
         {
             ("0.170.0", true, false),
             ("0.170.2", true, false),
-            ("0.171.0", false, false),
+            ("0.171.0", false, true),
             ("0.171.0", true, true),
         })
         {
@@ -886,7 +887,7 @@ public sealed class InteractionAuthenticationTests
     {
         foreach ((string version, bool allowsLegacyLiteral) in new[]
         {
-            ("0.170.0", true), ("0.170.2", true), ("0.171.0", true),
+            ("0.170.0", true), ("0.170.2", true), ("0.171.0", false),
         })
         {
             var connection = new RecordingConnection

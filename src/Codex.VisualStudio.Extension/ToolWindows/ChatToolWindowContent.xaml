@@ -3121,8 +3121,8 @@
                        AutomationProperties.LiveSetting="Assertive" />
           </StackPanel>
 
-          <Border Grid.Row="4"
-                  Margin="6,2,6,6"
+          <StackPanel Grid.Row="4">
+          <Border Margin="6,2,6,6"
                   Padding="10,8"
                   CornerRadius="4"
                   BorderThickness="1"
@@ -3151,6 +3151,27 @@
                          AutomationProperties.LiveSetting="Assertive" />
             </DockPanel>
           </Border>
+
+          <Border Margin="6,2,6,6" Padding="10,8" CornerRadius="4" BorderThickness="1"
+                  Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
+                  BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
+                  Visibility="{Binding HasPermissionRecoveryHold, Converter={StaticResource BoolToVis}}"
+                  AutomationProperties.Name="Review effective permissions">
+            <StackPanel>
+              <TextBlock Text="{Binding PermissionRecoveryText}" TextWrapping="Wrap"
+                         Foreground="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowTextBrushKey}}"
+                         AutomationProperties.LiveSetting="Assertive" />
+              <WrapPanel Margin="0,6,0,0">
+                <Button Content="Use reported permissions" Command="{Binding UseReportedPermissionsCommand}"
+                        Style="{StaticResource SmallRoundButtonStyle}" />
+                <Button Margin="6,0,0,0" Content="Refresh permissions" Command="{Binding RefreshPermissionRecoveryCommand}"
+                        Style="{StaticResource SmallRoundButtonStyle}" />
+                <Button Margin="6,0,0,0" Content="Discard held commands" Command="{Binding DiscardPermissionRecoveryCommand}"
+                        Style="{StaticResource SmallRoundButtonStyle}" />
+              </WrapPanel>
+            </StackPanel>
+          </Border>
+          </StackPanel>
 
           <!-- Presets shared with the Codex CLI (tui.presets). Using a preset only fills the
                composer; replacing, deleting, and replacing a draft each need a confirmation. -->
