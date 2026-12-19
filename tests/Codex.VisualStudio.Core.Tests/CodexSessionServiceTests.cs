@@ -3070,7 +3070,7 @@ public sealed partial class CodexSessionServiceTests
                 "feedback/upload",
                 "account/rateLimits/read",
             },
-            connection.Requests.Select(item => item.Method).ToArray());
+            connection.Requests.Where(item => item.Method != "configRequirements/read").Select(item => item.Method).ToArray());
         JsonElement reviewParameters = ParametersFor(connection, "review/start");
         Assert.AreEqual("inline", reviewParameters.GetProperty("delivery").GetString());
         Assert.AreEqual("baseBranch", reviewParameters.GetProperty("target").GetProperty("type").GetString());
@@ -4338,7 +4338,7 @@ public sealed partial class CodexSessionServiceTests
         Assert.AreEqual(AccountState.SignedOut, result.State);
         CollectionAssert.AreEqual(
             new[] { "initialize", "account/gatewayOAuth/read", "account/logout" },
-            connection.Requests.Select(item => item.Method).ToArray());
+            connection.Requests.Where(item => item.Method != "configRequirements/read").Select(item => item.Method).ToArray());
         Assert.IsFalse(service.IsConnectionActive);
         Assert.IsTrue(service.InvalidatedByOwnerAction);
         Assert.AreEqual(AccountState.SignedOut, service.InvalidatedAccountState);
@@ -7052,7 +7052,7 @@ public sealed partial class CodexSessionServiceTests
 
         public Func<string, object?, CancellationToken, Task<JsonElement>>? AsyncHandler { get; set; }
 
-        public List<RecordedRequest> Requests { get; } = new();
+        public System.Collections.Concurrent.ConcurrentQueue<RecordedRequest> Requests { get; } = new();
 
         public List<RecordedNotification> Notifications { get; } = new();
 
@@ -7063,7 +7063,7 @@ public sealed partial class CodexSessionServiceTests
         public Task<JsonElement> SendRequestAsync(string method, object? parameters, TimeSpan timeout, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Requests.Add(new RecordedRequest(method, parameters, timeout));
+            Requests.Enqueue(new RecordedRequest(method, parameters, timeout));
             if (method == "account/gatewayOAuth/read")
             {
                 return GatewayOAuthReadHandler?.Invoke(parameters, cancellationToken)
@@ -7079,7 +7079,7 @@ public sealed partial class CodexSessionServiceTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             LastCorrelatedRequestId = requestId;
-            Requests.Add(new RecordedRequest(method, parameters, timeout));
+            Requests.Enqueue(new RecordedRequest(method, parameters, timeout));
             return ApplyUnconfiguredFixture(method, parameters,
                 AsyncHandler?.Invoke(method, parameters, cancellationToken)
                 ?? Task.FromResult(Handler(method, parameters)));

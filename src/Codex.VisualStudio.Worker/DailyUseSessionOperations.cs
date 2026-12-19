@@ -863,11 +863,7 @@ public sealed partial class CodexSessionService
     {
         try
         {
-            JsonElement response = await context.Connection.SendRequestAsync(
-                "configRequirements/read",
-                null,
-                TimeSpan.FromSeconds(10),
-                cancellationToken).ConfigureAwait(false);
+            JsonElement response = await context.Announcements.ReadRequirementsAsync(cancellationToken).ConfigureAwait(false);
             // A null requirements object means no managed requirements. On older servers the
             // allowLocal field may be omitted; both cases default to allowed. Invalid envelopes
             // and invalid field types remain unknown.
@@ -915,7 +911,7 @@ public sealed partial class CodexSessionService
         catch (Exception ex) when (ex is JsonRpcRemoteException or TimeoutException or InvalidDataException
             || (ex is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            WorkerDiagnostics.Write("configRequirements/read failed source=execution-policy-diagnostics", ex);
+            WorkerDiagnostics.Write("configRequirements/read failed source=execution-policy-diagnostics");
         }
     }
 

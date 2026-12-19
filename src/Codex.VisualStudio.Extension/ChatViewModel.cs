@@ -273,6 +273,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         transcriptSandboxHeader = ChatItemViewModel.CreateWindowsSandboxPanelHeader(transcriptHeaderPresentation);
         slashCommandParser = new SlashCommandParser(slashCommandCatalog);
         SubscribeBridge(bridge);
+        RegisterWorkspaceAnnouncementResume();
         // The welcome/empty state and transcript projection are driven by Items; keep both in
         // sync with every mutation (Add/Clear from any call site) via a single subscription.
         transcriptItems.Add(transcriptSandboxHeader);
@@ -777,6 +778,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 CapturePermissionRecoveryOnDisconnect();
             }
 
+            WorkerConnectionState previousState = status.State;
             long? previousGeneration = status.Target?.Generation;
             string? previousPartition = observedStatePartitionFingerprint;
             long previousOwnerGeneration = observedOwnerGeneration;
@@ -793,6 +795,25 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 long currentGeneration = value.Target?.Generation ?? 0;
                 observedStatePartitionFingerprint = currentPartition;
                 observedOwnerGeneration = currentOwnerGeneration;
+                bool announcementBoundaryChanged = previousGeneration != value.Target?.Generation
+                    || previousOwnerGeneration != currentOwnerGeneration
+                    || !string.Equals(previousPartition, currentPartition, StringComparison.Ordinal);
+                if (announcementBoundaryChanged)
+                {
+                    announcementsSuspended = true;
+                    announcementAccountRefreshRequired = true;
+                    ResetWorkspaceAnnouncementOwner();
+                }
+                else if (value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded or WorkerConnectionState.Connecting)
+                {
+                    ClearWorkspaceAnnouncements();
+                }
+
+                if (value.State == WorkerConnectionState.Ready && (announcementBoundaryChanged || previousState != WorkerConnectionState.Ready))
+                {
+                    _ = RefreshWorkspaceAnnouncementsAsync();
+                }
+
                 bool accountRevisionBoundaryChanged = (previousGeneration ?? 0) != currentGeneration
                     || !string.Equals(previousPartition, currentPartition, StringComparison.Ordinal)
                     || previousOwnerGeneration != currentOwnerGeneration;
@@ -903,6 +924,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 OnDailyUseStatusChanged(previousGeneration, value);
                 OnPresetsStatusChanged(previousGeneration, value);
                 RestorePermissionRecoveryForReadyConnection();
+                if (announcementAccountRefreshRequired
+                    && value.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+                {
+                    announcementAccountRefreshRequired = false;
+                    _ = RefreshWorkspaceAnnouncementAccountAsync();
+                }
             }
         }
     }
@@ -973,6 +1000,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         source.McpElicitationResolved += OnMcpElicitationResolvedAsync;
         source.UnsupportedInteractionReceived += OnUnsupportedInteractionReceivedAsync;
         source.InteractionAuthStatusChanged += OnInteractionAuthStatusChangedAsync;
+        source.WorkspaceAnnouncementsChanged += OnWorkspaceAnnouncementsChangedAsync;
         source.ContextCompacted += OnContextCompactedAsync;
         source.ReviewModeChanged += OnReviewModeChangedAsync;
         source.ThreadGoalChanged += OnThreadGoalChangedAsync;
@@ -1005,6 +1033,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         source.McpElicitationResolved -= OnMcpElicitationResolvedAsync;
         source.UnsupportedInteractionReceived -= OnUnsupportedInteractionReceivedAsync;
         source.InteractionAuthStatusChanged -= OnInteractionAuthStatusChangedAsync;
+        source.WorkspaceAnnouncementsChanged -= OnWorkspaceAnnouncementsChangedAsync;
         source.ContextCompacted -= OnContextCompactedAsync;
         source.ReviewModeChanged -= OnReviewModeChangedAsync;
         source.ThreadGoalChanged -= OnThreadGoalChangedAsync;
@@ -3010,6 +3039,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         recoveryCancellation?.Dispose();
         recoveryCancellation = null;
         UnsubscribeBridge(bridge);
+        UnregisterWorkspaceAnnouncementResume();
         lock (interactionPresentationGate)
         {
             foreach (InteractionCardViewModel card in PendingInteractions.ToArray())
@@ -11961,6 +11991,18 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void UpdateAccountCore(AccountStatus value)
     {
+        bool wasSuspended = announcementsSuspended;
+        announcementsSuspended = value.State != AccountState.SignedIn;
+        if (announcementsSuspended && (!wasSuspended || value.State is AccountState.SignedOut or AccountState.SigningIn))
+        {
+            InvalidateWorkspaceAnnouncements();
+        }
+        else if (!announcementsSuspended && wasSuspended
+            && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+        {
+            _ = RefreshWorkspaceAnnouncementsAsync();
+        }
+
         bool wasSignedIn = Account.IsSignedIn;
         string? previousWorkspaceId = Account.WorkspaceId;
         // The workspace name comes from the app-server and is shown in the account header.

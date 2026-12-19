@@ -2452,7 +2452,7 @@ public sealed class WorkerRpcServiceTests
         Assert.IsTrue(Volatile.Read(ref probes) >= 4, "The watchdog should keep probing an idle connection.");
         Assert.AreEqual(WorkerConnectionState.Ready, (await worker.GetStatusAsync(CancellationToken.None)).State);
         Assert.AreEqual(0, host.Stops);
-        Assert.IsTrue(connection.Methods.All(static method => method is "initialize" or "account/gatewayOAuth/read" or "account/read"));
+        Assert.IsTrue(connection.Methods.All(static method => method is "initialize" or "account/gatewayOAuth/read" or "account/read" or "configRequirements/read"));
     }
 
     [TestMethod]

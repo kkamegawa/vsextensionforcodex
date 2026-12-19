@@ -966,7 +966,10 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task ChatViewModel_DiscardsLogoutCompletedForPreviousOwner()
     {
-        var bridge = new FakeWorkerBridge();
+        var accountRead = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // Keep the replacement owner's account read pending during the logout race.
+        var bridge = new FakeWorkerBridge { GetAccountStatusHandler = _ => accountRead.Task };
+#pragma warning restore VSTHRD003
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         await bridge.PublishStateAsync(OwnerStatus("owner-a", 1, 4));
 
@@ -991,6 +994,7 @@ public sealed partial class ViewModelTests
 #pragma warning restore VSTHRD003
 
         Assert.AreEqual(AccountState.Checking, vm.Account.State);
+        accountRead.TrySetCanceled();
     }
 
     [TestMethod]
@@ -12942,6 +12946,22 @@ public sealed partial class ViewModelTests
         public event Func<WorkerNotification<UnsupportedInteractionNotice>, Task>? UnsupportedInteractionReceived { add { } remove { } }
 
         public event Func<WorkerNotification<InteractionAuthStatus>, Task>? InteractionAuthStatusChanged;
+
+        public event Func<WorkerNotification<ManagedWorkspaceAnnouncements>, Task>? WorkspaceAnnouncementsChanged;
+
+        public Func<GetWorkspaceAnnouncementsRequest, CancellationToken, Task<ManagedWorkspaceAnnouncements>>? GetWorkspaceAnnouncementsHandler { get; set; }
+
+        public Task<ManagedWorkspaceAnnouncements> GetWorkspaceAnnouncementsAsync(
+            GetWorkspaceAnnouncementsRequest request, CancellationToken cancellationToken)
+            => GetWorkspaceAnnouncementsHandler?.Invoke(request, cancellationToken) ?? Task.FromResult(new ManagedWorkspaceAnnouncements());
+
+        public Func<DismissWorkspaceAnnouncementRequest, Task<bool>>? ValidateAnnouncementHandler { get; set; }
+
+        public Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
+            => ValidateAnnouncementHandler?.Invoke(request) ?? Task.FromResult(true);
+
+        public Task PublishWorkspaceAnnouncementsAsync(ManagedWorkspaceAnnouncements value, WorkerStatus? owner = null)
+            => WorkspaceAnnouncementsChanged?.Invoke(Notification(value, owner ?? currentStatus)) ?? Task.CompletedTask;
 
         public event Func<WorkerNotification<ContextCompactionEvent>, Task>? ContextCompacted { add { } remove { } }
 

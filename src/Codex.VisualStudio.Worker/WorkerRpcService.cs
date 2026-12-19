@@ -132,6 +132,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         session.McpElicitationResolved += PublishMcpElicitationResolvedAsync;
         session.UnsupportedInteraction += PublishUnsupportedInteractionAsync;
         session.InteractionAuthStatusChanged += PublishInteractionAuthStatusAsync;
+        session.WorkspaceAnnouncementsChanged += PublishWorkspaceAnnouncementsAsync;
         session.ContextCompacted += PublishContextCompactedAsync;
         session.ReviewModeChanged += PublishReviewModeChangedAsync;
         session.ThreadGoalChanged += PublishThreadGoalChangedAsync;
@@ -2321,6 +2322,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         session.McpElicitationResolved -= PublishMcpElicitationResolvedAsync;
         session.UnsupportedInteraction -= PublishUnsupportedInteractionAsync;
         session.InteractionAuthStatusChanged -= PublishInteractionAuthStatusAsync;
+        session.WorkspaceAnnouncementsChanged -= PublishWorkspaceAnnouncementsAsync;
         session.ContextCompacted -= PublishContextCompactedAsync;
         session.ReviewModeChanged -= PublishReviewModeChangedAsync;
         session.ThreadGoalChanged -= PublishThreadGoalChangedAsync;
@@ -2694,6 +2696,20 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         notice.ServerName = redactor.Redact(notice.ServerName);
         await clientRpc.NotifyWithParameterObjectAsync("observer/unsupportedInteraction", new { notification = Stamp(notice) }).ConfigureAwait(false);
     }
+
+    private async Task PublishWorkspaceAnnouncementsAsync(ManagedWorkspaceAnnouncements value, CancellationToken cancellationToken)
+    {
+        if (IsCurrentEmission() && clientRpc is not null)
+        {
+            await clientRpc.NotifyWithParameterObjectAsync("observer/workspaceAnnouncementsChanged", new { notification = Stamp(value) }).ConfigureAwait(false);
+        }
+    }
+
+    public Task<ManagedWorkspaceAnnouncements> GetWorkspaceAnnouncementsAsync(GetWorkspaceAnnouncementsRequest request, CancellationToken cancellationToken)
+        => ExecuteOwnerScopedAsync(request, () => Task.FromResult(session.GetWorkspaceAnnouncements()), cancellationToken);
+
+    public Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
+        => ExecuteOwnerScopedAsync(request, () => Task.FromResult(session.IsCurrentWorkspaceAnnouncement(request.ActionId)), cancellationToken);
 
     private async Task PublishInteractionAuthStatusAsync(InteractionAuthStatus authStatus, CancellationToken cancellationToken)
     {

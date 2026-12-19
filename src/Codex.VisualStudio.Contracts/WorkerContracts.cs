@@ -8,7 +8,7 @@ namespace Codex.VisualStudio.Contracts;
 
 public static class ContractVersions
 {
-    public const int Current = 31;
+    public const int Current = 32;
 }
 
 public enum GoalStopStepOutcome
@@ -2069,6 +2069,10 @@ public interface ICodexWorkerObserver
     [JsonRpcMethod("observer/unsupportedInteraction")]
     Task OnUnsupportedInteractionAsync(WorkerNotification<UnsupportedInteractionNotice> notification, CancellationToken cancellationToken);
 
+    [JsonRpcMethod("observer/workspaceAnnouncementsChanged")]
+    Task OnWorkspaceAnnouncementsChangedAsync(WorkerNotification<ManagedWorkspaceAnnouncements> notification, CancellationToken cancellationToken)
+        => Task.CompletedTask;
+
     [JsonRpcMethod("observer/interactionAuthStatusChanged")]
     Task OnInteractionAuthStatusChangedAsync(WorkerNotification<InteractionAuthStatus> notification, CancellationToken cancellationToken);
 
@@ -2119,6 +2123,12 @@ public interface ICodexWorkerClient
 
     [JsonRpcMethod("worker/status")]
     Task<WorkerStatus> GetStatusAsync(CancellationToken cancellationToken);
+
+    [JsonRpcMethod("worker/workspaceAnnouncements/read")]
+    Task<ManagedWorkspaceAnnouncements> GetWorkspaceAnnouncementsAsync(GetWorkspaceAnnouncementsRequest request, CancellationToken cancellationToken);
+
+    [JsonRpcMethod("worker/workspaceAnnouncements/validateDismissal")]
+    Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken);
 
     [JsonRpcMethod("worker/account/status")]
     Task<AccountStatus> GetAccountStatusAsync(CancellationToken cancellationToken);

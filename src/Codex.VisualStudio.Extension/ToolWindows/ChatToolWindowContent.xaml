@@ -1243,6 +1243,34 @@
       </Grid.RowDefinitions>
 
       <StackPanel Grid.Row="0" Margin="8,6,8,0">
+        <Border Margin="0,0,0,4" Padding="8,6" CornerRadius="5" BorderThickness="1"
+                BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
+                Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
+                Visibility="{Binding HasWorkspaceAnnouncement, Converter={StaticResource BoolToVis}}"
+                AutomationProperties.Name="{Binding WorkspaceAnnouncementTitle}">
+          <StackPanel>
+            <TextBlock FontWeight="SemiBold" Text="{Binding WorkspaceAnnouncementTitle}" TextWrapping="Wrap"
+                       AutomationProperties.LiveSetting="Polite" />
+            <ScrollViewer MaxHeight="140" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                          Focusable="True">
+              <TextBlock Margin="0,3,0,0" Text="{Binding WorkspaceAnnouncementMessage}" TextWrapping="Wrap" />
+            </ScrollViewer>
+            <TextBlock Margin="0,3,0,0" Text="{Binding WorkspaceAnnouncementStaleText}" TextWrapping="Wrap"
+                       Visibility="{Binding IsWorkspaceAnnouncementStale, Converter={StaticResource BoolToVis}}" />
+            <WrapPanel Margin="0,4,0,0">
+              <TextBlock Margin="0,0,6,0" VerticalAlignment="Center" Text="{Binding WorkspaceAnnouncementCountText}"
+                         Visibility="{Binding HasMultipleWorkspaceAnnouncements, Converter={StaticResource BoolToVis}}" />
+              <Button Margin="0,0,6,0" Content="{Binding WorkspaceAnnouncementNextText}"
+                      Command="{Binding NextWorkspaceAnnouncementCommand}"
+                      Visibility="{Binding HasMultipleWorkspaceAnnouncements, Converter={StaticResource BoolToVis}}"
+                      Style="{StaticResource SmallRoundButtonStyle}"
+                      AutomationProperties.Name="{Binding WorkspaceAnnouncementNextText}" />
+              <Button Content="{Binding WorkspaceAnnouncementDismissText}" Command="{Binding DismissWorkspaceAnnouncementCommand}"
+                      Style="{StaticResource SmallRoundButtonStyle}"
+                      AutomationProperties.Name="{Binding WorkspaceAnnouncementDismissText}" />
+            </WrapPanel>
+          </StackPanel>
+        </Border>
         <Border Padding="8,6" CornerRadius="5" BorderThickness="1"
                 BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
                 Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"

@@ -73,5 +73,10 @@
   "ReasoningSummary.Status.Saved": "新しい会話用に保存しました。",
   "ReasoningSummary.Error.RequiresCli174": "推論サマリーの選択には Codex CLI 0.174.0 以降が必要です。",
   "ReasoningSummary.Error.ConfigUnavailable": "app-server から有効な構成を取得できませんでした。",
-  "ReasoningSummary.Error.UnsupportedValue": "app-server が未対応の推論サマリー値を返しました。"
+  "ReasoningSummary.Error.UnsupportedValue": "app-server が未対応の推論サマリー値を返しました。",
+  "WorkspaceAnnouncement.Title": "ワークスペースのお知らせ",
+  "WorkspaceAnnouncement.Count": "{1} 件中 {0} 件目",
+  "WorkspaceAnnouncement.Dismiss": "閉じる",
+  "WorkspaceAnnouncement.Next": "次へ",
+  "WorkspaceAnnouncement.Stale": "以前受信したお知らせ"
 }
