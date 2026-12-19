@@ -206,6 +206,7 @@ public sealed partial class CodexSessionService
         }
 
         EnsureCurrent(context);
+        context.Announcements.Refresh();
         if (context.IsLocal)
         {
             // A default-provider write changes the identity used by unscoped gateway OAuth

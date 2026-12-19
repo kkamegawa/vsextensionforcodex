@@ -270,6 +270,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         transcriptSandboxHeader = ChatItemViewModel.CreateWindowsSandboxPanelHeader(transcriptHeaderPresentation);
         slashCommandParser = new SlashCommandParser(slashCommandCatalog);
         SubscribeBridge(bridge);
+        RegisterWorkspaceAnnouncementResume();
         // The welcome/empty state and transcript projection are driven by Items; keep both in
         // sync with every mutation (Add/Clear from any call site) via a single subscription.
         transcriptItems.Add(transcriptSandboxHeader);
@@ -774,6 +775,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 CapturePermissionRecoveryOnDisconnect();
             }
 
+            WorkerConnectionState previousState = status.State;
             long? previousGeneration = status.Target?.Generation;
             string? previousPartition = observedStatePartitionFingerprint;
             long previousOwnerGeneration = observedOwnerGeneration;
@@ -790,6 +792,19 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 long currentGeneration = value.Target?.Generation ?? 0;
                 observedStatePartitionFingerprint = currentPartition;
                 observedOwnerGeneration = currentOwnerGeneration;
+                bool announcementBoundaryChanged = previousGeneration != value.Target?.Generation
+                    || previousOwnerGeneration != currentOwnerGeneration
+                    || !string.Equals(previousPartition, currentPartition, StringComparison.Ordinal);
+                if (announcementBoundaryChanged || value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded or WorkerConnectionState.Connecting)
+                {
+                    ClearWorkspaceAnnouncements();
+                }
+
+                if (value.State == WorkerConnectionState.Ready && (announcementBoundaryChanged || previousState != WorkerConnectionState.Ready))
+                {
+                    _ = RefreshWorkspaceAnnouncementsAsync();
+                }
+
                 bool accountRevisionBoundaryChanged = (previousGeneration ?? 0) != currentGeneration
                     || !string.Equals(previousPartition, currentPartition, StringComparison.Ordinal)
                     || previousOwnerGeneration != currentOwnerGeneration;
@@ -966,6 +981,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         source.McpElicitationResolved += OnMcpElicitationResolvedAsync;
         source.UnsupportedInteractionReceived += OnUnsupportedInteractionReceivedAsync;
         source.InteractionAuthStatusChanged += OnInteractionAuthStatusChangedAsync;
+        source.WorkspaceAnnouncementsChanged += OnWorkspaceAnnouncementsChangedAsync;
         source.ContextCompacted += OnContextCompactedAsync;
         source.ReviewModeChanged += OnReviewModeChangedAsync;
         source.ThreadGoalChanged += OnThreadGoalChangedAsync;
@@ -998,6 +1014,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         source.McpElicitationResolved -= OnMcpElicitationResolvedAsync;
         source.UnsupportedInteractionReceived -= OnUnsupportedInteractionReceivedAsync;
         source.InteractionAuthStatusChanged -= OnInteractionAuthStatusChangedAsync;
+        source.WorkspaceAnnouncementsChanged -= OnWorkspaceAnnouncementsChangedAsync;
         source.ContextCompacted -= OnContextCompactedAsync;
         source.ReviewModeChanged -= OnReviewModeChangedAsync;
         source.ThreadGoalChanged -= OnThreadGoalChangedAsync;
@@ -2999,6 +3016,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         recoveryCancellation?.Dispose();
         recoveryCancellation = null;
         UnsubscribeBridge(bridge);
+        UnregisterWorkspaceAnnouncementResume();
         lifetime.Cancel();
         CancelFileSuggestionRefresh();
         slashCommandCoordinator.CancelAll();
@@ -9496,6 +9514,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (IsNotificationCurrent(notification))
             {
                 ExtensionDiagnostics.Write($"Account status notification received state={value.State} plan={value.PlanType ?? "none"}");
+                if (value.State is AccountState.SignedOut or AccountState.SigningIn)
+                {
+                    announcementsSuspended = true;
+                    ClearWorkspaceAnnouncements();
+                }
+                else if (value.State == AccountState.SignedIn)
+                {
+                    announcementsSuspended = false;
+                }
+
                 UpdateAccount(value);
             }
         }).ConfigureAwait(false);

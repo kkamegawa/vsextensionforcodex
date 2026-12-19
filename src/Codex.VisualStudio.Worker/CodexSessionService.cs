@@ -107,6 +107,16 @@ public partial interface ICodexSessionService : IAsyncDisposable
         remove { }
     }
 
+    event Func<ManagedWorkspaceAnnouncements, CancellationToken, Task>? WorkspaceAnnouncementsChanged
+    {
+        add { }
+        remove { }
+    }
+
+    bool IsCurrentWorkspaceAnnouncement(string actionId) => false;
+
+    ManagedWorkspaceAnnouncements GetWorkspaceAnnouncements() => new();
+
     event Func<ContextCompactionEvent, CancellationToken, Task>? ContextCompacted;
 
     event Func<ReviewModeEvent, CancellationToken, Task>? ReviewModeChanged;
@@ -700,6 +710,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             string.IsNullOrWhiteSpace(options.RemoteEndpoint),
             timeProvider);
         context.SandboxBackend = context.IsLocal ? options.WindowsSandboxBackend : WindowsSandboxBackendPreference.FollowCodexConfig;
+        context.Announcements = CreateWorkspaceAnnouncements(context, options);
         connectionContext = context;
         connection.NotificationReceived += context.NotificationHandler;
         connection.RequestReceived += context.RequestHandler;
@@ -791,6 +802,10 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         // Read the effective gateway policy after initialized on every connection. A malformed
         // or failed response leaves the connection recoverable but gates credential-dependent RPCs.
         await ReadGatewayOAuthCoreAsync(context, cancellationToken).ConfigureAwait(false);
+        if (IsCurrent(context))
+        {
+            context.Announcements.Refresh();
+        }
     }
 
     private static Dictionary<string, object> CreateClientCapabilities(WorkerOptions options)
@@ -1698,6 +1713,15 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 return (currentStatus, null, changedStatusAccepted, true);
             }
 
+            if (status.State == AccountState.SignedIn)
+            {
+                context.Announcements.SetOwner(status.RecoveryOwnerIdentity, suspend: false);
+            }
+            else if (status.State == AccountState.SignedOut)
+            {
+                context.Announcements.SetOwner(null, suspend: true);
+            }
+
             string? currentAccountId = ReadWorkspaceAccountId(result);
             if (string.IsNullOrWhiteSpace(currentAccountId))
             {
@@ -1796,6 +1820,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             ConnectionContext activeContext = RequireContext();
             context = activeContext;
+            activeContext.Announcements.SetOwner(null, suspend: true);
             await accountStatusReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -1875,6 +1900,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             ConnectionContext context = RequireContext();
             logoutContext = context;
+            context.Announcements.SetOwner(null, suspend: true);
 
             // An account notification for this logout can be processed before the response. Marking
             // the request first lets that path retire the owner as the owner's own logout.
@@ -5097,6 +5123,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         if (method is "account/login/completed" or "account/updated")
         {
+            context.Announcements.SetOwner(null, suspend: true);
             InvalidatePendingSecuritySetupRead(context);
 
             // The pinned notification carries only auth mode and plan, so it cannot prove that
@@ -9859,6 +9886,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public string? StatePartitionFingerprint { get; }
         public long OwnerGeneration { get; }
         public ApprovalGrantStore ApprovalGrants { get; }
+        public ManagedWorkspaceAnnouncementStore Announcements { get; set; } = null!;
         public bool NotifyPendingResolution { get; set; }
         public bool OwnerInvalidated { get; set; }
         public string? PendingLoginId { get; set; }
@@ -9953,6 +9981,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public void Detach()
         {
             Lifetime.Cancel();
+            Announcements.Dispose();
             lock (McpOAuthCompletionLock)
             {
                 foreach (McpOAuthOperation operation in McpOAuthOperations.Values.ToArray())

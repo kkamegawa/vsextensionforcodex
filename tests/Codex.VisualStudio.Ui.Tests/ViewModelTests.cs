@@ -12852,6 +12852,16 @@ public sealed partial class ViewModelTests
 
         public event Func<WorkerNotification<InteractionAuthStatus>, Task>? InteractionAuthStatusChanged;
 
+        public event Func<WorkerNotification<ManagedWorkspaceAnnouncements>, Task>? WorkspaceAnnouncementsChanged;
+
+        public Func<DismissWorkspaceAnnouncementRequest, Task<bool>>? ValidateAnnouncementHandler { get; set; }
+
+        public Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
+            => ValidateAnnouncementHandler?.Invoke(request) ?? Task.FromResult(true);
+
+        public Task PublishWorkspaceAnnouncementsAsync(ManagedWorkspaceAnnouncements value, WorkerStatus? owner = null)
+            => WorkspaceAnnouncementsChanged?.Invoke(Notification(value, owner ?? currentStatus)) ?? Task.CompletedTask;
+
         public event Func<WorkerNotification<ContextCompactionEvent>, Task>? ContextCompacted { add { } remove { } }
 
         public event Func<WorkerNotification<ReviewModeEvent>, Task>? ReviewModeChanged { add { } remove { } }
