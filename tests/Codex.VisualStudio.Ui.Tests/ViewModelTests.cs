@@ -2470,7 +2470,10 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("thread-original", row.ThreadId);
         Assert.AreEqual("environment-original", row.EnvironmentId);
         Assert.AreEqual(InteractionAuthState.ReauthenticationRequired, row.State);
-        Assert.IsTrue(row.CanOpenAuthorization, "Hydration through the ViewModel must preserve the pending authorization action.");
+        Assert.IsFalse(row.CanOpenAuthorization, "Actions for another conversation stay disabled.");
+        Assert.IsFalse(row.LoginCommand.CanExecute);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-original" };
+        Assert.IsTrue(row.CanOpenAuthorization, "Returning to the conversation restores its authorization action.");
         await RunCommandAsync(row.LoginCommand);
         Assert.IsNotNull(loginRequest);
         Assert.AreEqual("thread-original", loginRequest!.ThreadId, "Changing SelectedThread while hydration is pending must not retarget the action.");
@@ -2608,7 +2611,13 @@ public sealed partial class ViewModelTests
         McpServerAuthPresentationViewModel[] rows = vm.InteractionAuthStatus!.McpServers.ToArray();
         McpServerAuthPresentationViewModel threadA = rows.Single(row => row.ThreadId == "thread-a" && row.HasRegistrationIdentity);
         McpServerAuthPresentationViewModel threadB = rows.Single(row => row.ThreadId == "thread-b" && row.HasRegistrationIdentity);
+        Assert.IsFalse(threadA.CanOpenAuthorization);
+        Assert.IsFalse(threadB.CanOpenAuthorization);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-a" };
         Assert.IsTrue(threadA.CanOpenAuthorization);
+        Assert.IsFalse(threadB.CanOpenAuthorization);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-b" };
+        Assert.IsFalse(threadA.CanOpenAuthorization);
         Assert.IsTrue(threadB.CanOpenAuthorization);
         Assert.AreEqual(InteractionAuthState.LoginPending, threadA.State);
         Assert.AreEqual(InteractionAuthState.LoginPending, threadB.State);
@@ -2651,8 +2660,11 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("thread-b", rows.Single(row => row.ThreadId == "thread-b").ThreadId);
         Assert.IsTrue(rows.All(row => row.State == InteractionAuthState.ReauthenticationRequired),
             "A threadless legacy update is not applied to a row from an unknown thread.");
-        Assert.IsTrue(rows.All(row => !row.IsRegistrationAmbiguous && row.CanStartLogin),
-            "Legacy routing has no environment identity ambiguity state and must not permanently disable sign-in.");
+        Assert.IsTrue(rows.All(row => !row.IsRegistrationAmbiguous && !row.CanStartLogin),
+            "Legacy rows remain unambiguous while their conversations are not selected.");
+        vm.SelectedThread = new ThreadSummary { Id = "thread-a" };
+        Assert.IsTrue(rows.Single(row => row.ThreadId == "thread-a").CanStartLogin);
+        Assert.IsFalse(rows.Single(row => row.ThreadId == "thread-b").CanStartLogin);
     }
 
     [TestMethod]
@@ -2833,7 +2845,7 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(resolved.ServerName.Contains("private-env-a", StringComparison.Ordinal));
         Assert.IsTrue(resolved.ServerName.Contains("[REDACTED]", StringComparison.Ordinal));
         Assert.IsFalse(resolved.IsRegistrationAmbiguous, "Hydration of a same-name unresolved row must not disable an already-resolved environment row.");
-        Assert.IsTrue(resolved.LoginCommand.CanExecute);
+        Assert.IsTrue(resolved.LoginCommand.CanExecute, "The selected conversation's resolved registration remains actionable.");
         Assert.IsTrue(unresolved.IsRegistrationAmbiguous);
         Assert.IsFalse(unresolved.LoginCommand.CanExecute);
         Assert.IsFalse(rows.SelectMany(row => new[] { row.ServerName, row.StatusText, row.OriginDisplay })
@@ -2900,6 +2912,8 @@ public sealed partial class ViewModelTests
         await login.WaitAsync(TimeSpan.FromSeconds(2));
 #pragma warning restore VSTHRD003
 
+        Assert.IsFalse(original.CanOpenAuthorization, "The original conversation is no longer selected.");
+        vm.SelectedThread = new ThreadSummary { Id = "thread-original" };
         Assert.IsTrue(original.CanOpenAuthorization);
         await RunCommandAsync(original.OpenAuthorizationCommand);
         Assert.AreEqual("legacy-action", openedActionId, "The login result must pass the action ID installed by the VM to the worker bridge.");

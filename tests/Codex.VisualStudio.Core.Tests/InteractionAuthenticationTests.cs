@@ -555,7 +555,7 @@ public sealed class InteractionAuthenticationTests
     public async Task McpRuntimeStatusFallsBackToTheLatestMatchingStartupNotification()
     {
         var timeProvider = new MutableTimeProvider(new DateTimeOffset(2026, 11, 30, 0, 0, 0, TimeSpan.Zero));
-        var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "env-a" });
+        var connection = EnvironmentIdentityConnection(new { name = "docs", environmentId = "env-a" }, runtimeStatusFactory: static () => null);
         await using var service = CreateService(timeProvider: timeProvider);
         await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
 
@@ -893,9 +893,18 @@ public sealed class InteractionAuthenticationTests
             var connection = new RecordingConnection
             {
                 InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{version}" }),
-                AsyncHandler = (method, _, _) => method == "mcpServer/oauth/login"
-                    ? Task.FromResult(JsonSerializer.SerializeToElement(new { loginId = "literal-login" }))
-                    : Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+                AsyncHandler = (method, _, _) => method switch
+                {
+                    "mcpServerStatus/list" => Task.FromResult(JsonSerializer.SerializeToElement(new
+                    {
+                        data = allowsLegacyLiteral ? new[] { new { name = "docs", authStatus = "notLoggedIn" } } : [],
+                    })),
+                    "mcpServer/oauth/login" => Task.FromResult(JsonSerializer.SerializeToElement(new
+                    {
+                        loginId = "literal-login", authorizationUrl = "https://login.example.test/authorize",
+                    })),
+                    _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+                },
             };
             await using var service = CreateService();
             await service.InitializeAsync(connection, Options(experimentalApi: false), CancellationToken.None);
@@ -933,7 +942,7 @@ public sealed class InteractionAuthenticationTests
             {
                 data = new[]
                 {
-                    new { name = JsonSerializer.SerializeToElement(parameters).GetProperty("threadId").GetString() == "thread-live" ? "docs-private-live" : "docs-private-expired" },
+                    new { name = JsonSerializer.SerializeToElement(parameters).GetProperty("threadId").GetString() == "thread-live" ? "docs-private-live" : "docs-private-expired", authStatus = "notLoggedIn" },
                 },
                 nextCursor = (string?)null,
             })),
@@ -998,7 +1007,7 @@ public sealed class InteractionAuthenticationTests
         {
             "mcpServerStatus/list" => Task.FromResult(JsonSerializer.SerializeToElement(new
             {
-                data = new[] { new { name = "docs-private" } }, nextCursor = (string?)null,
+                data = new[] { new { name = "docs-private", authStatus = "notLoggedIn" } }, nextCursor = (string?)null,
             })),
             "mcpServer/oauth/login" => Task.FromResult(JsonSerializer.SerializeToElement(new
             {
@@ -1037,7 +1046,7 @@ public sealed class InteractionAuthenticationTests
                 string rawName = request.GetProperty("threadId").GetString() == "thread-a" ? "docs-private-a" : "docs-private-b";
                 return Task.FromResult(JsonSerializer.SerializeToElement(new
                 {
-                    data = new[] { new { name = rawName } },
+                    data = new[] { new { name = rawName, authStatus = "notLoggedIn" } },
                     nextCursor = (string?)null,
                 }));
             }
@@ -1147,7 +1156,7 @@ public sealed class InteractionAuthenticationTests
     {
         foreach (bool includeEnvironmentId in new[] { false, true })
         {
-            var registration = new Dictionary<string, object?>(StringComparer.Ordinal) { ["name"] = "docs" };
+            var registration = new Dictionary<string, object?>(StringComparer.Ordinal) { ["name"] = "docs", ["authStatus"] = "notLoggedIn" };
             if (includeEnvironmentId)
             {
                 registration["environmentId"] = null;
@@ -1173,8 +1182,10 @@ public sealed class InteractionAuthenticationTests
             Assert.AreEqual("docs", parameters.GetProperty("name").GetString());
             Assert.AreEqual("thread-1", parameters.GetProperty("threadId").GetString(),
                 "The pinned thread must accompany the name-based route so the Worker rechecks uniqueness in that thread.");
-            JsonElement inventoryParameters = JsonSerializer.SerializeToElement(connection.Requests.Single(request => request.Method == "mcpServerStatus/list").Parameters);
-            Assert.AreEqual("thread-1", inventoryParameters.GetProperty("threadId").GetString(),
+            JsonElement[] inventoryParameters = connection.Requests.Where(request => request.Method == "mcpServerStatus/list")
+                .Select(request => JsonSerializer.SerializeToElement(request.Parameters)).ToArray();
+            Assert.IsTrue(inventoryParameters.Length >= 1);
+            Assert.IsTrue(inventoryParameters.All(parameters => parameters.GetProperty("threadId").GetString() == "thread-1"),
                 "The Worker must validate the unique candidate against a complete inventory scoped to the same thread.");
             if (includeEnvironmentId)
             {
@@ -1567,7 +1578,7 @@ public sealed class InteractionAuthenticationTests
             {
                 "mcpServerStatus/list" => Task.FromResult(JsonSerializer.SerializeToElement(new
                 {
-                    data = new[] { new { name = "docs", environmentId = "environment-a" } },
+                    data = new[] { new { name = "docs", environmentId = "environment-a", authStatus = "notLoggedIn" } },
                     nextCursor = (string?)null,
                 })),
                 "mcpServer/oauth/login" => Task.FromResult(JsonSerializer.SerializeToElement(new
@@ -1589,7 +1600,7 @@ public sealed class InteractionAuthenticationTests
                 connection.Requests.Single(request => request.Method == "mcpServer/oauth/login").Parameters);
             Assert.AreEqual("docs", parameters.GetProperty("name").GetString(), version);
             Assert.AreEqual("thread-valid", parameters.GetProperty("threadId").GetString(), version);
-            Assert.AreEqual(experimentalApi, connection.Requests.Any(request => request.Method == "mcpServerStatus/list"), version);
+            Assert.IsTrue(connection.Requests.Any(request => request.Method == "mcpServerStatus/list"), version);
         }
     }
 
@@ -1704,7 +1715,7 @@ public sealed class InteractionAuthenticationTests
     }
 
     [TestMethod]
-    public async Task McpOAuthCompletionWithoutThreadId_UsesLoginIdAcrossSameEnvironmentThreads()
+    public async Task McpOAuthCompletionWithoutThreadId_DoesNotChooseBetweenSameEnvironmentThreads()
     {
         var connection = new RecordingConnection
         {
@@ -1757,12 +1768,19 @@ public sealed class InteractionAuthenticationTests
         });
 
         McpServerAuthStatus[] latest = statuses.Last().McpServers.ToArray();
+        Assert.IsTrue(latest.All(server => server.State == InteractionAuthState.LoginPending),
+            "A callback without the thread cannot identify a thread-scoped registration.");
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+        {
+            name = "docs", threadId = "thread-2", environmentId = "env-a", success = true, loginId = "thread-2",
+        });
+        latest = statuses.Last().McpServers.ToArray();
         Assert.AreEqual(InteractionAuthState.LoginPending, latest.Single(server => server.ThreadId == "thread-1").State);
         Assert.AreEqual(InteractionAuthState.Authenticated, latest.Single(server => server.ThreadId == "thread-2").State);
     }
 
     [TestMethod]
-    public async Task McpCompletionRaceAcrossSameNameLogins_UsesLoginIdBeforeOrAfterResponses()
+    public async Task McpCompletionRaceAcrossSameNameLogins_RequiresUnambiguousRegistration()
     {
         foreach ((bool notifyBeforeResponses, bool respondSecondFirst) in new[] { (true, true), (true, false), (false, true), (false, false) })
         {
@@ -1845,11 +1863,18 @@ public sealed class InteractionAuthenticationTests
                 {
                     name = "docs", environmentId = "env-shared", success = true, loginId = "login-wrong",
                 });
-                await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
-                {
-                    name = "docs", environmentId = "env-shared", success = true, loginId = "login-b",
-                });
             }
+            else
+            {
+                Assert.AreEqual(InteractionAuthState.LoginPending,
+                    statuses.Last().McpServers.Single(server => server.ThreadId == "thread-b").State,
+                    "An early callback without a thread cannot be attributed while both registrations are awaiting responses.");
+            }
+
+            await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+            {
+                name = "docs", threadId = "thread-b", environmentId = "env-shared", success = true, loginId = "login-b",
+            });
 
             InteractionAuthStatus final = statuses.Last();
             Assert.AreEqual(InteractionAuthState.LoginPending, final.McpServers.Single(server => server.ThreadId == "thread-a").State);
@@ -1858,7 +1883,7 @@ public sealed class InteractionAuthenticationTests
     }
 
     [TestMethod]
-    public async Task McpDeferredOAuthCompletions_KeepSameLoginIdInSeparateEnvironmentScopes()
+    public async Task McpDeferredOAuthCompletions_DoNotAssignAmbiguousCallbacksToFirstResponse()
     {
         var connection = new RecordingConnection
         {
@@ -1870,6 +1895,15 @@ public sealed class InteractionAuthenticationTests
             .ToDictionary(index => $"thread-{index}", _ => new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously), StringComparer.Ordinal);
         connection.AsyncHandler = (method, parameters, _) =>
         {
+            if (method == "mcpServerStatus/list")
+            {
+                string? environmentId = JsonSerializer.SerializeToElement(parameters).GetProperty("environmentId").GetString();
+                return Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    data = new[] { new { name = "docs", environmentId, authStatus = "notLoggedIn" } },
+                }));
+            }
+
             if (method != "mcpServer/oauth/login")
             {
                 return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
@@ -1907,17 +1941,26 @@ public sealed class InteractionAuthenticationTests
         });
 
         responses["thread-0"].TrySetResult(JsonSerializer.SerializeToElement(new { loginId = "shared-login-id", authorizationUrl = "https://login.example.test/a" }));
-        await logins[0].WaitAsync(TimeSpan.FromSeconds(2));
+        responses["thread-1"].TrySetResult(JsonSerializer.SerializeToElement(new { loginId = "shared-login-id", authorizationUrl = "https://login.example.test/a2" }));
         responses["thread-2"].TrySetResult(JsonSerializer.SerializeToElement(new { loginId = "shared-login-id", authorizationUrl = "https://login.example.test/b" }));
-        await logins[2].WaitAsync(TimeSpan.FromSeconds(2));
+        responses["thread-3"].TrySetResult(JsonSerializer.SerializeToElement(new { loginId = "shared-login-id", authorizationUrl = "https://login.example.test/b2" }));
+        await Task.WhenAll(logins).WaitAsync(TimeSpan.FromSeconds(2));
 
+        Assert.IsTrue(statuses.Last().McpServers.All(server => server.State == InteractionAuthState.LoginPending),
+            "The same login ID in two threads cannot identify either operation without a thread.");
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+        {
+            name = "docs", threadId = "thread-0", environmentId = "environment-a", success = true, loginId = "shared-login-id",
+        });
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+        {
+            name = "docs", threadId = "thread-2", environmentId = "environment-b", success = false, loginId = "shared-login-id",
+        });
         McpServerAuthStatus[] final = statuses.Last().McpServers.ToArray();
         Assert.AreEqual(InteractionAuthState.Authenticated, final.Single(server => server.ThreadId == "thread-0").State);
         Assert.AreEqual(InteractionAuthState.Failed, final.Single(server => server.ThreadId == "thread-2").State);
-
-        responses["thread-1"].TrySetResult(JsonSerializer.SerializeToElement(new { loginId = "shared-login-id", authorizationUrl = "https://login.example.test/a2" }));
-        responses["thread-3"].TrySetResult(JsonSerializer.SerializeToElement(new { loginId = "shared-login-id", authorizationUrl = "https://login.example.test/b2" }));
-        await Task.WhenAll(logins).WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.AreEqual(InteractionAuthState.LoginPending, final.Single(server => server.ThreadId == "thread-1").State);
+        Assert.AreEqual(InteractionAuthState.LoginPending, final.Single(server => server.ThreadId == "thread-3").State);
     }
 
     [TestMethod]
@@ -1941,6 +1984,13 @@ public sealed class InteractionAuthenticationTests
         var connection = new RecordingConnection
         {
             InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" }),
+            AsyncHandler = (method, parameters, _) => method == "mcpServer/oauth/login"
+                && JsonSerializer.SerializeToElement(parameters).GetProperty("name").GetString() == "docs"
+                ? Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    loginId = "docs-login", authorizationUrl = "https://login.example.test/authorize",
+                }))
+                : Task.FromResult(JsonSerializer.SerializeToElement(new { })),
         };
         await using var service = CreateService();
         await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
@@ -1950,12 +2000,11 @@ public sealed class InteractionAuthenticationTests
             ServerName = "docs", ThreadId = "thread-0", HasRegistrationIdentity = true, EnvironmentId = "environment-0",
         }, CancellationToken.None);
 
-        for (int index = 0; index < 1025; index++)
+        for (int index = 1; index < 1025; index++)
         {
-            string serverName = index == 0 ? "docs" : $"server-{index}";
             await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
             {
-                name = serverName,
+                name = $"server-{index}",
                 threadId = $"thread-{index}",
                 environmentId = $"environment-{index}",
                 status = "failed",
@@ -1968,7 +2017,7 @@ public sealed class InteractionAuthenticationTests
         });
         InteractionAuthStatus afterAmbiguousUpdate = await service.ReadGatewayOAuthAsync(CancellationToken.None);
         Assert.AreEqual(1024, afterAmbiguousUpdate.McpServers.Count, "The worker retains no more than the configured number of registration statuses.");
-        Assert.AreEqual(InteractionAuthState.Failed, afterAmbiguousUpdate.McpServers.Single(server => server.ServerName == "docs").State,
+        Assert.AreEqual(InteractionAuthState.LoginPending, afterAmbiguousUpdate.McpServers.Single(server => server.ServerName == "docs").State,
             "Once a status candidate may be missing, identity-free routing must not infer uniqueness from a partial cache.");
 
         await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
@@ -2062,7 +2111,7 @@ public sealed class InteractionAuthenticationTests
         await service.InitializeAsync(secondConnection, Options(experimentalApi: true), CancellationToken.None);
         int currentStatusEvents = statuses.Count;
         finishRequest.TrySetException(new InvalidOperationException("private server response detail"));
-        await oldLogin.WaitAsync(TimeSpan.FromSeconds(2));
+        await Assert.ThrowsExactlyAsync<JsonRpcConnectionClosedException>(() => oldLogin.WaitAsync(TimeSpan.FromSeconds(2)));
 
         Assert.AreEqual(currentStatusEvents, statuses.Count,
             "A failure from a detached app-server context must not publish a stale auth status into the current UI.");
@@ -2421,7 +2470,8 @@ public sealed class InteractionAuthenticationTests
                         ["resources"] = new[] { new { name = "root", uri = "file:///root" } },
                         ["resourceTemplates"] = Array.Empty<object>(),
                     };
-                    if (runtimeStatusFactory?.Invoke() is { } runtimeStatus)
+                    string? runtimeStatus = runtimeStatusFactory is null ? "authenticationRequired" : runtimeStatusFactory();
+                    if (runtimeStatus is not null)
                     {
                         server["runtimeStatus"] = runtimeStatus;
                     }
@@ -2633,7 +2683,7 @@ public sealed class InteractionAuthenticationTests
             new StartMcpOAuthLoginRequest { ServerName = "example-mcp", ThreadId = "thread-1" },
             CancellationToken.None);
         await loginStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new { name = "example-mcp", success = true, loginId = "login-1" });
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new { name = "example-mcp", threadId = "thread-1", success = true, loginId = "login-1" });
         finishLogin.TrySetResult(JsonSerializer.SerializeToElement(new { authorizationUrl = "https://login.example.test/old", loginId = "login-1" }));
         McpOAuthLoginStatus loginStatus = await loginTask.WaitAsync(TimeSpan.FromSeconds(2));
 
@@ -2800,7 +2850,7 @@ public sealed class InteractionAuthenticationTests
             new StartMcpOAuthLoginRequest { ServerName = "example-mcp", ThreadId = "thread-1" },
             CancellationToken.None);
         await loginStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new { name = "example-mcp", success = true, loginId = notifiedLoginId });
+        await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new { name = "example-mcp", threadId = "thread-1", success = true, loginId = notifiedLoginId });
         finishLogin.TrySetResult(JsonSerializer.SerializeToElement(new { authorizationUrl = "https://login.example.test/authorize", loginId = responseLoginId }));
         McpOAuthLoginStatus loginStatus = await loginTask.WaitAsync(TimeSpan.FromSeconds(2));
 
@@ -2843,7 +2893,7 @@ public sealed class InteractionAuthenticationTests
     {
         Func<string, object?, CancellationToken, Task<JsonElement>>? previousHandler = connection.AsyncHandler;
         connection.AsyncHandler = (method, parameters, cancellationToken) => method == "mcpServerStatus/list"
-            ? Task.FromResult(JsonSerializer.SerializeToElement(new { data = new[] { new { name = serverName } }, nextCursor = (string?)null }))
+            ? Task.FromResult(JsonSerializer.SerializeToElement(new { data = new[] { new { name = serverName, authStatus = "notLoggedIn" } }, nextCursor = (string?)null }))
             : previousHandler is null
                 ? Task.FromResult(JsonSerializer.SerializeToElement(new { }))
                 : previousHandler(method, parameters, cancellationToken);
@@ -2873,9 +2923,17 @@ public sealed class InteractionAuthenticationTests
         await service.OpenAuthorizationUrlAsync(new OpenAuthorizationUrlRequest { ActionId = status.OpenAuthorizationActionId! }, CancellationToken.None);
         Assert.AreEqual("https://login.example.test/authorize?secret=private", opened.Single().ToString());
 
-        McpOAuthLoginStatus second = await service.StartMcpOAuthLoginAsync(
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.StartMcpOAuthLoginAsync(
             new StartMcpOAuthLoginRequest { ServerName = "example-mcp" },
-            CancellationToken.None);
+            CancellationToken.None));
+        Assert.AreEqual(1, connection.Requests.Count(request => request.Method == "mcpServer/oauth/login"));
+        await service.DismissMcpOAuthLoginAsync(new DismissMcpOAuthLoginRequest { OperationId = status.OperationId }, CancellationToken.None);
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.OpenAuthorizationUrlAsync(
+            new OpenAuthorizationUrlRequest { ActionId = status.OpenAuthorizationActionId! },
+            CancellationToken.None));
+
+        McpOAuthLoginStatus second = await service.StartMcpOAuthLoginAsync(
+            new StartMcpOAuthLoginRequest { ServerName = "example-mcp" }, CancellationToken.None);
         Assert.IsNotNull(second.OpenAuthorizationActionId);
         await service.DismissMcpOAuthLoginAsync(new DismissMcpOAuthLoginRequest { OperationId = second.OperationId }, CancellationToken.None);
         await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.OpenAuthorizationUrlAsync(
@@ -3009,6 +3067,32 @@ public sealed class InteractionAuthenticationTests
             JsonElement response = AsyncHandler is not null
                 ? await AsyncHandler(method, parameters, cancellationToken).ConfigureAwait(false)
                 : JsonSerializer.SerializeToElement(new { });
+            // Most OAuth tests only control the login RPC. Supply a fresh, eligible
+            // registration for their status preflight when no inventory was specified.
+            if (method == "mcpServerStatus/list" && response.ValueKind == JsonValueKind.Object && !response.EnumerateObject().Any())
+            {
+                JsonElement request = JsonSerializer.SerializeToElement(parameters);
+                string? name = request.TryGetProperty("serverName", out JsonElement serverName) ? serverName.GetString() : null;
+                string[] names = name is null ? ["example-mcp", "docs", "new-server"] : [name];
+                bool hasEnvironment = request.TryGetProperty("environmentId", out JsonElement environment);
+                var servers = names.Select(server =>
+                {
+                    var registration = new Dictionary<string, object?>
+                    {
+                        ["name"] = server,
+                        ["authStatus"] = "notLoggedIn",
+                        ["runtimeStatus"] = "authenticationRequired",
+                    };
+                    if (hasEnvironment)
+                    {
+                        registration["environmentId"] = environment.ValueKind == JsonValueKind.Null ? null : environment.GetString();
+                    }
+
+                    return registration;
+                });
+                response = JsonSerializer.SerializeToElement(new { data = servers });
+            }
+
             if (method == "initialize" && InitializeResponse is JsonElement initializeResponse)
             {
                 return initializeResponse.Clone();

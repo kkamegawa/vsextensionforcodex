@@ -44,6 +44,8 @@ public sealed class SlashCommandPresentationViewModel : ObservableObject
     private Func<Task>? cleared;
     private string argumentText = string.Empty;
 
+    internal event Action? SuggestionsDismissed;
+
     public SlashCommandPresentationViewModel()
     {
         MovePreviousCommand = new AsyncCommand(
@@ -382,6 +384,7 @@ public sealed class SlashCommandPresentationViewModel : ObservableObject
     private Task DismissSuggestionsAsync()
     {
         CloseSuggestions();
+        SuggestionsDismissed?.Invoke();
         StatusAnnouncement = "Slash command suggestions closed.";
         return Task.CompletedTask;
     }

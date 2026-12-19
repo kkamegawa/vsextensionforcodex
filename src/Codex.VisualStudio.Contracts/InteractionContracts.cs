@@ -271,6 +271,8 @@ public sealed class InteractionAuthStatus
 
 public sealed class McpServerAuthStatus
 {
+    public string? OperationId { get; set; }
+
     public string ServerName { get; set; } = string.Empty;
 
     public string DisplayServerName { get; set; } = string.Empty;

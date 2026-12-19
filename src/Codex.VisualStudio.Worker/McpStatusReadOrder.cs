@@ -14,6 +14,17 @@ internal sealed class McpStatusReadOrder
     private long revision;
     private DateTimeOffset? evictedFollowUpsBlockedUntil;
 
+    internal long CurrentRevision
+    {
+        get
+        {
+            lock (gate)
+            {
+                return revision;
+            }
+        }
+    }
+
     internal sealed class Query(long revision, Func<CodexSessionService.McpRegistrationKey, bool> matches)
     {
         public long Revision { get; } = revision;

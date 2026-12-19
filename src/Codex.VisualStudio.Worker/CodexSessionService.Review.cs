@@ -43,7 +43,7 @@ public sealed partial class CodexSessionService
             JsonElement created;
             try
             {
-                created = await SendRequiredOperationAsync("thread/start", parameters, TimeSpan.FromSeconds(60), cancellationToken).ConfigureAwait(false);
+                created = await SendRequiredOperationAsync(context, "thread/start", parameters, TimeSpan.FromSeconds(60), cancellationToken).ConfigureAwait(false);
             }
             catch (JsonRpcRemoteException ex)
             {
@@ -75,6 +75,11 @@ public sealed partial class CodexSessionService
 
             lock (turnStateLock)
             {
+                if (!IsCurrent(context) || pendingTurnThreadId is not null || IsMcpLoginStartingLocked(context))
+                {
+                    return ReviewCreatedNotStarted(thread, "Another operation started, so the review did not start.");
+                }
+
                 pendingTurnThreadId = thread.Id;
             }
 

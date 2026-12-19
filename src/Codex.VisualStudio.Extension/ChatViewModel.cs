@@ -367,6 +367,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         InitializeDailyUseCommands();
         InitializePresetCommands();
         SlashCommands.Configure(OnSlashSuggestionAcceptedAsync, ExecuteSlashSubmissionAsync, OnSlashCommandClearedAsync);
+        SlashCommands.SuggestionsDismissed += DismissMcpCompletion;
         SlashCommands.PropertyChanged += OnSlashCommandsPropertyChanged;
         FileSuggestions.Configure(OnFileSuggestionAcceptedAsync);
 
@@ -757,6 +758,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         get => status;
         private set
         {
+            if (!string.Equals(status.TurnId, value.TurnId, StringComparison.Ordinal)
+                || status.State != value.State
+                || status.Target?.Generation != value.Target?.Generation
+                || status.Target?.OwnerGeneration != value.Target?.OwnerGeneration
+                || !string.Equals(status.Target?.StatePartitionFingerprint, value.Target?.StatePartitionFingerprint, StringComparison.Ordinal))
+            {
+                InvalidateMcpCompletion();
+                CloseMcpLoginSuggestions();
+            }
+
             if (value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded
                 && status.State is not (WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded))
             {
@@ -768,6 +779,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             long previousOwnerGeneration = observedOwnerGeneration;
             if (SetProperty(ref status, value))
             {
+                InteractionAuthStatus?.NotifyMcpThreadChanged();
                 NotifyModelProviderPresentationChanged();
                 OnPropertyChanged(nameof(ShowWorkspaceSwitcherButton));
                 OpenWorkspacePickerCommand?.RaiseCanExecuteChanged();
@@ -815,6 +827,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     || value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded)
                 {
                     ClearLocalTurnTracking();
+                    ClearInteractionAuthConnectionState();
                 }
 
                 // Goal presentation changes notify interruptibility, so a reset already re-evaluated it.
@@ -2091,11 +2104,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         PendingInteractions.Clear();
-        InteractionAuthStatus = null;
-        IsInteractionAuthStatusExpanded = false;
-        OnPropertyChanged(nameof(HasInteractionAuthStatus));
-        OnPropertyChanged(nameof(ShowGatewayOAuthLogin));
-        OnPropertyChanged(nameof(ShowGatewayOAuthCancel));
+        ClearInteractionAuthConnectionState();
 
         ClearApprovalModeConfirmation();
         for (int index = ApprovalModes.Count - 1; index >= 0; index--)
@@ -2180,6 +2189,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
             if (selectionChanged)
             {
+                InvalidateMcpCompletion();
+                CloseMcpLoginSuggestions();
+                InteractionAuthStatus?.InvalidateMcpLoginChoices(value?.Id ?? Status.ThreadId);
                 CancelWorktreeChangesRequest(previousWorktreeRequest);
                 historyRowSelectionCleared = false;
                 OnManagedSelectedThreadChanged();
@@ -5835,7 +5847,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             await OnUiAsync(() => RemoveUserInput(ActiveUserInput!.RequestId)).ConfigureAwait(false);
         }
 
-        string text = UnescapeFinalFileToken(ComposerText);
+        string composerSnapshot = ComposerText;
+        string text = UnescapeFinalFileToken(composerSnapshot);
         SlashCommandParseResult parseResult = slashCommandParser.Parse(text);
         switch (parseResult.Kind)
         {
@@ -5845,7 +5858,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 {
                     await OnUiAsync(() =>
                     {
-                        if (IsCurrentOwner(owner))
+                        if (IsCurrentOwner(owner) && string.Equals(ComposerText, composerSnapshot, StringComparison.Ordinal))
                         {
                             SetComposerText(string.Empty);
                         }
@@ -6405,6 +6418,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void UpdateComposerSuggestions(string text)
     {
+        ClearMcpDismissalIfDraftChanged(text);
+        InvalidateMcpCompletion();
         if (TryGetFileSuggestionQuery(text, out string query))
         {
             SlashCommands.CloseSuggestions();
@@ -6494,8 +6509,17 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         string commandName = text.Substring(1, commandEnd - 1);
         if (!slashCommandCatalog.TryFind(commandName, out SlashCommandDefinition? definition)
-            || definition is null
-            || definition.Id is not (SlashCommandId.Goal
+            || definition is null)
+        {
+            return false;
+        }
+
+        if (definition.Id == SlashCommandId.Mcp)
+        {
+            return ShowMcpArgumentCompletions(text, commandEnd);
+        }
+
+        if (definition.Id is not (SlashCommandId.Goal
                 or SlashCommandId.Review
                 or SlashCommandId.Model
                 or SlashCommandId.Reasoning
@@ -6573,6 +6597,25 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (commandEnd <= 1 || !slashCommandCatalog.TryFind(text[1..commandEnd], out SlashCommandDefinition? definition)
             || definition is null)
         {
+            return;
+        }
+
+        if (definition.Id == SlashCommandId.Mcp)
+        {
+            if (!CanStartMcpLogin() || !SlashCommands.Suggestions.Contains(suggestion))
+            {
+                return;
+            }
+
+            McpCommandArgumentParser.TryGetCompletion(text, commandEnd, out int start, out int end, out _, out bool serverArgument);
+            string replacement = !serverArgument && end < text.Length && char.IsWhiteSpace(text[end])
+                ? suggestion.ArgumentValue.TrimEnd()
+                : suggestion.ArgumentValue;
+            SetComposerText(string.Concat(text.AsSpan(0, start), replacement, text.AsSpan(end)));
+            if (serverArgument)
+            {
+                SlashCommands.CloseSuggestions();
+            }
             return;
         }
 
@@ -7475,6 +7518,20 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private async Task<bool> ScheduleOrExecuteSlashCommandAsync(SlashCommandInvocation invocation)
     {
+        McpCommandArguments? mcpArguments = null;
+        if (invocation.Definition.Id == SlashCommandId.Mcp
+            && !McpCommandArgumentParser.TryParse(invocation.Arguments, out mcpArguments))
+        {
+            await ShowSlashFailureAsync("Use /mcp, /mcp login, or /mcp login <server>.").ConfigureAwait(false);
+            return false;
+        }
+
+        if (mcpArguments?.IsLogin == true && !CanStartMcpLogin())
+        {
+            await ShowSlashFailureAsync("Wait for the active turn to finish and connect before starting MCP sign-in.").ConfigureAwait(false);
+            return false;
+        }
+
         if (IsGoalStopUnresolvedFor(SelectedThread?.Id))
         {
             await ShowSlashFailureAsync("Wait for the goal stop to finish before running commands in this conversation.").ConfigureAwait(false);
@@ -7537,6 +7594,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return false;
         }
 
+        if (mcpArguments?.IsLogin == true)
+        {
+            // Login is never queued. A new turn may have started during connection.
+            return await ExecuteMcpLoginAsync(mcpArguments.ServerName, targetThreadId, owner).ConfigureAwait(false);
+        }
+
         if (providerGoalRecoveryCommand)
         {
             // Goal pause and clear do not send model input and remain available while a provider
@@ -7560,7 +7623,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             targetThreadId,
             Status.TurnId is not null,
             pendingApprovalMode is not null || permissionRecoverySnapshot is not null || permissionRecovery.IsHeld(targetThreadId));
-        if (decision.Kind == SlashCommandQueueDecisionKind.QueueFull)
+        if (decision.Kind is SlashCommandQueueDecisionKind.QueueFull or SlashCommandQueueDecisionKind.Rejected)
         {
             await ShowSlashFailureAsync(decision.Message).ConfigureAwait(false);
             return false;
@@ -10297,7 +10360,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 markdown,
                 server => StartMcpOAuthLoginAsync(server, owner),
                 operationId => DismissMcpOAuthLoginAsync(operationId, owner),
-                actionId => OpenAuthorizationUrlAsync(actionId, owner));
+                actionId => OpenAuthorizationUrlAsync(actionId, owner),
+                threadId => IsCurrentMcpThread(threadId, owner));
         }
         else
         {
@@ -10705,14 +10769,36 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             ? OpenAuthorizationUrlAsync(actionId, CaptureOwnerSnapshot())
             : Task.CompletedTask;
 
-    private async Task StartMcpOAuthLoginAsync(McpServerAuthStatus server, OwnerSnapshot owner)
+    private async Task<bool> StartMcpOAuthLoginAsync(McpServerAuthStatus server, OwnerSnapshot owner)
     {
-        if (!IsCurrentOwner(owner) || server.IsRegistrationAmbiguous || string.IsNullOrWhiteSpace(server.ServerName))
+        if (!IsCurrentMcpThread(server.ThreadId, owner) || server.IsRegistrationAmbiguous || string.IsNullOrWhiteSpace(server.ServerName))
         {
-            return;
+            return false;
         }
 
-        string? expectedThreadId = server.ThreadId ?? SelectedThread?.Id;
+        if (!CanStartMcpLogin())
+        {
+            await ShowSlashFailureAsync("Wait for the active turn to finish and connect before starting MCP sign-in.").ConfigureAwait(false);
+            return false;
+        }
+
+        string? expectedThreadId = server.ThreadId ?? SelectedThread?.Id ?? Status.ThreadId;
+        long selectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
+        McpServerAuthPresentationViewModel? previous = null;
+        long previousRevision = 0;
+        await OnUiAsync(() =>
+        {
+            if (IsCurrentOwner(owner))
+            {
+                previous = InteractionAuthStatus?.McpServers.FirstOrDefault(item => item.MatchesServer(server));
+                previousRevision = previous?.StatusRevision ?? 0;
+            }
+        }).ConfigureAwait(false);
+        if (!IsCurrentMcpThread(expectedThreadId, owner) || !CanStartMcpLogin()
+            || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration))
+        {
+            return false;
+        }
 
         try
         {
@@ -10725,28 +10811,68 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     ThreadId = expectedThreadId,
                 }, owner),
                 lifetime.Token).ConfigureAwait(false);
+            bool accepted = false;
             await OnUiAsync(() =>
             {
-                if (!IsCurrentOwner(owner) || InteractionAuthStatus is null)
+                if (!IsCurrentOwner(owner)
+                    || !string.Equals(result.ServerName, server.ServerName, StringComparison.Ordinal)
+                    || (server.HasRegistrationIdentity
+                        && (!result.HasRegistrationIdentity || !string.Equals(result.EnvironmentId, server.EnvironmentId, StringComparison.Ordinal)))
+                    || (result.ThreadId is not null && !string.Equals(result.ThreadId, expectedThreadId, StringComparison.Ordinal)))
                 {
                     return;
                 }
 
-                McpServerAuthPresentationViewModel? serverPresentation = InteractionAuthStatus.McpServers
-                    .FirstOrDefault(item => item.MatchesServer(new McpServerAuthStatus
+                McpServerAuthPresentationViewModel? serverPresentation = InteractionAuthStatus?.McpServers
+                    .FirstOrDefault(item => item.MatchesServer(server));
+                if (serverPresentation is not null
+                    && (!ReferenceEquals(serverPresentation, previous) || serverPresentation.StatusRevision != previousRevision))
+                {
+                    // A notification or a newer action superseded the RPC response.
+                    serverPresentation.MergeMatchingLoginOperation(result);
+                    accepted = serverPresentation.HasLiveLoginOperation
+                        || serverPresentation.State is InteractionAuthState.LoginPending or InteractionAuthState.Authenticated;
+                    return;
+                }
+
+                if (previous is not null && serverPresentation is null)
+                {
+                    return;
+                }
+
+                if (InteractionAuthStatus is null)
+                {
+                    SetInteractionAuthStatus(new InteractionAuthStatus
                     {
-                        ServerName = result.ServerName,
-                        HasRegistrationIdentity = result.HasRegistrationIdentity,
-                        EnvironmentId = result.EnvironmentId,
-                        ThreadId = result.ThreadId,
-                    }, expectedThreadId));
+                        IsLocal = !IsRemoteTarget,
+                        State = InteractionAuthState.Unavailable,
+                        Message = "MCP sign-in status.",
+                    }, owner);
+                }
+
+                if (InteractionAuthStatus is null)
+                {
+                    return;
+                }
+
+                if (serverPresentation is null)
+                {
+                    InteractionAuthStatus.ShowMcpLoginChoices([server]);
+                    serverPresentation = InteractionAuthStatus.McpServers
+                        .FirstOrDefault(item => item.MatchesServer(server));
+                }
+
                 serverPresentation?.Update(result, markdown);
+                IsInteractionAuthStatusExpanded = true;
+                accepted = result.State is InteractionAuthState.LoginPending or InteractionAuthState.Authenticated;
             }).ConfigureAwait(false);
+            return accepted && IsCurrentOwner(owner);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
+            return false;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             await OnUiAsync(() =>
             {
@@ -10754,10 +10880,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 {
                     Items.Add(new ChatItemViewModel(
                         "Status",
-                        markdown.ToSafeText("MCP sign-in could not start (" + ex.GetType().Name + ")."),
+                        "MCP sign-in could not start. Refresh MCP status before retrying. A previous CLI sign-in may still be active.",
                         ConversationEventKind.ItemCompleted));
                 }
             }).ConfigureAwait(false);
+            return false;
         }
     }
 
