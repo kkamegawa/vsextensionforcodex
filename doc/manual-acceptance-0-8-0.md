@@ -1,11 +1,11 @@
-﻿# Version 0.8.0.0 manual acceptance
+﻿# VSIX manual acceptance
 
 Use this checklist with the Release VSIX and record each result independently. The automated checks and simulated failures do not establish live acceptance. The CLI recommendation remains 0.177.3 until the required live approval, permission and connection checks pass.
 
 ## Preparation
 
 1. Use a disposable workspace and a dedicated Visual Studio 2026 test environment, with a test account and access to the intended servers. Record the VS version, architecture, VSIX version and CLI version for each run. Test Windows x64 and Arm64 separately.
-2. Install the 0.8.0.0 Release VSIX into the intended test instance. Confirm the installed version in **Extensions > Manage Extensions** and open **View > Codex**. For development, the SDK can deploy the startup project to the Experimental Instance with F5. Record F5 results separately from the packaged VSIX.
+2. Install the Release VSIX selected for this test into the intended test instance. Confirm the installed version in **Extensions > Manage Extensions** and open **View > Codex**. For development, the SDK can deploy the startup project to the Experimental Instance with F5. Record F5 results separately from the packaged VSIX.
 3. Run local read-only chat with CLI 0.171.0 and 0.179.0 where available. Also record the recommended 0.177.3 setup. Verify Ready, the reported version and a streamed response. Use the existing setup guide for installation and authentication.
 4. Prepare isolated test profiles and controlled server/proxy fixtures for failures. Obtain authorization before changing any sandbox or connection setting. Do not use production data or record tokens, credentials, raw traffic or sensitive notice text.
 
