@@ -195,6 +195,8 @@ Agent の権限には **Ask for approval**、**Approve on my behalf**、**Full a
 
 管理されたワークスペース通知は **Next** で切り替え、**閉じる**（Dismiss）で現在の通知を非表示にします。通知文のリンクは操作できないテキストとして表示します。閉じた通知は接続先、アカウント、ワークスペースに応じたハッシュで保存します。安定した所有者情報や保存先が使えない場合はメモリ内に保持します。同じ ID でも内容が変わると再表示します。読み取りが 3 回連続で失敗した場合、または最初の失敗から 15 分経過した場合は、先に到達した条件で古い通知を非表示にします。読み取り成功時に失敗期間をリセットします。[設計](app-server-0-179-design_ja.md)を参照してください。
 
+リリースの検証は[手動受け入れテスト](manual-acceptance-0-8-0_ja.md)を参照してください。
+
 ### Windows sandbox
 
 **Windows sandbox** パネルで、ローカル app-server のバックエンドを **Follow Codex configuration**、**Prefer MXC**、**Require MXC**、**Do not use MXC** から選択します。選択は次回のローカル app-server 起動時に反映されます。**Check sandbox status** は windows.allow_mxc を取得できる場合に報告し、管理要件も表示します。値がない場合は不明で、App Server は MXC が必須かどうかを公開しません。**Start setup** は legacy の elevated／unelevated の setup を実行します。MXC には setup は不要です。**Do not use MXC** は CLI 0.170.0 以上が必要で、ローカル起動時に windows.allow_mxc=false を渡します。いずれもローカル専用で、リモートホストの設定は行いません。各設定の動作は [README の FAQ](../README_ja.md#faq) を参照してください。

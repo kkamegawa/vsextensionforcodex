@@ -195,6 +195,8 @@ Use `/mcp` to inspect status during a turn. MCP sign-in can start only when no t
 
 Use **Next** to cycle through managed workspace announcements and **Dismiss** to hide the current one. Links in announcement text are displayed as inert text. Dismissals are stored as hashes scoped to the endpoint, account and workspace, with an in-memory fallback when stable identity or storage is unavailable. Changed content under the same ID appears again. After three consecutive read failures or 15 minutes from the first failure, whichever comes first, stale announcements disappear. A successful read resets the failure period. See the [design](app-server-0-179-design.md).
 
+For release verification, follow the [manual acceptance checklist](manual-acceptance-0-8-0.md).
+
 ### Windows sandbox
 
 The **Windows sandbox** panel selects the local app-server backend: **Follow Codex configuration**, **Prefer MXC**, **Require MXC**, or **Do not use MXC**. The choice applies the next time the local app-server starts. **Check sandbox status** reports windows.allow_mxc when available and shows managed requirements; missing values are unknown, and the App Server does not expose whether MXC is required. **Start setup** runs the legacy elevated/unelevated setup; MXC needs no setup. **Do not use MXC** requires CLI 0.170.0 or later and passes windows.allow_mxc=false to local startup. These are local-only operations; they do not configure a remote host. See the [README FAQ](../README.md#faq) for what each backend setting does.
