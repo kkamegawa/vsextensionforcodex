@@ -1377,9 +1377,11 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private InteractionAuthStatus CreateInteractionAuthStatus(ConnectionContext context)
     {
         lock (context.InteractionAuthLock)
+        lock (context.McpOAuthCompletionLock)
         {
             return new InteractionAuthStatus
             {
+                SnapshotRevision = ++context.InteractionAuthSnapshotRevision,
                 IsLocal = context.IsLocal,
                 IsSupported = context.GatewayOAuthReadSucceeded,
                 ModelProviderId = context.GatewayOAuthProviderId ?? context.GatewayOAuthRequestProviderId,
@@ -1555,7 +1557,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             parameters["modelProvider"] = normalizedProviderId;
         }
-        long permissionRevision = BeginThreadSelection(context);
+        using ThreadSelectionLease permissionSelection = BeginThreadSelection(context);
         JsonElement result = await SendAsync("thread/start", parameters, cancellationToken, credentialAlreadyChecked: true).ConfigureAwait(false);
         ReadEffectiveTurnSettings(result, out string? reasoningEffort, out string? serviceTier);
         string? threadId = GetString(result.GetProperty("thread"), "id");
@@ -1565,7 +1567,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }
         lock (turnStateLock)
         {
-            EffectiveThreadPermissions permissions = CompleteThreadSelectionLocked(context, threadId, result, permissionRevision);
+            EffectiveThreadPermissions permissions = CompleteThreadSelectionLocked(context, threadId, result, permissionSelection.Revision);
             ThreadSummary summary = ReadThread(result.GetProperty("thread"), permissions.Approval, reasoningEffort, serviceTier);
             ResetTurnStateForThread(summary.Id);
             activeProviderThread = summary;
@@ -2013,7 +2015,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         ConnectionContext context = RequireContext();
         string? normalizedProviderId = NormalizeOptionalProviderId(modelProviderId);
         await EnsureCredentialReadyForProviderAsync(context, normalizedProviderId, cancellationToken).ConfigureAwait(false);
-        long permissionRevision = BeginThreadSelection(context);
+        using ThreadSelectionLease permissionSelection = BeginThreadSelection(context);
         JsonElement result = await SendAsync(
             "thread/resume",
             new { threadId, excludeTurns = true },
@@ -2028,7 +2030,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         lock (turnStateLock)
         {
-            EffectiveThreadPermissions permissions = CompleteThreadSelectionLocked(context, threadId, result, permissionRevision);
+            EffectiveThreadPermissions permissions = CompleteThreadSelectionLocked(context, threadId, result, permissionSelection.Revision);
             ThreadSummary summary = ReadThread(result.GetProperty("thread"), permissions.Approval, reasoningEffort, serviceTier);
             ResetTurnStateForThread(summary.Id);
             activeProviderThread = summary;
@@ -2653,9 +2655,10 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         lock (turnStateLock)
         {
-            if (threadMutationsInFlight.Contains((context.Generation, request.ThreadId)))
+            EnsureCurrent(context);
+            if (pendingTurnThreadId is not null || threadMutationsInFlight.Contains((context.Generation, request.ThreadId)))
             {
-                throw new InvalidOperationException("A conversation operation is in progress for this conversation.");
+                throw new InvalidOperationException("A turn start is in progress or a conversation operation is running.");
             }
 
             if (IsMcpLoginStartingLocked(context))
@@ -2709,15 +2712,35 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 }
             }
         }
-        catch (OperationCanceledException) when (!requestMayHaveBeenDispatched && cancellationToken.IsCancellationRequested)
+        catch (JsonRpcRemoteException)
         {
+            // The server explicitly rejected the turn.
+            throw;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            if (requestMayHaveBeenDispatched)
+            {
+                lock (turnStateLock)
+                {
+                    bool targetTurnIsActive = ActiveTurnId is not null
+                        && string.Equals(ActiveThreadId, request.ThreadId, StringComparison.Ordinal);
+                    if (IsCurrent(context) && !targetTurnIsActive)
+                    {
+                        unconfirmedTurnThreadId = request.ThreadId;
+                    }
+                }
+            }
+
             throw;
         }
         catch (Exception ex)
         {
             lock (turnStateLock)
             {
-                if (IsCurrent(context) && ActiveTurnId is null)
+                bool targetTurnIsActive = ActiveTurnId is not null
+                    && string.Equals(ActiveThreadId, request.ThreadId, StringComparison.Ordinal);
+                if (IsCurrent(context) && !targetTurnIsActive)
                 {
                     unconfirmedTurnThreadId = request.ThreadId;
                 }
@@ -2729,7 +2752,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             lock (turnStateLock)
             {
-                if (string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
+                if (IsCurrent(context) && string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
                 {
                     pendingTurnThreadId = null;
                 }
@@ -2963,7 +2986,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         {
             lock (turnStateLock)
             {
-                if (string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
+                if (IsCurrent(context) && string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
                 {
                     pendingTurnThreadId = null;
                 }
@@ -3031,7 +3054,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             };
         }
 
-        long permissionRevision = BeginThreadSelection(context);
+        using ThreadSelectionLease permissionSelection = BeginThreadSelection(context);
         object parameters = request.CreateLinkedFork
             ? new { threadId = request.ThreadId, attachToSource = true, excludeTurns = true }
             : new { threadId = request.ThreadId };
@@ -3063,7 +3086,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         string forkedThreadId = GetString(threadElement, "id")!;
         lock (turnStateLock)
         {
-            EffectiveThreadPermissions permissions = CompleteThreadSelectionLocked(context, forkedThreadId, result, permissionRevision);
+            EffectiveThreadPermissions permissions = CompleteThreadSelectionLocked(context, forkedThreadId, result, permissionSelection.Revision);
             ThreadSummary thread = ReadThread(threadElement, permissions.Approval, reasoningEffort, serviceTier);
             if (request.CreateLinkedFork)
             {
@@ -3244,6 +3267,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         const int pageSize = 100;
         const int maximumPages = 100;
         const int maximumServers = pageSize * maximumPages;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
         bool environmentIdentityEnabled = IsMcpEnvironmentIdentityEnabled(context);
         var pages = new List<JsonElement>();
         int itemCount = 0;
@@ -3251,8 +3276,18 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         var observedCursors = new HashSet<string>(StringComparer.Ordinal);
         string? cursor = null;
 
+        void CheckInventoryDeadline()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (deadline.IsCancellationRequested)
+            {
+                throw new TimeoutException("The MCP server inventory exceeded its total time limit.");
+            }
+        }
+
         for (int pageNumber = 0; pageNumber < maximumPages; pageNumber++)
         {
+            CheckInventoryDeadline();
             var parameters = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["cursor"] = cursor,
@@ -3270,12 +3305,21 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 parameters["environmentId"] = environmentId;
             }
 
-            JsonElement page = await SendRequiredOperationAsync(
-                context,
-                "mcpServerStatus/list",
-                parameters,
-                TimeSpan.FromSeconds(30),
-                cancellationToken).ConfigureAwait(false);
+            JsonElement page;
+            try
+            {
+                page = await SendRequiredOperationAsync(
+                    context,
+                    "mcpServerStatus/list",
+                    parameters,
+                    TimeSpan.FromSeconds(30),
+                    deadline.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+            {
+                throw new TimeoutException("The MCP server inventory exceeded its total time limit.");
+            }
+            CheckInventoryDeadline();
             if (page.ValueKind != JsonValueKind.Object
                 || !page.TryGetProperty("data", out JsonElement data)
                 || data.ValueKind != JsonValueKind.Array)
@@ -3310,6 +3354,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             if (!page.TryGetProperty("nextCursor", out JsonElement nextCursor)
                 || nextCursor.ValueKind == JsonValueKind.Null)
             {
+                CheckInventoryDeadline();
                 var servers = new List<McpServerStatusInfo>();
                 HashSet<McpRegistrationKey>? observedStatuses = requireAuthoritativeStatus ? [] : null;
                 lock (context.McpOAuthCompletionLock)
@@ -6051,10 +6096,25 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         catch (OperationCanceledException) when (context.Lifetime.IsCancellationRequested)
         {
         }
-        catch (Exception ex) when (IsCurrent(context))
+        catch (Exception ex)
         {
+            if (!IsCurrent(context))
+            {
+                return;
+            }
+
             WorkerDiagnostics.Write("MCP status reconciliation failed", ex);
-            await EmitInteractionAuthStatusAsync(context, context.Lifetime.Token).ConfigureAwait(false);
+            try
+            {
+                await EmitInteractionAuthStatusAsync(context, context.Lifetime.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (context.Lifetime.IsCancellationRequested)
+            {
+            }
+            catch (Exception publishError)
+            {
+                WorkerDiagnostics.Write("MCP status publication failed", publishError);
+            }
         }
     }
 
@@ -8723,9 +8783,10 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             {
                 lock (context.McpOAuthCompletionLock)
                 {
-                    bool canApply = query is null || context.McpStatusOrder.TryApply(
-                        query, registrationKey, hasRuntimeStatus ? runtimeStatus : null, startupDurationMs);
-                    if (!canApply)
+                    bool matches = query?.Matches(registrationKey) ?? true;
+                    bool canApply = matches && (query is null || context.McpStatusOrder.TryApply(
+                        query, registrationKey, hasRuntimeStatus ? runtimeStatus : null, startupDurationMs));
+                    if (!canApply && matches)
                     {
                         // A superseded inventory cannot confirm authentication or details.
                         // While login is active, a newer uncorrelated ready notification
@@ -8747,7 +8808,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                             startupDurationMs = duration;
                         }
                     }
-                    else
+                    else if (canApply)
                     {
                         if (hasRuntimeStatus)
                         {
@@ -10025,11 +10086,15 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public string? GatewayLoginAttemptId { get; set; }
         public InteractionAuthState GatewayOAuthState { get; set; } = InteractionAuthState.Checking;
         public Lock InteractionAuthLock { get; } = new();
+        public long InteractionAuthSnapshotRevision;
         public Lock McpOAuthCompletionLock { get; } = new();
+        public HashSet<McpRegistrationKey> McpOAuthDispatchesInFlight { get; } = [];
         public McpStatusReadOrder McpStatusOrder { get; } = new();
         public long PermissionRevision;
         public long ThreadSelectionRevision;
-        public long PermissionOverflowRevision;
+        public bool ThreadSelectionPending;
+        public bool ThreadSelectionEvictionOverflow;
+        public HashSet<string> ThreadSelectionEvictions { get; } = new(StringComparer.Ordinal);
         public Dictionary<string, (long Revision, EffectiveThreadPermissions Permissions)> ThreadPermissions { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<McpRegistrationKey, McpServerAuthStatus> McpAuthStatuses { get; } = new();
         public ConcurrentDictionary<McpRegistrationKey, McpStartupRuntimeStatusSnapshot> McpStartupRuntimeStatuses { get; } = new();

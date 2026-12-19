@@ -4585,7 +4585,7 @@ public sealed partial class CodexSessionServiceTests
             return service.ResolveApprovalAsync(new ResolveApprovalRequest
             {
                 RequestId = request.RequestId,
-                Decision = request.IsAdditionalApproval ? ApprovalDecision.AcceptForSession : ApprovalDecision.AcceptForSession,
+                Decision = ApprovalDecision.AcceptForSession,
             }, cancellationToken);
         };
         await service.InitializeAsync(connection, Options(), CancellationToken.None);

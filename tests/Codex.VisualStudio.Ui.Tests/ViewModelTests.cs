@@ -2405,6 +2405,54 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_HydrationHandlesNewerMatchingSnapshotWithoutOverwritingChangedOperation()
+    {
+        foreach (bool operationChanged in new[] { false, true })
+        {
+            var bridge = new FakeWorkerBridge();
+            using var vm = new ChatViewModel(bridge, autoConnect: false);
+            await bridge.PublishStateAsync(ReadyOwnerStatus(1, "auth-owner-hydration-order"));
+            vm.SelectedThread = new ThreadSummary { Id = "thread-1" };
+            InteractionAuthStatus Snapshot(long revision, string operationId) => new()
+            {
+                SnapshotRevision = revision, IsLocal = true, IsSupported = true, McpEnvironmentIdentityEnabled = true,
+                McpServers =
+                [
+                    new McpServerAuthStatus
+                    {
+                        ServerName = "docs", DisplayServerName = "docs", ThreadId = "thread-1",
+                        OperationId = operationId, State = InteractionAuthState.LoginPending,
+                    },
+                ],
+            };
+            bridge.ReadGatewayOAuthHandler = (_, _) => Task.FromResult(Snapshot(10, "operation-a"));
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var inventory = new TaskCompletionSource<McpServerListResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // This test controls completion of the inventory RPC.
+            bridge.ListMcpServersHandler = (_, _) =>
+            {
+                started.TrySetResult();
+                return inventory.Task;
+            };
+            MethodInfo readStatus = typeof(ChatViewModel).GetMethod("ReadGatewayOAuthAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            Task read = (Task)readStatus.Invoke(vm, null)!;
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+#pragma warning restore VSTHRD003
+            await bridge.PublishInteractionAuthStatusAsync(Snapshot(20, operationChanged ? "operation-b" : "operation-a"));
+            inventory.TrySetResult(new McpServerListResult
+            {
+                Servers = [new McpServerStatusInfo { Name = "docs", HasRegistrationIdentity = true, EnvironmentId = "env-a" }],
+            });
+#pragma warning disable VSTHRD003 // This task is the private read invoked above.
+            await read.WaitAsync(TimeSpan.FromSeconds(2));
+#pragma warning restore VSTHRD003
+            McpServerAuthPresentationViewModel row = vm.InteractionAuthStatus!.McpServers.Single();
+            Assert.AreEqual(!operationChanged, row.HasRegistrationIdentity);
+            Assert.AreEqual(InteractionAuthState.LoginPending, row.State);
+        }
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_ReadGatewayOAuth_PinsHydratedThreadAndPreservesPendingAction()
     {
         var bridge = new FakeWorkerBridge();
@@ -2734,6 +2782,49 @@ public sealed partial class ViewModelTests
             "SetInteractionAuthStatus notification updates must keep an identity-less same-name row ambiguous.");
         Assert.IsFalse(rows[0].LoginCommand.CanExecute,
             "A Worker status notification without a registration identity cannot enable a name-only action.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_IgnoresStaleAuthSnapshotsWithoutDroppingNewMcpRows()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "auth-owner-snapshot-order"));
+        await bridge.PublishInteractionAuthStatusAsync(new InteractionAuthStatus
+        {
+            SnapshotRevision = 10, IsLocal = true, IsSupported = true,
+            State = InteractionAuthState.ReauthenticationRequired,
+        });
+        bridge.LoginGatewayOAuthHandler = (_, _) => Task.FromResult(new InteractionAuthStatus
+        {
+            SnapshotRevision = 30, IsLocal = true, IsSupported = true,
+            State = InteractionAuthState.LoginPending,
+        });
+        await RunCommandAsync(vm.LoginGatewayOAuthCommand);
+
+        await bridge.PublishInteractionAuthStatusAsync(new InteractionAuthStatus
+        {
+            SnapshotRevision = 25, IsLocal = true, IsSupported = true,
+            State = InteractionAuthState.Failed,
+            McpServers =
+            [
+                new McpServerAuthStatus
+                {
+                    ServerName = "docs", DisplayServerName = "docs", HasRegistrationIdentity = true,
+                    EnvironmentId = "env-a", State = InteractionAuthState.Authenticated,
+                },
+            ],
+        });
+        Assert.AreEqual(InteractionAuthState.LoginPending, vm.InteractionAuthStatus!.State);
+        Assert.AreEqual(InteractionAuthState.Authenticated, vm.InteractionAuthStatus.McpServers.Single().State);
+
+        await bridge.PublishInteractionAuthStatusAsync(new InteractionAuthStatus
+        {
+            SnapshotRevision = 20, IsLocal = true, IsSupported = true,
+            State = InteractionAuthState.Failed,
+        });
+        Assert.AreEqual(InteractionAuthState.LoginPending, vm.InteractionAuthStatus.State);
+        Assert.AreEqual(InteractionAuthState.Authenticated, vm.InteractionAuthStatus.McpServers.Single().State);
     }
 
     [TestMethod]

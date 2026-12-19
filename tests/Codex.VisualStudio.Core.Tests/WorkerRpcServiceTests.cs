@@ -512,6 +512,63 @@ public sealed class WorkerRpcServiceTests
     }
 
     [TestMethod]
+    [DataRow("g::1", "g[endpoint redacted]")]
+    [DataRow("zab::1", "z[endpoint redacted]")]
+    [DataRow("a//host", "a[endpoint redacted]")]
+    [DataRow("[::1]localhost:4312,::1;//host", "[endpoint redacted][endpoint redacted],[endpoint redacted];[endpoint redacted]")]
+    public async Task ListModelProviders_RedactsAdjacentAddressCandidates(string message, string expected)
+    {
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(-32000, message),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(expected, exception.Message);
+    }
+
+    [TestMethod]
+    public async Task ListModelProviders_RejectsOversizedRemoteErrorWithoutExposingDetails()
+    {
+        string message = "https://private.example.invalid/token " + new string('x', 16 * 1024);
+        var connection = new StubConnection
+        {
+            Handler = method => method switch
+            {
+                "initialize" => JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.174.0" }),
+                "modelProvider/list" => throw new JsonRpcRemoteException(-32000, message),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        var redactor = new SecretRedactor();
+        var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await using var worker = new WorkerRpcService(redactor, new FakeProcessHost(connection), session);
+        await worker.ConnectAsync(Options(), CancellationToken.None);
+
+        LocalRpcException exception = await Assert.ThrowsExactlyAsync<LocalRpcException>(
+            () => worker.ListModelProvidersAsync(
+                Scoped(worker, new ListModelProvidersRequest()),
+                CancellationToken.None));
+
+        Assert.AreEqual(WorkerErrorCodes.UpstreamOperationFailed, exception.ErrorCode);
+        Assert.AreEqual("The app-server returned an error whose details could not be safely processed.", exception.Message);
+        Assert.IsNull(exception.ErrorData);
+    }
+
+    [TestMethod]
     public async Task ListModelProviders_PreservesNamespacesAndFileDiagnosticsWhileRedactingBareHost()
     {
         const string message = "file=Foo.Bar.Baz.cs:12,Program.cs:12,index.js:10,app.go:42,script.pl:12 array=args[0] [face] request.name,config.info,opts.local,Foo.Internal,Foo.Test,script.pl Version=1.0.0.0 ProductVersion=2.1.0.0 requires version 3.2.1.0 assembly 1.0.0.0 Culture=neutral,PublicKeyToken=abc,Version=4.3.2.1 ASP.NET,VB.Net,System.Net,Foo.Com,x.es,x.co,x.ar,Microsoft.Extensions.AI,Microsoft.Windows.SDK.NET,Foo.Bar.IO endpoint=API.EXAMPLE.COM.";

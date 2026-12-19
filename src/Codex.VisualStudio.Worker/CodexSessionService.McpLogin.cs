@@ -61,7 +61,7 @@ public sealed partial class CodexSessionService
             {
                 EnsureCurrent(context);
                 PurgeExpiredMcpOAuthOperationsLocked(context);
-                if (context.McpOAuthOperationsByServer.ContainsKey(key))
+                if (context.McpOAuthOperationsByServer.ContainsKey(key) || context.McpOAuthDispatchesInFlight.Contains(key))
                 {
                     throw new InvalidOperationException("MCP sign-in is already in progress or changed. Refresh status before retrying.");
                 }
@@ -179,24 +179,41 @@ public sealed partial class CodexSessionService
             }
 
             await EnsureCredentialReadyForProviderAsync(context, null, cancellationToken).ConfigureAwait(false);
-            Task<JsonElement> response;
-            lock (context.McpOAuthCompletionLock)
+            lock (turnStateLock)
             {
-                EnsureCurrent(context);
-                PurgeExpiredMcpOAuthOperationsLocked(context);
-                if (!IsActiveMcpOAuthOperationLocked(context, operation))
+                EnsureMcpLoginAllowedDuringTurnLocked(context);
+                lock (context.McpOAuthCompletionLock)
                 {
-                    return CreateUnavailableMcpOAuthStatus(context, operation, "The local authorization wait has ended.");
-                }
+                    EnsureCurrent(context);
+                    PurgeExpiredMcpOAuthOperationsLocked(context);
+                    if (!IsActiveMcpOAuthOperationLocked(context, operation))
+                    {
+                        return CreateUnavailableMcpOAuthStatus(context, operation, "The local authorization wait has ended.");
+                    }
 
-                cancellationToken.ThrowIfCancellationRequested();
-                operation.DispatchRevision = context.McpStatusOrder.CurrentRevision;
-                operation.Dispatched = true;
-                response = context.Connection.SendRequestAsync("mcpServer/oauth/login", parameters, TimeSpan.FromSeconds(60), cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    operation.DispatchRevision = context.McpStatusOrder.CurrentRevision;
+                    operation.Dispatched = true;
+                    context.McpOAuthDispatchesInFlight.Add(key);
+                }
             }
 
-            result = await response.ConfigureAwait(false);
-            EnsureCurrent(context);
+            // Sending can execute synchronous transport code. Keep the reservation until
+            // the request finishes, even if the local operation is dismissed meanwhile.
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                result = await context.Connection.SendRequestAsync(
+                    "mcpServer/oauth/login", parameters, TimeSpan.FromSeconds(60), cancellationToken).ConfigureAwait(false);
+                EnsureCurrent(context);
+            }
+            finally
+            {
+                lock (context.McpOAuthCompletionLock)
+                {
+                    context.McpOAuthDispatchesInFlight.Remove(key);
+                }
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -222,15 +239,20 @@ public sealed partial class CodexSessionService
                     || ex.Message.Contains("address in use", StringComparison.OrdinalIgnoreCase)
                     || ex.Message.Contains("listener is busy", StringComparison.OrdinalIgnoreCase)
                     || ex.Message.Contains("10048", StringComparison.Ordinal));
+            bool outcomeUnknown = operation.Dispatched && ex is not JsonRpcRemoteException;
             string message = listenerBusy
                 ? "The sign-in listener is busy. A previous sign-in may still be active. Check status and retry manually later."
-                : "MCP server authorization could not be started. Check status before retrying.";
-            await FinishMcpOAuthWaitAsync(context, operation, message).ConfigureAwait(false);
-            return CreateUnavailableMcpOAuthStatus(context, operation, message, InteractionAuthState.Failed);
+                : outcomeUnknown
+                    ? "The sign-in start outcome is unknown. Server sign-in may still be active. Refresh status before retrying."
+                    : "MCP server authorization could not be started. Check status before retrying.";
+            InteractionAuthState state = outcomeUnknown ? InteractionAuthState.Unavailable : InteractionAuthState.Failed;
+            await FinishMcpOAuthWaitAsync(context, operation, message, state).ConfigureAwait(false);
+            return CreateUnavailableMcpOAuthStatus(context, operation, message, state);
         }
 
         bool earlySucceeded = false;
         bool applyEarly = false;
+        bool invalidAuthorizationUrl = false;
         lock (context.McpOAuthCompletionLock)
         {
             PurgeExpiredMcpOAuthOperationsLocked(context);
@@ -274,27 +296,35 @@ public sealed partial class CodexSessionService
                     ReleaseMcpOAuthOperationLocked(context, operation);
                     SetMcpOAuthWaitStatusLocked(context, operation, InteractionAuthState.Failed,
                         "The MCP server did not provide a valid authorization link. Check status before retrying.");
-                    return GetMcpOAuthLoginStatus(context, operation);
+                    invalidAuthorizationUrl = true;
                 }
-
-                operation.ActionId = info.ActionId;
-                context.AuthorizationActionOwners[info.ActionId] = operation.OperationId;
-                context.McpAuthStatuses.TryGetValue(key, out McpServerAuthStatus? previous);
-                var status = new McpServerAuthStatus
+                else
                 {
-                    ServerName = serverName,
-                    DisplayServerName = redactor.Redact(serverName) ?? string.Empty,
-                    HasRegistrationIdentity = hasRegistrationIdentity,
-                    EnvironmentId = environmentId,
-                    DisplayEnvironmentId = environmentId is null ? null : redactor.Redact(environmentId),
-                    ThreadId = request.ThreadId,
-                    State = operation.NotificationObserved && previous is not null ? previous.State : InteractionAuthState.LoginPending,
-                    Message = operation.NotificationObserved && previous is not null ? previous.Message : "MCP server authorization is waiting for completion.",
-                    OriginDisplay = redactor.Redact(info.OriginDisplay),
-                    OpenAuthorizationActionId = info.ActionId,
-                };
-                TryStoreMcpAuthStatus(context, key, status);
+                    operation.ActionId = info.ActionId;
+                    context.AuthorizationActionOwners[info.ActionId] = operation.OperationId;
+                    context.McpAuthStatuses.TryGetValue(key, out McpServerAuthStatus? previous);
+                    var status = new McpServerAuthStatus
+                    {
+                        ServerName = serverName,
+                        DisplayServerName = redactor.Redact(serverName) ?? string.Empty,
+                        HasRegistrationIdentity = hasRegistrationIdentity,
+                        EnvironmentId = environmentId,
+                        DisplayEnvironmentId = environmentId is null ? null : redactor.Redact(environmentId),
+                        ThreadId = request.ThreadId,
+                        State = operation.NotificationObserved && previous is not null ? previous.State : InteractionAuthState.LoginPending,
+                        Message = operation.NotificationObserved && previous is not null ? previous.Message : "MCP server authorization is waiting for completion.",
+                        OriginDisplay = redactor.Redact(info.OriginDisplay),
+                        OpenAuthorizationActionId = info.ActionId,
+                    };
+                    TryStoreMcpAuthStatus(context, key, status);
+                }
             }
+        }
+
+        if (invalidAuthorizationUrl)
+        {
+            await PublishMcpOAuthStatusAsync(context).ConfigureAwait(false);
+            return GetMcpOAuthLoginStatus(context, operation);
         }
 
         if (applyEarly)
@@ -303,7 +333,7 @@ public sealed partial class CodexSessionService
         }
         else
         {
-            await EmitInteractionAuthStatusAsync(context, cancellationToken).ConfigureAwait(false);
+            await PublishMcpOAuthStatusAsync(context).ConfigureAwait(false);
         }
 
         return GetMcpOAuthLoginStatus(context, operation);
@@ -328,7 +358,7 @@ public sealed partial class CodexSessionService
 
         if (changed)
         {
-            await EmitInteractionAuthStatusAsync(context, cancellationToken).ConfigureAwait(false);
+            await PublishMcpOAuthStatusAsync(context).ConfigureAwait(false);
         }
     }
 
@@ -337,14 +367,20 @@ public sealed partial class CodexSessionService
         lock (context.McpOAuthCompletionLock)
         {
             PurgeExpiredMcpOAuthOperationsLocked(context);
-            return context.McpOAuthOperations.Values.Any(operation => !operation.ResponseReceived);
+            return context.McpOAuthDispatchesInFlight.Count > 0
+                || context.McpOAuthOperations.Values.Any(operation => !operation.ResponseReceived);
         }
     }
 
     private void EnsureMcpLoginAllowedDuringTurnLocked(ConnectionContext context)
     {
         EnsureCurrent(context);
-        if (ActiveTurnId is not null || pendingTurnThreadId is not null || unconfirmedTurnThreadId is not null
+        if (unconfirmedTurnThreadId is not null)
+        {
+            throw new InvalidOperationException("The previous turn start is unconfirmed. Reconnect before retrying MCP sign-in.");
+        }
+
+        if (ActiveTurnId is not null || pendingTurnThreadId is not null
             || knownBusyThreadIds.Any(key => key.ConnectionGeneration == context.Generation))
         {
             throw new InvalidOperationException("MCP sign-in cannot start while a turn is active. Wait for the turn to finish.");
@@ -457,7 +493,7 @@ public sealed partial class CodexSessionService
 
         if (changed)
         {
-            await EmitInteractionAuthStatusAsync(context, CancellationToken.None).ConfigureAwait(false);
+            await PublishMcpOAuthStatusAsync(context).ConfigureAwait(false);
         }
     }
 

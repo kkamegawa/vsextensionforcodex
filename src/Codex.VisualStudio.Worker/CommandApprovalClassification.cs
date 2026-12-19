@@ -41,6 +41,11 @@ internal readonly record struct CommandApprovalClassification(CommandApprovalKin
 
     public static JsonElement Refusal(JsonElement parameters)
     {
+        if (parameters.ValueKind != JsonValueKind.Object)
+        {
+            throw new JsonRpcRemoteException(-32602, "Approval request has invalid required fields.");
+        }
+
         if (!parameters.TryGetProperty("availableDecisions", out JsonElement offered)
             || offered.ValueKind == JsonValueKind.Null)
         {
