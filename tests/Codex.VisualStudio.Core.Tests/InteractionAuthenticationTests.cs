@@ -1521,6 +1521,627 @@ public sealed class InteractionAuthenticationTests
     }
 
     [TestMethod]
+    public async Task McpInventory_UsesRemainingBudgetAndReturnsOnlyFencedPartialInformation()
+    {
+        var clock = new InventoryTimeProvider();
+        var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lateResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken requestToken = default;
+        int reads = 0;
+        var connection = new RecordingConnection
+        {
+            InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" }),
+        };
+#pragma warning disable VSTHRD003 // The test controls the pending inventory response.
+        connection.AsyncHandler = (method, _, token) =>
+        {
+            if (method != "mcpServerStatus/list")
+            {
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            }
+
+            int read = Interlocked.Increment(ref reads);
+            if (read == 1)
+            {
+                clock.Advance(TimeSpan.FromMinutes(1));
+                return Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    data = new[]
+                    {
+                        new { name = "docs", environmentId = "env-a", authStatus = "notLoggedIn", runtimeStatus = "authenticationRequired" },
+                        new { name = "stable", environmentId = "env-a", authStatus = "notLoggedIn", runtimeStatus = "notStarted" },
+                    },
+                    nextCursor = "page-two",
+                }));
+            }
+
+            if (read == 2)
+            {
+                requestToken = token;
+                secondStarted.TrySetResult();
+                return lateResponse.Task;
+            }
+
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() }));
+        };
+#pragma warning restore VSTHRD003
+        await using var service = CreateService(timeProvider: clock);
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+        Task<McpServerListResult> inventory = service.ListMcpServersAsync(
+            new ListMcpServersRequest { ThreadId = "thread-1", IsInventoryDisplay = true }, CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the second-page dispatch.
+        await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        RecordedRequest[] requests = connection.Requests.Where(request => request.Method == "mcpServerStatus/list").ToArray();
+        Assert.AreEqual(TimeSpan.FromMinutes(5), requests[0].Timeout);
+        Assert.AreEqual(TimeSpan.FromMinutes(4), requests[1].Timeout);
+
+        clock.Advance(TimeSpan.FromMinutes(3) + TimeSpan.FromSeconds(59));
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "docs", threadId = "thread-1", environmentId = "env-a", status = "ready", durationMs = 100,
+        });
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "pending", threadId = "thread-1", environmentId = "env-b", status = "starting",
+        });
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "other", threadId = "thread-2", environmentId = "env-c", status = "starting",
+        });
+        clock.Advance(TimeSpan.FromSeconds(1));
+#pragma warning disable VSTHRD003 // The test controls the inventory deadline.
+        McpServerListResult partial = await inventory.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        Assert.IsTrue(partial.IsPartial);
+        Assert.IsTrue(requestToken.IsCancellationRequested);
+        Assert.AreEqual(3, partial.Servers.Count);
+        McpServerStatusInfo docs = partial.Servers.Single(server => server.Name == "docs");
+        Assert.AreEqual(McpRuntimeStatus.Connected, docs.RuntimeStatus);
+        Assert.AreEqual(100L, docs.StartupDurationMs);
+        Assert.IsFalse(docs.HasInventoryDetails, "A superseded page does not provide current inventory details.");
+        Assert.IsTrue(partial.Servers.Single(server => server.Name == "stable").HasInventoryDetails);
+        McpServerStatusInfo pending = partial.Servers.Single(server => server.Name == "pending");
+        Assert.AreEqual(McpRuntimeStatus.Starting, pending.RuntimeStatus);
+        Assert.IsFalse(pending.HasInventoryDetails, "A startup notification does not report tool or resource counts.");
+        Assert.IsTrue(partial.Servers.All(server => !server.IsRuntimeStatusConfirmed && server.AuthStatus == string.Empty));
+        Assert.IsTrue(partial.Servers.All(server => !server.CanInsertServerName));
+        lateResponse.TrySetResult(JsonSerializer.SerializeToElement(new { data = new[] { new { name = "late" } } }));
+        Assert.IsFalse(partial.Servers.Any(server => server.Name == "late"));
+        Assert.IsFalse(connection.Requests.Any(request => request.Method == "mcpServer/oauth/login"));
+    }
+
+    [TestMethod]
+    public async Task McpInventory_RetainsTheLatestNotificationForTheDisplayLifetime()
+    {
+        var clock = new InventoryTimeProvider();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reads = 0;
+        var connection = new RecordingConnection
+        {
+            InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" }),
+        };
+#pragma warning disable VSTHRD003 // The test controls the pending inventory response.
+        connection.AsyncHandler = (method, _, _) =>
+        {
+            if (method != "mcpServerStatus/list")
+            {
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            }
+
+            int page = Interlocked.Increment(ref reads);
+            if (page == 1)
+            {
+                return Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    data = new[] { new { name = "docs", environmentId = "env-a", runtimeStatus = "notStarted" } },
+                    nextCursor = "page-two",
+                }));
+            }
+
+            if (page == 2)
+            {
+                started.TrySetResult();
+                return response.Task;
+            }
+
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() }));
+        };
+#pragma warning restore VSTHRD003
+        await using var service = CreateService(timeProvider: clock);
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+        Task<McpServerListResult> inventory = service.ListMcpServersAsync(
+            new ListMcpServersRequest { ThreadId = "thread-1", IsInventoryDisplay = true }, CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the second-page dispatch.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "docs", threadId = "thread-1", environmentId = "env-a", status = "starting",
+        });
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "docs", threadId = "thread-1", environmentId = "env-a", status = "ready", durationMs = 123,
+        });
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "other", threadId = "thread-2", environmentId = "env-b", status = "starting",
+        });
+        clock.Advance(TimeSpan.FromMinutes(5) - TimeSpan.FromSeconds(1));
+#pragma warning disable VSTHRD003 // The test controls the total deadline.
+        McpServerListResult partial = await inventory.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        Assert.IsTrue(partial.IsPartial);
+        McpServerStatusInfo docs = partial.Servers.Single();
+        Assert.AreEqual("docs", docs.Name);
+        Assert.AreEqual(McpRuntimeStatus.Connected, docs.RuntimeStatus);
+        Assert.AreEqual(123L, docs.StartupDurationMs);
+        Assert.IsFalse(docs.IsRuntimeStatusConfirmed);
+        Assert.IsFalse(docs.HasInventoryDetails);
+        Assert.AreEqual(string.Empty, docs.AuthStatus);
+        response.TrySetResult(JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() }));
+    }
+
+    [TestMethod]
+    public async Task McpInventory_PartialDoesNotUseAnObservationSupersededByANewerQuery()
+    {
+        var clock = new InventoryTimeProvider();
+        var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thirdStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lateResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reads = 0;
+        var connection = new RecordingConnection
+        {
+            InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" }),
+        };
+#pragma warning disable VSTHRD003 // The test controls the pending inventory responses.
+        connection.AsyncHandler = (method, _, _) =>
+        {
+            if (method != "mcpServerStatus/list")
+            {
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            }
+
+            int read = Interlocked.Increment(ref reads);
+            if (read == 1)
+            {
+                return Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    data = new[] { new { name = "docs", environmentId = "env-a", authStatus = "notLoggedIn", runtimeStatus = "authenticationRequired", tools = new { stale = new { } } } },
+                    nextCursor = "page-two",
+                }));
+            }
+
+            if (read == 2)
+            {
+                secondStarted.TrySetResult();
+                return lateResponse.Task;
+            }
+
+            if (read == 3)
+            {
+                thirdStarted.TrySetResult();
+                return lateResponse.Task;
+            }
+
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() }));
+        };
+#pragma warning restore VSTHRD003
+        await using var service = CreateService(timeProvider: clock);
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+        Task<McpServerListResult> inventory = service.ListMcpServersAsync(
+            new ListMcpServersRequest { ThreadId = "thread-1", IsInventoryDisplay = true }, CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the second-page dispatch.
+        await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        clock.Advance(TimeSpan.FromMinutes(4) + TimeSpan.FromSeconds(59));
+        await connection.EmitNotificationAsync("mcpServer/startupStatus/updated", new
+        {
+            name = "docs", threadId = "thread-1", environmentId = "env-a", status = "ready",
+        });
+
+        using var cancellation = new CancellationTokenSource();
+        Task<McpServerListResult> newer = service.ListMcpServersAsync(new ListMcpServersRequest
+        {
+            ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        }, cancellation.Token);
+#pragma warning disable VSTHRD003 // The test controls the newer query and inventory deadline.
+        await thirdStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        McpServerListResult partial = await inventory.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        McpServerStatusInfo docs = partial.Servers.Single();
+        Assert.IsTrue(partial.IsPartial);
+        Assert.AreEqual(McpRuntimeStatus.Unknown, docs.RuntimeStatus);
+        Assert.IsFalse(docs.IsRuntimeStatusConfirmed);
+        Assert.AreEqual(string.Empty, docs.AuthStatus);
+        Assert.AreEqual(0, docs.ToolNames.Count);
+
+        cancellation.Cancel();
+#pragma warning disable VSTHRD003 // The test controls cancellation of the newer query.
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await newer.WaitAsync(TimeSpan.FromSeconds(5)));
+#pragma warning restore VSTHRD003
+        lateResponse.TrySetResult(JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() }));
+    }
+
+    [TestMethod]
+    public async Task McpInventory_CancellationAndDisconnectDiscardPartialPages()
+    {
+        foreach (bool disconnect in new[] { false, true })
+        {
+            var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var lateResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int reads = 0;
+            var connection = new RecordingConnection();
+#pragma warning disable VSTHRD003 // The test controls the pending inventory response.
+            connection.AsyncHandler = (method, _, _) =>
+            {
+                if (method != "mcpServerStatus/list")
+                {
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+                }
+
+                if (Interlocked.Increment(ref reads) == 1)
+                {
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new
+                    {
+                        data = new[] { new { name = "docs" } }, nextCursor = "page-two",
+                    }));
+                }
+
+                secondStarted.TrySetResult();
+                return lateResponse.Task;
+            };
+#pragma warning restore VSTHRD003
+            await using var service = CreateService(timeProvider: new InventoryTimeProvider());
+            await service.InitializeAsync(connection, Options(), CancellationToken.None);
+            using var cancellation = new CancellationTokenSource();
+            Task<McpServerListResult> inventory = service.ListMcpServersAsync(new ListMcpServersRequest { IsInventoryDisplay = true }, cancellation.Token);
+#pragma warning disable VSTHRD003 // The test controls the second-page dispatch.
+            await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+            if (disconnect)
+            {
+                connection.EmitClosed();
+            }
+            else
+            {
+                cancellation.Cancel();
+            }
+
+#pragma warning disable VSTHRD003 // The test controls cancellation and connection loss.
+            if (disconnect)
+            {
+                await Assert.ThrowsExactlyAsync<JsonRpcConnectionClosedException>(async () => await inventory.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            else
+            {
+                await Assert.ThrowsAsync<OperationCanceledException>(async () => await inventory.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+#pragma warning restore VSTHRD003
+            lateResponse.TrySetResult(JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() }));
+        }
+    }
+
+    [TestMethod]
+    public async Task McpInventory_PartialCoalescesDuplicatesAndRejectsConflictingDetails()
+    {
+        var clock = new InventoryTimeProvider();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reads = 0;
+        var connection = new RecordingConnection
+        {
+            InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" }),
+        };
+        object equal = new { name = "equal", environmentId = "env-a", runtimeStatus = "notStarted", tools = new { one = new { } } };
+#pragma warning disable VSTHRD003 // The test controls the pending inventory response.
+        connection.AsyncHandler = (method, _, _) =>
+        {
+            if (method != "mcpServerStatus/list")
+            {
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            }
+
+            int page = Interlocked.Increment(ref reads);
+            if (page == 1)
+            {
+                return Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    data = new[] { equal, new { name = "conflict", environmentId = "env-b", runtimeStatus = "notStarted" } },
+                    nextCursor = "page-two",
+                }));
+            }
+
+            if (page == 2)
+            {
+                return Task.FromResult(JsonSerializer.SerializeToElement(new
+                {
+                    data = new object[]
+                    {
+                        new { tools = new { one = new { } }, runtimeStatus = "notStarted", environmentId = "env-a", name = "equal" },
+                        new { name = "conflict", environmentId = "env-b", runtimeStatus = "connected" },
+                    },
+                    nextCursor = "page-three",
+                }));
+            }
+
+            started.TrySetResult();
+            return response.Task;
+        };
+#pragma warning restore VSTHRD003
+        await using var service = CreateService(timeProvider: clock);
+        await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+        Task<McpServerListResult> inventory = service.ListMcpServersAsync(
+            new ListMcpServersRequest { IsInventoryDisplay = true }, CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the final page and deadline.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        clock.Advance(TimeSpan.FromMinutes(5));
+        McpServerListResult partial = await inventory.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        Assert.IsTrue(partial.IsPartial);
+        Assert.AreEqual(2, partial.Servers.Count);
+        Assert.IsTrue(partial.Servers.Single(server => server.Name == "equal").HasInventoryDetails);
+        McpServerStatusInfo conflict = partial.Servers.Single(server => server.Name == "conflict");
+        Assert.AreEqual(McpRuntimeStatus.Unknown, conflict.RuntimeStatus);
+        Assert.IsFalse(conflict.HasInventoryDetails);
+        Assert.IsFalse(conflict.IsRuntimeStatusConfirmed);
+        response.TrySetResult(JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() }));
+    }
+
+    [TestMethod]
+    public async Task McpInventory_OnlyExplicitUnfilteredDisplayMayReturnPartial()
+    {
+        foreach (bool targeted in new[] { false, true })
+        {
+            var clock = new InventoryTimeProvider();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var response = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var connection = new RecordingConnection
+            {
+                InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" }),
+            };
+#pragma warning disable VSTHRD003 // The test controls the pending inventory response.
+            connection.AsyncHandler = (method, _, _) =>
+            {
+                if (method == "mcpServerStatus/list")
+                {
+                    started.TrySetResult();
+                    return response.Task;
+                }
+
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            };
+#pragma warning restore VSTHRD003
+            await using var service = CreateService(timeProvider: clock);
+            await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+            Task<McpServerListResult> inventory = service.ListMcpServersAsync(new ListMcpServersRequest
+            {
+                IsInventoryDisplay = targeted,
+                ServerName = targeted ? "docs" : null,
+                ThreadId = "thread-1",
+            }, CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the dispatch and deadline.
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            TimeSpan timeout = connection.Requests.Single(request => request.Method == "mcpServerStatus/list").Timeout;
+            Assert.IsTrue(timeout > TimeSpan.FromSeconds(29) && timeout <= TimeSpan.FromSeconds(30));
+            clock.Advance(TimeSpan.FromSeconds(30));
+            await Assert.ThrowsExactlyAsync<TimeoutException>(async () => await inventory.WaitAsync(TimeSpan.FromSeconds(5)));
+#pragma warning restore VSTHRD003
+            response.TrySetResult(JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() }));
+        }
+    }
+
+    [TestMethod]
+    public async Task McpInventory_CredentialReadinessHasAnIndependentBoundAndHonorsTheTotalDeadline()
+    {
+        foreach (bool totalExpiresFirst in new[] { false, true })
+        {
+            var clock = new InventoryTimeProvider();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var response = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var connection = new RecordingConnection
+            {
+                InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" }),
+            };
+            await using var service = CreateService(timeProvider: clock);
+            await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+            _ = await service.ReadGatewayOAuthAsync("provider", CancellationToken.None);
+
+            int checks = 0;
+#pragma warning disable VSTHRD003 // The test controls credential readiness.
+            connection.GatewayReadHandler = (_, _) =>
+            {
+                if (totalExpiresFirst && Interlocked.Increment(ref checks) == 1)
+                {
+                    return Task.FromResult(GatewayRead(required: false, status: null));
+                }
+
+                started.TrySetResult();
+                return response.Task;
+            };
+#pragma warning restore VSTHRD003
+            connection.AsyncHandler = (method, _, _) =>
+            {
+                if (method == "mcpServerStatus/list")
+                {
+                    clock.Advance(TimeSpan.FromMinutes(4) + TimeSpan.FromSeconds(50));
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new
+                    {
+                        data = new[] { new { name = "docs" } }, nextCursor = "page-two",
+                    }));
+                }
+
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            };
+            Task<McpServerListResult> inventory = service.ListMcpServersAsync(
+                new ListMcpServersRequest { IsInventoryDisplay = true }, CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the credential deadline.
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            clock.Advance(totalExpiresFirst ? TimeSpan.FromSeconds(10) : TimeSpan.FromSeconds(30));
+            if (totalExpiresFirst)
+            {
+                McpServerListResult partial = await inventory.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.IsTrue(partial.IsPartial);
+                Assert.AreEqual("docs", partial.Servers.Single().Name);
+            }
+            else
+            {
+                McpServerListResult failed = await inventory.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.AreEqual(McpCredentialFailure.TimedOut, failed.CredentialFailure);
+                Assert.IsFalse(failed.IsPartial);
+                Assert.AreEqual(0, failed.Servers.Count);
+            }
+#pragma warning restore VSTHRD003
+            response.TrySetResult(GatewayRead(required: false, status: null));
+            Assert.AreEqual(totalExpiresFirst ? 1 : 0, connection.Requests.Count(request => request.Method == "mcpServerStatus/list"));
+        }
+    }
+
+    [TestMethod]
+    public async Task McpInventory_CredentialFailureAfterAPageDiscardsStagedResults()
+    {
+        foreach (string failure in new[] { "failed", "timeout", "backendTimeout" })
+        {
+            var clock = new InventoryTimeProvider();
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var response = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var connection = new RecordingConnection
+            {
+                InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" }),
+            };
+            await using var service = CreateService(timeProvider: clock);
+            await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+            _ = await service.ReadGatewayOAuthAsync("provider", CancellationToken.None);
+
+            int checks = 0;
+#pragma warning disable VSTHRD003 // The test controls the second readiness response.
+            connection.GatewayReadHandler = (_, _) =>
+            {
+                if (Interlocked.Increment(ref checks) == 1)
+                {
+                    return Task.FromResult(GatewayRead(required: false, status: null));
+                }
+
+                started.TrySetResult();
+                return failure switch
+                {
+                    "timeout" => response.Task,
+                    "backendTimeout" => Task.FromCanceled<JsonElement>(new CancellationToken(canceled: true)),
+                    _ => Task.FromResult(GatewayRead(required: true, status: "notReady")),
+                };
+            };
+#pragma warning restore VSTHRD003
+            connection.AsyncHandler = (method, _, _) => Task.FromResult(method == "mcpServerStatus/list"
+                ? JsonSerializer.SerializeToElement(new { data = new[] { new { name = "docs" } }, nextCursor = "page-two" })
+                : JsonSerializer.SerializeToElement(new { }));
+            Task<McpServerListResult> inventory = service.ListMcpServersAsync(
+                new ListMcpServersRequest { IsInventoryDisplay = true }, CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the readiness failure.
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (failure == "timeout")
+            {
+                clock.Advance(TimeSpan.FromSeconds(30));
+            }
+
+            McpServerListResult result = await inventory.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(failure == "failed" ? McpCredentialFailure.Failed : McpCredentialFailure.TimedOut, result.CredentialFailure);
+            Assert.IsFalse(result.IsPartial);
+            Assert.AreEqual(0, result.Servers.Count);
+#pragma warning restore VSTHRD003
+            response.TrySetResult(GatewayRead(required: false, status: null));
+            Assert.AreEqual(1, connection.Requests.Count(request => request.Method == "mcpServerStatus/list"));
+        }
+    }
+
+    [TestMethod]
+    public async Task McpInventory_StrictCredentialFailuresPreserveTheirExceptions()
+    {
+        foreach (bool cancelled in new[] { false, true })
+        {
+            var connection = new RecordingConnection();
+            await using var service = CreateService(timeProvider: new InventoryTimeProvider());
+            await service.InitializeAsync(connection, Options(), CancellationToken.None);
+            _ = await service.ReadGatewayOAuthAsync("provider", CancellationToken.None);
+            connection.GatewayReadHandler = (_, _) => cancelled
+                ? Task.FromCanceled<JsonElement>(new CancellationToken(canceled: true))
+                : Task.FromException<JsonElement>(new InvalidOperationException("Credential check failed."));
+
+            Task<McpServerListResult> inventory = service.ListMcpServersAsync(new ListMcpServersRequest(), CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the readiness failure.
+            if (cancelled)
+            {
+                await Assert.ThrowsAsync<OperationCanceledException>(async () => await inventory.WaitAsync(TimeSpan.FromSeconds(5)));
+            }
+            else
+            {
+                InvalidOperationException error = await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                    async () => await inventory.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.AreEqual("Credential check failed.", error.Message);
+            }
+#pragma warning restore VSTHRD003
+            Assert.IsFalse(connection.Requests.Any(request => request.Method == "mcpServerStatus/list"));
+        }
+    }
+
+    [TestMethod]
+    public async Task McpLoginPreflight_UsesIndependentThirtySecondDeadlineAndFailsClosed()
+    {
+        foreach (bool scoped in new[] { false, true })
+        {
+            var clock = new InventoryTimeProvider();
+            var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var lateResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            int reads = 0;
+            var connection = new RecordingConnection
+            {
+                InitializeResponse = JsonSerializer.SerializeToElement(new { userAgent = "codex-cli/0.171.0" }),
+            };
+#pragma warning disable VSTHRD003 // The test controls the pending preflight response.
+            connection.AsyncHandler = (method, _, _) =>
+            {
+                if (method != "mcpServerStatus/list")
+                {
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new { loginId = "unexpected" }));
+                }
+
+                if (Interlocked.Increment(ref reads) == 1)
+                {
+                    return Task.FromResult(JsonSerializer.SerializeToElement(new
+                    {
+                        data = new[] { new { name = "docs", environmentId = "env-a", authStatus = "notLoggedIn", runtimeStatus = "authenticationRequired" } },
+                        nextCursor = "page-two",
+                    }));
+                }
+
+                secondStarted.TrySetResult();
+                return lateResponse.Task;
+            };
+#pragma warning restore VSTHRD003
+            await using var service = CreateService(timeProvider: clock);
+            await service.InitializeAsync(connection, Options(experimentalApi: true), CancellationToken.None);
+            Task<McpOAuthLoginStatus> login = service.StartMcpOAuthLoginAsync(new StartMcpOAuthLoginRequest
+            {
+                ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = scoped,
+                EnvironmentId = scoped ? "env-a" : null,
+            }, CancellationToken.None);
+#pragma warning disable VSTHRD003 // The test controls the preflight dispatch.
+            await secondStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+            Assert.IsTrue(connection.Requests.Where(request => request.Method == "mcpServerStatus/list")
+                .All(request => request.Timeout > TimeSpan.FromSeconds(29) && request.Timeout <= TimeSpan.FromSeconds(30)));
+            clock.Advance(TimeSpan.FromSeconds(30));
+#pragma warning disable VSTHRD003 // The test controls the preflight deadline.
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(async () => await login.WaitAsync(TimeSpan.FromSeconds(5)));
+#pragma warning restore VSTHRD003
+            lateResponse.TrySetResult(JsonSerializer.SerializeToElement(new { data = Array.Empty<object>() }));
+            Assert.IsFalse(connection.Requests.Any(request => request.Method == "mcpServer/oauth/login"));
+        }
+    }
+
+    [TestMethod]
     public async Task McpServerInventory_AcceptsFullFinalPageWithoutOptionalCursor()
     {
         var servers = Enumerable.Range(0, 100)
@@ -3294,6 +3915,97 @@ public sealed class InteractionAuthenticationTests
         Assert.IsFalse(connection.Requests.Any(request => request.Method == "mcpServer/tools/call"));
     }
 
+    private sealed class InventoryTimeProvider : TimeProvider
+    {
+        private readonly Lock gate = new();
+        private readonly List<InventoryTimer> timers = [];
+        private long ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => Interlocked.Read(ref ticks);
+
+        public override DateTimeOffset GetUtcNow()
+            => DateTimeOffset.UnixEpoch + TimeSpan.FromTicks(GetTimestamp());
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            lock (gate)
+            {
+                var timer = new InventoryTimer(this, callback, state);
+                timers.Add(timer);
+                timer.Change(dueTime, period);
+                return timer;
+            }
+        }
+
+        public void Advance(TimeSpan amount)
+        {
+            List<Action> callbacks = [];
+            lock (gate)
+            {
+                ticks += amount.Ticks;
+                foreach (InventoryTimer timer in timers)
+                {
+                    timer.Collect(ticks, callbacks);
+                }
+            }
+
+            foreach (Action callback in callbacks)
+            {
+                callback();
+            }
+        }
+
+        private sealed class InventoryTimer(InventoryTimeProvider owner, TimerCallback callback, object? state) : ITimer
+        {
+            private long? due;
+            private TimeSpan interval;
+            private bool disposed;
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                lock (owner.gate)
+                {
+                    if (disposed)
+                    {
+                        return false;
+                    }
+
+                    due = dueTime == Timeout.InfiniteTimeSpan ? null : owner.ticks + dueTime.Ticks;
+                    interval = period;
+                    return true;
+                }
+            }
+
+            internal void Collect(long now, List<Action> callbacks)
+            {
+                if (disposed || due is not long deadline || deadline > now)
+                {
+                    return;
+                }
+
+                due = interval > TimeSpan.Zero ? now + interval.Ticks : null;
+                callbacks.Add(() => callback(state));
+            }
+
+            public void Dispose()
+            {
+                lock (owner.gate)
+                {
+                    disposed = true;
+                    due = null;
+                }
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
+    }
+
     private sealed class MutableTimeProvider(DateTimeOffset utcNow) : TimeProvider
     {
         private DateTimeOffset currentUtcNow = utcNow;
@@ -3352,6 +4064,8 @@ public sealed class InteractionAuthenticationTests
 
         public Exception? GatewayReadFailure { get; set; }
 
+        public Func<object?, CancellationToken, Task<JsonElement>>? GatewayReadHandler { get; set; }
+
         public RecordedRequest[] Requests => requests.ToArray();
 
         public RecordedNotification[] Notifications => notifications.ToArray();
@@ -3363,7 +4077,7 @@ public sealed class InteractionAuthenticationTests
         public async Task<JsonElement> SendRequestAsync(string method, object? parameters, TimeSpan timeout, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            requests.Enqueue(new RecordedRequest(method, parameters));
+            requests.Enqueue(new RecordedRequest(method, parameters, timeout));
             trace.Enqueue($"request:{method}");
             if (method == "account/gatewayOAuth/read")
             {
@@ -3372,7 +4086,9 @@ public sealed class InteractionAuthenticationTests
                     throw GatewayReadFailure;
                 }
 
-                return GatewayOAuthReadResponse.Clone();
+                return GatewayReadHandler is null
+                    ? GatewayOAuthReadResponse.Clone()
+                    : await GatewayReadHandler(parameters, cancellationToken).ConfigureAwait(false);
             }
 
             JsonElement response = AsyncHandler is not null
@@ -3441,7 +4157,7 @@ public sealed class InteractionAuthenticationTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    private sealed record RecordedRequest(string Method, object? Parameters);
+    private sealed record RecordedRequest(string Method, object? Parameters, TimeSpan Timeout);
 
     private sealed record RecordedNotification(string Method, object? Parameters);
 }

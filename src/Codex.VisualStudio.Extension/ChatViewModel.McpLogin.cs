@@ -140,6 +140,16 @@ public sealed partial class ChatViewModel
                     return;
                 }
 
+                if (result.IsPartial)
+                {
+                    SlashCommands.ShowSuggestions(
+                    [
+                        new SlashCommandSuggestionDescriptor("MCP server list timed out",
+                            "Refresh MCP status before signing in.", IsSelectable: false),
+                    ]);
+                    return;
+                }
+
                 McpServerStatusInfo[] eligible = result.IsSupported
                     ? result.Servers.Where(server => IsMcpLoginCandidate(server)).ToArray()
                     : [];
@@ -253,6 +263,12 @@ public sealed partial class ChatViewModel
         if (!inventory.IsSupported)
         {
             await ShowSlashFailureAsync("MCP status is unavailable for this connection.").ConfigureAwait(false);
+            return false;
+        }
+
+        if (inventory.IsPartial)
+        {
+            await ShowSlashFailureAsync("MCP server list retrieval timed out. Refresh /mcp before signing in.").ConfigureAwait(false);
             return false;
         }
 

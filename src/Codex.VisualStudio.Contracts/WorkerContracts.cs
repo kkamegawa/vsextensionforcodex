@@ -557,6 +557,9 @@ public sealed class ListPermissionProfilesRequest : OwnerScopedRequest
 
 public sealed class ListMcpServersRequest : OwnerScopedRequest
 {
+    // Only the explicit inventory display may return an incomplete result.
+    public bool IsInventoryDisplay { get; set; }
+
     public string? ThreadId { get; set; }
 
     public string? ServerName { get; set; }
@@ -1584,6 +1587,9 @@ public sealed class McpServerStatusInfo
 
     public IReadOnlyList<string> ServerCapabilities { get; set; } = Array.Empty<string>();
 
+    // True when tool and resource counts come from an inventory page.
+    public bool HasInventoryDetails { get; set; }
+
     // Set only for 0.164.0+ connections, which report runtime state and tool discovery separately
     // from authentication. Older connections keep the authentication-only presentation.
     public bool HasRuntimeDetails { get; set; }
@@ -1611,9 +1617,21 @@ public enum McpRuntimeStatus
     Disabled,
 }
 
+public enum McpCredentialFailure
+{
+    None,
+    Failed,
+    TimedOut,
+}
+
 public sealed class McpServerListResult : AppServerOperationResult
 {
+    public McpCredentialFailure CredentialFailure { get; set; }
+
     public IReadOnlyList<McpServerStatusInfo> Servers { get; set; } = Array.Empty<McpServerStatusInfo>();
+
+    // An incomplete inventory cannot establish authentication eligibility.
+    public bool IsPartial { get; set; }
 }
 
 // SkillMetadata (schemas/v2/SkillsListResponse.json) has no id field; identity is the

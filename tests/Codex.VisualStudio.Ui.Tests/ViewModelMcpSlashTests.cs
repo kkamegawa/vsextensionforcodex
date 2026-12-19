@@ -20,6 +20,204 @@ public sealed partial class ViewModelTests
         };
 
     [TestMethod]
+    public void McpList_PartialInventoryReportsUncertaintyEvenWhenEmpty()
+    {
+        var empty = new McpServerListResult { IsPartial = true };
+        string emptyText = ChatViewModel.FormatMcpServerList(empty);
+        StringAssert.Contains(emptyText, "retrieval timed out");
+        StringAssert.Contains(emptyText, "Refresh /mcp");
+        Assert.IsFalse(emptyText.Contains("No MCP servers are configured.", StringComparison.Ordinal));
+
+        var withServer = new McpServerListResult { IsPartial = true, Servers = [LoginCandidate("docs")] };
+        string text = ChatViewModel.FormatMcpServerList(withServer);
+        StringAssert.Contains(text, "Unconfirmed entries may change");
+        StringAssert.Contains(text, "docs");
+    }
+
+    [TestMethod]
+    public void McpList_NotificationOnlyRowsDoNotReportUnknownCounts()
+    {
+        var result = new McpServerListResult
+        {
+            IsPartial = true,
+            Servers = [new McpServerStatusInfo
+            {
+                Name = "docs",
+                HasInventoryDetails = false,
+                HasRuntimeDetails = true,
+                IsRuntimeStatusConfirmed = true,
+                RuntimeStatus = McpRuntimeStatus.Failed,
+            }],
+        };
+
+        string text = ChatViewModel.FormatMcpServerList(result);
+        StringAssert.Contains(text, "- docs: runtime failed.");
+        Assert.IsFalse(text.Contains("tools", StringComparison.Ordinal));
+        Assert.IsFalse(text.Contains("resources", StringComparison.Ordinal));
+        Assert.IsFalse(text.Contains("templates", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void McpList_ObservedAndSupersededRowsDoNotDisplayStaleInventory()
+    {
+        var result = new McpServerListResult
+        {
+            IsPartial = true,
+            Servers =
+            [
+                new McpServerStatusInfo
+                {
+                    Name = "notification",
+                    HasInventoryDetails = false,
+                    RuntimeStatus = McpRuntimeStatus.Starting,
+                },
+                new McpServerStatusInfo
+                {
+                    Name = "superseded",
+                    HasInventoryDetails = false,
+                    AuthStatus = "oAuth",
+                    ToolNames = ["old-tool"],
+                    ResourceCount = 4,
+                    RuntimeStatus = McpRuntimeStatus.Connected,
+                },
+                new McpServerStatusInfo { Name = "unknown", HasInventoryDetails = false },
+            ],
+        };
+
+        string text = ChatViewModel.FormatMcpServerList(result);
+        StringAssert.Contains(text, "- notification: runtime starting (observed, unconfirmed).");
+        StringAssert.Contains(text, "- superseded: runtime connected (observed, unconfirmed).");
+        StringAssert.Contains(text, "- unknown: status unknown.");
+        Assert.IsFalse(text.Contains("old-tool", StringComparison.Ordinal));
+        Assert.IsFalse(text.Contains("oAuth", StringComparison.Ordinal));
+        Assert.IsFalse(text.Contains("resources", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    [DataRow(false, 0)]
+    [DataRow(true, 0)]
+    [DataRow(false, 1)]
+    [DataRow(true, 1)]
+    [DataRow(false, 2)]
+    [DataRow(true, 2)]
+    public async Task McpList_ChangingOwnerOrThreadDoesNotDisplayStaleNames(bool changeOwner, int outcome)
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "mcp-old-owner"));
+        vm.SelectedThread = new ThreadSummary { Id = "thread-old" };
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource<McpServerListResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // The test controls the pending inventory response.
+        bridge.ListMcpServersHandler = (request, _) =>
+        {
+            if (!request.IsInventoryDisplay)
+            {
+                return Task.FromResult(new McpServerListResult());
+            }
+
+            Assert.AreEqual("thread-old", request.ThreadId);
+            started.TrySetResult();
+            return response.Task;
+        };
+#pragma warning restore VSTHRD003
+        vm.ComposerText = "/mcp";
+        Task send = InvokeComposerSendAsync(vm);
+#pragma warning disable VSTHRD003 // The fake bridge signals the pending inventory request.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        if (changeOwner)
+        {
+            await bridge.PublishStateAsync(ReadyOwnerStatus(2, "mcp-new-owner"));
+        }
+        else
+        {
+            vm.SelectedThread = new ThreadSummary { Id = "thread-new" };
+        }
+
+        if (outcome == 1)
+        {
+            response.TrySetException(new InvalidOperationException("Old inventory failed."));
+        }
+        else if (outcome == 2)
+        {
+            response.TrySetResult(new McpServerListResult { CredentialFailure = McpCredentialFailure.TimedOut });
+        }
+        else
+        {
+            response.TrySetResult(new McpServerListResult { Servers = [LoginCandidate("private-old-server")] });
+        }
+
+        await send;
+        Assert.IsFalse(vm.Items.Any(item => item.Text.Contains("private-old-server", StringComparison.Ordinal)));
+        Assert.IsFalse(vm.Items.Any(item => item.Text.Contains("The /mcp command failed", StringComparison.Ordinal)));
+        Assert.IsFalse(vm.Items.Any(item => item.Text.Contains("MCP credential preparation timed out", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DataRow(McpCredentialFailure.Failed, "MCP credentials could not be prepared")]
+    [DataRow(McpCredentialFailure.TimedOut, "MCP credential preparation timed out")]
+    public async Task McpList_CredentialFailureShowsSafeRecoveryGuidance(McpCredentialFailure failure, string expected)
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ListMcpServersHandler = (request, _) =>
+            {
+                Assert.IsTrue(request.IsInventoryDisplay);
+                return Task.FromResult(new McpServerListResult
+                {
+                    CredentialFailure = failure,
+                    UnavailableReason = "private-credential-error",
+                });
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "mcp-credential-owner"));
+        vm.ComposerText = "/mcp";
+
+        await InvokeComposerSendAsync(vm);
+
+        string text = vm.Items.Last().Text;
+        StringAssert.Contains(text, expected);
+        StringAssert.Contains(text, "refresh /mcp");
+        Assert.IsFalse(text.Contains("private-credential-error", StringComparison.Ordinal));
+        Assert.IsFalse(text.Contains("No MCP servers are configured", StringComparison.Ordinal));
+        Assert.AreEqual("/mcp", vm.ComposerText);
+    }
+
+    [TestMethod]
+    public async Task McpLogin_PartialInventoryCannotAuthorizeSelection()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ListMcpServersHandler = (request, _) =>
+            {
+                Assert.IsFalse(request.IsInventoryDisplay);
+                return Task.FromResult(new McpServerListResult
+                {
+                    IsPartial = true,
+                    Servers = [LoginCandidate("docs", "env-a")],
+                });
+            },
+        };
+        int starts = 0;
+        bridge.StartMcpOAuthLoginHandler = (_, _) =>
+        {
+            starts++;
+            return Task.FromResult(new McpOAuthLoginStatus());
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "mcp-partial-owner"));
+        vm.ComposerText = "/mcp login docs";
+
+        await InvokeComposerSendAsync(vm);
+
+        Assert.AreEqual(0, starts);
+        Assert.AreEqual("/mcp login docs", vm.ComposerText);
+        StringAssert.Contains(vm.Items.Last().Text, "MCP server list retrieval timed out");
+    }
+
+    [TestMethod]
     public async Task McpLogin_ExplicitSelectionRevalidatesAndStartsWithoutOpeningBrowser()
     {
         var bridge = new FakeWorkerBridge();

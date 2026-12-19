@@ -408,7 +408,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     }
 
     private readonly record struct AccountStatusReadLease(ConnectionContext? Context, long Generation);
-    private readonly record struct McpStartupRuntimeStatusSnapshot(McpRuntimeStatus? Status, DateTimeOffset UpdatedAt, long? DurationMs);
+    private readonly record struct McpStartupRuntimeStatusSnapshot(
+        McpRuntimeStatus? Status, DateTimeOffset UpdatedAt, long? DurationMs, long Revision = 0);
 
     // skills/list has no pagination cursor (unlike model/list and permissionProfile/list), so the
     // array is server-supplied and unbounded. Cap it instead of trusting the server to be small.
@@ -3177,17 +3178,15 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }
 
         bool filterByEnvironment = environmentIdentityEnabled && request.HasRegistrationIdentity;
-        return new McpServerListResult
-        {
-            Servers = await ReadAllMcpServersAsync(
-                context,
-                request.ThreadId,
-                environmentIdentityEnabled ? serverName : null,
-                filterByEnvironment,
-                request.EnvironmentId,
-                markFailureUncertain: false,
-                cancellationToken).ConfigureAwait(false),
-        };
+        return await ReadMcpInventoryAsync(
+            context,
+            request.ThreadId,
+            environmentIdentityEnabled ? serverName : null,
+            filterByEnvironment,
+            request.EnvironmentId,
+            markFailureUncertain: false,
+            cancellationToken,
+            allowPartial: request.IsInventoryDisplay && serverName is null && !request.HasRegistrationIdentity).ConfigureAwait(false);
     }
 
     private async Task<IReadOnlyList<McpServerStatusInfo>> ReadAllMcpServersAsync(
@@ -3200,6 +3199,21 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         CancellationToken cancellationToken,
         McpRegistrationKey? ambiguousRefreshKey = null,
         string? expectedOperationId = null)
+        => (await ReadMcpInventoryAsync(context, threadId, serverName, hasRegistrationIdentity,
+            environmentId, markFailureUncertain, cancellationToken, ambiguousRefreshKey, expectedOperationId,
+            allowPartial: false).ConfigureAwait(false)).Servers;
+
+    private async Task<McpServerListResult> ReadMcpInventoryAsync(
+        ConnectionContext context,
+        string? threadId,
+        string? serverName,
+        bool hasRegistrationIdentity,
+        string? environmentId,
+        bool markFailureUncertain,
+        CancellationToken cancellationToken,
+        McpRegistrationKey? ambiguousRefreshKey = null,
+        string? expectedOperationId = null,
+        bool allowPartial = false)
     {
         bool environmentIdentityEnabled = IsMcpEnvironmentIdentityEnabled(context);
         McpStatusReadOrder.Query query;
@@ -3213,7 +3227,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                         ? !string.Equals(currentOperationId, expectedOperationId, StringComparison.Ordinal)
                         : expectedOperationId is not null)))
             {
-                return [];
+                return new McpServerListResult();
             }
 
             query = context.McpStatusOrder.Begin(key =>
@@ -3221,13 +3235,17 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 && (serverName is null || !environmentIdentityEnabled || string.Equals(key.ServerName, serverName, StringComparison.Ordinal))
                 && (!markFailureUncertain || key.HasRegistrationIdentity == hasRegistrationIdentity)
                 && (!hasRegistrationIdentity || (key.HasRegistrationIdentity && string.Equals(key.EnvironmentId, environmentId, StringComparison.Ordinal))));
+            if (allowPartial)
+            {
+                context.McpDisplayStartupObservations.Add(query, []);
+            }
         }
 
         try
         {
             return await ReadAllMcpServersCoreAsync(
                 context, threadId, serverName, hasRegistrationIdentity, environmentId, query,
-                markFailureUncertain, cancellationToken).ConfigureAwait(false);
+                markFailureUncertain, allowPartial, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception) when (markFailureUncertain && IsCurrent(context) && !context.Lifetime.IsCancellationRequested)
         {
@@ -3250,11 +3268,12 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             lock (context.McpOAuthCompletionLock)
             {
                 context.McpStatusOrder.Complete(query);
+                context.McpDisplayStartupObservations.Remove(query);
             }
         }
     }
 
-    private async Task<IReadOnlyList<McpServerStatusInfo>> ReadAllMcpServersCoreAsync(
+    private async Task<McpServerListResult> ReadAllMcpServersCoreAsync(
         ConnectionContext context,
         string? threadId,
         string? serverName,
@@ -3262,13 +3281,17 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         string? environmentId,
         McpStatusReadOrder.Query query,
         bool requireAuthoritativeStatus,
+        bool allowPartial,
         CancellationToken cancellationToken)
     {
         const int pageSize = 100;
         const int maximumPages = 100;
         const int maximumServers = pageSize * maximumPages;
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        TimeSpan budget = allowPartial ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(30);
+        long started = timeProvider.GetTimestamp();
+        using var timeout = new CancellationTokenSource(budget, timeProvider);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, context.Lifetime.Token, timeout.Token);
         bool environmentIdentityEnabled = IsMcpEnvironmentIdentityEnabled(context);
         var pages = new List<JsonElement>();
         int itemCount = 0;
@@ -3276,18 +3299,36 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         var observedCursors = new HashSet<string>(StringComparer.Ordinal);
         string? cursor = null;
 
-        void CheckInventoryDeadline()
+        TimeSpan Remaining() => budget - timeProvider.GetElapsedTime(started);
+
+        void CheckInventoryOwner()
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (deadline.IsCancellationRequested)
+            EnsureCurrent(context);
+            context.Lifetime.Token.ThrowIfCancellationRequested();
+        }
+
+        bool IsInventoryExpired() => timeout.IsCancellationRequested || Remaining() <= TimeSpan.Zero;
+
+        McpServerListResult FinishExpiredInventory()
+        {
+            CheckInventoryOwner();
+            timeout.Cancel();
+            if (!allowPartial)
             {
                 throw new TimeoutException("The MCP server inventory exceeded its total time limit.");
             }
+
+            return CreatePartialMcpInventory(context, threadId, environmentIdentityEnabled, pages, query, cancellationToken);
         }
 
         for (int pageNumber = 0; pageNumber < maximumPages; pageNumber++)
         {
-            CheckInventoryDeadline();
+            CheckInventoryOwner();
+            if (IsInventoryExpired())
+            {
+                return FinishExpiredInventory();
+            }
             var parameters = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
                 ["cursor"] = cursor,
@@ -3308,18 +3349,130 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             JsonElement page;
             try
             {
-                page = await SendRequiredOperationAsync(
-                    context,
-                    "mcpServerStatus/list",
-                    parameters,
-                    TimeSpan.FromSeconds(30),
-                    deadline.Token).ConfigureAwait(false);
+                // Inventory display must not retry an overloaded server or initiate authentication.
+                // The credential gate only checks the existing app-server connection state.
+                TimeSpan credentialBudget = Remaining();
+                if (IsInventoryExpired() || credentialBudget <= TimeSpan.Zero)
+                {
+                    return FinishExpiredInventory();
+                }
+
+                credentialBudget = credentialBudget < TimeSpan.FromSeconds(30)
+                    ? credentialBudget : TimeSpan.FromSeconds(30);
+                long credentialStarted = timeProvider.GetTimestamp();
+                using (var credentialTimeout = new CancellationTokenSource(credentialBudget, timeProvider))
+                using (var credentialDeadline = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, credentialTimeout.Token))
+                {
+                    Task credentialCheck = EnsureCredentialReadyForProviderAsync(context, null, credentialDeadline.Token);
+                    try
+                    {
+                        await credentialCheck.WaitAsync(credentialDeadline.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        ObserveLateMcpInventoryTask(credentialCheck);
+                        CheckInventoryOwner();
+                        if (ex is JsonRpcConnectionClosedException)
+                        {
+                            throw;
+                        }
+
+                        if (IsInventoryExpired())
+                        {
+                            return FinishExpiredInventory();
+                        }
+
+                        bool timedOut = ex is TimeoutException or OperationCanceledException
+                            || credentialTimeout.IsCancellationRequested
+                            || timeProvider.GetElapsedTime(credentialStarted) >= credentialBudget;
+                        if (allowPartial)
+                        {
+                            return new McpServerListResult
+                            {
+                                CredentialFailure = timedOut ? McpCredentialFailure.TimedOut : McpCredentialFailure.Failed,
+                            };
+                        }
+
+                        if (credentialTimeout.IsCancellationRequested
+                            || timeProvider.GetElapsedTime(credentialStarted) >= credentialBudget)
+                        {
+                            throw new TimeoutException("MCP inventory credential readiness timed out.");
+                        }
+
+                        throw;
+                    }
+
+                    CheckInventoryOwner();
+                    if (IsInventoryExpired())
+                    {
+                        return FinishExpiredInventory();
+                    }
+
+                    if (credentialTimeout.IsCancellationRequested
+                        || timeProvider.GetElapsedTime(credentialStarted) >= credentialBudget)
+                    {
+                        if (allowPartial)
+                        {
+                            return new McpServerListResult { CredentialFailure = McpCredentialFailure.TimedOut };
+                        }
+
+                        throw new TimeoutException("MCP inventory credential readiness timed out.");
+                    }
+                }
+
+                CheckInventoryOwner();
+                TimeSpan remaining = Remaining();
+                if (IsInventoryExpired() || remaining <= TimeSpan.Zero)
+                {
+                    return FinishExpiredInventory();
+                }
+
+                Task<JsonElement> request = allowPartial
+                    ? context.Connection.SendRequestAsync("mcpServerStatus/list", parameters, remaining, deadline.Token)
+                    : context.Connection.SendReadOnlyRequestAsync("mcpServerStatus/list", parameters, remaining, deadline.Token);
+                try
+                {
+                    page = await request.WaitAsync(deadline.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    // A transport may complete after cancellation. Observe its fault and
+                    // discard its result without touching connection state.
+                    ObserveLateMcpInventoryTask(request);
+                    CheckInventoryOwner();
+                    if (ex is JsonRpcConnectionClosedException)
+                    {
+                        throw;
+                    }
+
+                    if (IsInventoryExpired())
+                    {
+                        return FinishExpiredInventory();
+                    }
+
+                    throw;
+                }
             }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+            catch (Exception ex)
             {
-                throw new TimeoutException("The MCP server inventory exceeded its total time limit.");
+                CheckInventoryOwner();
+                if (ex is JsonRpcConnectionClosedException)
+                {
+                    throw;
+                }
+
+                if (IsInventoryExpired())
+                {
+                    return FinishExpiredInventory();
+                }
+
+                throw;
             }
-            CheckInventoryDeadline();
+            CheckInventoryOwner();
+            if (IsInventoryExpired())
+            {
+                return FinishExpiredInventory();
+            }
             if (page.ValueKind != JsonValueKind.Object
                 || !page.TryGetProperty("data", out JsonElement data)
                 || data.ValueKind != JsonValueKind.Array)
@@ -3354,7 +3507,12 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             if (!page.TryGetProperty("nextCursor", out JsonElement nextCursor)
                 || nextCursor.ValueKind == JsonValueKind.Null)
             {
-                CheckInventoryDeadline();
+                CheckInventoryOwner();
+                if (IsInventoryExpired())
+                {
+                    return FinishExpiredInventory();
+                }
+
                 var servers = new List<McpServerStatusInfo>();
                 HashSet<McpRegistrationKey>? observedStatuses = requireAuthoritativeStatus ? [] : null;
                 lock (context.McpOAuthCompletionLock)
@@ -3376,7 +3534,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 }
 
                 RememberLegacyMcpServerNames(context, stagedLegacyNames, threadId);
-                return servers;
+                return new McpServerListResult { Servers = servers };
             }
 
             if (nextCursor.ValueKind != JsonValueKind.String
@@ -3396,6 +3554,156 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         WorkerDiagnostics.Write("MCP server status inventory exceeded the supported page limit");
         throw new InvalidOperationException("The MCP server inventory exceeded the supported page limit.");
+    }
+
+    private static void ObserveLateMcpInventoryTask(Task task)
+    {
+        _ = task.ContinueWith(static completed => _ = completed.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    private bool TryGetPartialMcpStartupObservation(
+        ConnectionContext context,
+        McpStatusReadOrder.Query query,
+        McpRegistrationKey key,
+        out McpStartupRuntimeStatusSnapshot snapshot)
+    {
+        // A notification received during this display remains available for its duration.
+        // A newer query, login, or notification can still fence it out.
+        if (context.McpDisplayStartupObservations.TryGetValue(query, out var observations)
+            && observations.TryGetValue(key, out snapshot)
+            && context.McpStatusOrder.IsLatestObservation(key, snapshot.Revision)
+            && context.McpStatusOrder.Latest(key).Status == snapshot.Status)
+        {
+            return true;
+        }
+
+        if (context.McpStartupRuntimeStatuses.TryGetValue(key, out snapshot)
+            && timeProvider.GetUtcNow() - snapshot.UpdatedAt <= McpStartupRuntimeStatusLifetime
+            && (context.McpStatusOrder.IsCurrent(query, key)
+                || (snapshot.Revision > query.Revision && context.McpStatusOrder.IsLatestObservation(key, snapshot.Revision)))
+            && context.McpStatusOrder.Latest(key).Status == snapshot.Status)
+        {
+            return true;
+        }
+
+        snapshot = default;
+        return false;
+    }
+
+    private McpServerListResult CreatePartialMcpInventory(
+        ConnectionContext context,
+        string? threadId,
+        bool environmentIdentityEnabled,
+        IReadOnlyList<JsonElement> pages,
+        McpStatusReadOrder.Query query,
+        CancellationToken cancellationToken)
+    {
+        var servers = new List<McpServerStatusInfo>();
+        var seen = new Dictionary<McpRegistrationKey, (McpServerStatusInfo Entry, JsonElement Wire)>();
+        lock (context.McpOAuthCompletionLock)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureCurrent(context);
+            context.Lifetime.Token.ThrowIfCancellationRequested();
+
+            // Project validated pages without applying them to the authentication state.
+            foreach (JsonElement page in pages)
+            {
+                IReadOnlyList<McpServerStatusInfo> entries = ReadMcpServers(
+                    page, environmentIdentityEnabled, context, threadId, query, observedStatuses: null, isPartial: true);
+                int entryIndex = 0;
+                foreach (JsonElement server in page.GetProperty("data").EnumerateArray())
+                {
+                    if (server.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    string? name = GetString(server, "name");
+                    if (string.IsNullOrWhiteSpace(name) || !IsValidOptionalMcpIdentityComponent(name))
+                    {
+                        continue;
+                    }
+
+                    string? environmentId = null;
+                    bool hasIdentity = environmentIdentityEnabled && TryReadMcpEnvironmentId(server, out environmentId);
+                    McpRegistrationKey key = GetMcpRegistrationKey(name, threadId, hasIdentity, environmentId);
+                    McpServerStatusInfo entry = entries[entryIndex++];
+                    entry.IsRuntimeStatusConfirmed = false;
+                    entry.AuthStatus = string.Empty;
+                    entry.CanInsertServerName = false;
+                    if (seen.TryGetValue(key, out var previous))
+                    {
+                        // Different observations of the same registration cannot establish
+                        // current status or inventory details.
+                        if (!JsonElement.DeepEquals(previous.Wire, server))
+                        {
+                            McpServerStatusInfo conflicting = previous.Entry;
+                            conflicting.RuntimeStatus = McpRuntimeStatus.Unknown;
+                            conflicting.StartupDurationMs = null;
+                            conflicting.HasInventoryDetails = false;
+                            conflicting.HasRuntimeDetails = true;
+                            conflicting.DisplayName = conflicting.DisplayServerName;
+                            conflicting.ToolNames = Array.Empty<string>();
+                            conflicting.ToolCount = 0;
+                            conflicting.ResourceCount = 0;
+                            conflicting.ResourceTemplateCount = 0;
+                            conflicting.HttpOrigin = null;
+                            conflicting.ServerCapabilities = Array.Empty<string>();
+                            conflicting.ToolsError = null;
+                        }
+
+                        continue;
+                    }
+
+                    seen.Add(key, (entry, server));
+                    servers.Add(entry);
+                }
+            }
+
+            // Startup notifications belong to this connection and carry the same thread and
+            // environment identity as the inventory. Ignore expired or superseded observations.
+            IEnumerable<McpRegistrationKey> observationKeys = context.McpStartupRuntimeStatuses.Keys;
+            if (context.McpDisplayStartupObservations.TryGetValue(query, out var displayObservations))
+            {
+                observationKeys = observationKeys.Concat(displayObservations.Keys);
+            }
+
+            foreach (McpRegistrationKey key in observationKeys.Distinct())
+            {
+                if (!string.Equals(key.ThreadId, threadId, StringComparison.Ordinal)
+                    || (!environmentIdentityEnabled && key.HasRegistrationIdentity)
+                    || seen.ContainsKey(key)
+                    || context.McpOAuthOperationsByServer.ContainsKey(key)
+                    || !TryGetPartialMcpStartupObservation(context, query, key, out McpStartupRuntimeStatusSnapshot snapshot)
+                    || snapshot.Status is not McpRuntimeStatus status
+                    || status == McpRuntimeStatus.Unknown)
+                {
+                    continue;
+                }
+
+                string displayName = redactor.Redact(key.ServerName) ?? string.Empty;
+                servers.Add(new McpServerStatusInfo
+                {
+                    Name = GetMcpServerNameForOutput(context, key.ServerName),
+                    HasRegistrationIdentity = key.HasRegistrationIdentity,
+                    EnvironmentId = key.EnvironmentId,
+                    DisplayEnvironmentId = key.EnvironmentId is null ? null : redactor.Redact(key.EnvironmentId),
+                    DisplayName = displayName,
+                    DisplayServerName = displayName,
+                    HasRuntimeDetails = true,
+                    RuntimeStatus = status,
+                    StartupDurationMs = snapshot.DurationMs,
+                });
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureCurrent(context);
+            context.Lifetime.Token.ThrowIfCancellationRequested();
+        }
+
+        return new McpServerListResult { Servers = servers, IsPartial = true };
     }
 
     private void StageLegacyMcpServerNames(JsonElement data, List<(string RawName, string DisplayName)> stagedNames)
@@ -5993,14 +6301,32 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             if (preservePending)
             {
                 context.McpStartupRuntimeStatuses.TryRemove(registrationKey, out _);
+                foreach (Dictionary<McpRegistrationKey, McpStartupRuntimeStatusSnapshot> observations in context.McpDisplayStartupObservations.Values)
+                {
+                    observations.Remove(registrationKey);
+                }
             }
-            else if (context.McpStartupRuntimeStatuses.ContainsKey(registrationKey)
-                || context.McpStartupRuntimeStatuses.Count < MaximumMcpAuthStatuses)
+            else
             {
-                context.McpStartupRuntimeStatuses[registrationKey] = new McpStartupRuntimeStatusSnapshot(
-                    runtimeStatus,
-                    timeProvider.GetUtcNow(),
-                    durationMs);
+                var snapshot = new McpStartupRuntimeStatusSnapshot(
+                    runtimeStatus, timeProvider.GetUtcNow(), durationMs, context.McpStatusOrder.CurrentRevision);
+                if (context.McpStartupRuntimeStatuses.ContainsKey(registrationKey)
+                    || context.McpStartupRuntimeStatuses.Count < MaximumMcpAuthStatuses)
+                {
+                    context.McpStartupRuntimeStatuses[registrationKey] = snapshot;
+                }
+
+                // Display requests retain only observations made during their own lifetime.
+                // The normal shared cache and authentication state keep their existing limits.
+                foreach ((McpStatusReadOrder.Query displayQuery, Dictionary<McpRegistrationKey, McpStartupRuntimeStatusSnapshot> observations)
+                    in context.McpDisplayStartupObservations)
+                {
+                    if (displayQuery.Matches(registrationKey)
+                        && (observations.ContainsKey(registrationKey) || observations.Count < MaximumMcpAuthStatuses))
+                    {
+                        observations[registrationKey] = snapshot;
+                    }
+                }
             }
 
             context.McpAuthStatuses.TryGetValue(registrationKey, out McpServerAuthStatus? previousStatus);
@@ -8719,7 +9045,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         ConnectionContext? context,
         string? threadId,
         McpStatusReadOrder.Query? query,
-        HashSet<McpRegistrationKey>? observedStatuses)
+        HashSet<McpRegistrationKey>? observedStatuses,
+        bool isPartial = false)
     {
         if (!result.TryGetProperty("data", out JsonElement data) || data.ValueKind != JsonValueKind.Array)
         {
@@ -8772,7 +9099,35 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             long? startupDurationMs = GetInt64(server, "durationMs") is long reportedDuration && reportedDuration >= 0
                 ? reportedDuration
                 : null;
-            if (context is not null
+            if (isPartial && context is not null && query is not null)
+            {
+                McpRegistrationKey key = GetMcpRegistrationKey(rawName, threadId, hasRegistrationIdentity, environmentId);
+                lock (context.McpOAuthCompletionLock)
+                {
+                    authStatus = string.Empty;
+                    runtimeStatusConfirmed = false;
+                    if (!context.McpStatusOrder.IsCurrent(query, key)
+                        || context.McpOAuthOperationsByServer.ContainsKey(key))
+                    {
+                        inventorySuperseded = true;
+                        tools.Clear();
+                        runtimeStatus = McpRuntimeStatus.Unknown;
+                        startupDurationMs = null;
+                        // A newer startup notification can replace an older page. Other
+                        // superseded reads or login operations leave the status unknown.
+                        if (!context.McpOAuthOperationsByServer.ContainsKey(key)
+                            && TryGetPartialMcpStartupObservation(context, query, key, out McpStartupRuntimeStatusSnapshot snapshot)
+                            && snapshot.Revision > query.Revision
+                            && snapshot.Status is McpRuntimeStatus status)
+                        {
+                            runtimeStatus = status;
+                            startupDurationMs = snapshot.DurationMs;
+                        }
+                    }
+                }
+            }
+
+            if (!isPartial && context is not null
                 && TryResolveMcpRegistrationKey(
                     context,
                     rawName,
@@ -8875,7 +9230,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 DisplayEnvironmentId = hasRegistrationIdentity && environmentId is not null ? redactor.Redact(environmentId) : null,
                 DisplayName = redactor.Redact(inventorySuperseded ? rawName : displayName ?? rawName),
                 DisplayServerName = redactor.Redact(rawName),
-                CanInsertServerName = string.Equals(rawName, rawName.Trim(), StringComparison.Ordinal)
+                CanInsertServerName = !isPartial && string.Equals(rawName, rawName.Trim(), StringComparison.Ordinal)
                     && string.Equals(rawName, redactor.Redact(rawName), StringComparison.Ordinal),
                 IsRuntimeStatusConfirmed = runtimeStatusConfirmed,
                 AuthStatus = authStatus,
@@ -8884,7 +9239,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 ResourceTemplateCount = inventorySuperseded ? 0 : GetArrayLength(server, "resourceTemplates"),
                 HttpOrigin = inventorySuperseded ? null : ReadHttpOrigin(server),
                 ServerCapabilities = inventorySuperseded ? [] : ReadMcpServerCapabilities(server),
-                HasRuntimeDetails = !inventorySuperseded,
+                HasInventoryDetails = !inventorySuperseded,
+                HasRuntimeDetails = !inventorySuperseded || isPartial,
                 RuntimeStatus = runtimeStatus,
                 ToolCount = tools.Count,
                 StartupDurationMs = startupDurationMs,
@@ -10098,6 +10454,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public Dictionary<string, (long Revision, EffectiveThreadPermissions Permissions)> ThreadPermissions { get; } = new(StringComparer.Ordinal);
         public ConcurrentDictionary<McpRegistrationKey, McpServerAuthStatus> McpAuthStatuses { get; } = new();
         public ConcurrentDictionary<McpRegistrationKey, McpStartupRuntimeStatusSnapshot> McpStartupRuntimeStatuses { get; } = new();
+        // Active display requests retain their own observations until the request ends.
+        public Dictionary<McpStatusReadOrder.Query, Dictionary<McpRegistrationKey, McpStartupRuntimeStatusSnapshot>> McpDisplayStartupObservations { get; } = new();
         public LinkedList<McpRegistrationKey> McpAuthStatusLru { get; } = new();
         public bool McpAuthStatusOverflow { get; set; }
         public ConcurrentDictionary<McpLegacyDisplayNameKey, ConcurrentDictionary<string, DateTimeOffset>> McpLegacyDisplayNames { get; } = new();
@@ -10141,6 +10499,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 McpOAuthOperationsByServer.Clear();
                 McpAuthStatuses.Clear();
                 McpStartupRuntimeStatuses.Clear();
+                McpDisplayStartupObservations.Clear();
                 McpAuthStatusLru.Clear();
                 McpAuthStatusOverflow = false;
                 McpLegacyDisplayNames.Clear();

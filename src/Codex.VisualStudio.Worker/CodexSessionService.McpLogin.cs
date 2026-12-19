@@ -36,8 +36,17 @@ public sealed partial class CodexSessionService
         string? environmentId = hasRegistrationIdentity ? request.EnvironmentId : null;
         if (environmentIdentityEnabled && !hasRegistrationIdentity)
         {
-            IReadOnlyList<McpServerStatusInfo> unscopedInventory = await ReadAllMcpServersAsync(
-                context, request.ThreadId, serverName, false, null, false, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<McpServerStatusInfo> unscopedInventory;
+            try
+            {
+                unscopedInventory = await ReadAllMcpServersAsync(
+                    context, request.ThreadId, serverName, false, null, false, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException) when (IsCurrent(context))
+            {
+                throw new InvalidOperationException("MCP sign-in status is uncertain. Refresh the server status before retrying.");
+            }
+
             EnsureCurrent(context);
             McpServerStatusInfo[] unscopedCandidates = unscopedInventory
                 .Where(server => string.Equals(server.Name, serverName, StringComparison.Ordinal)).ToArray();
