@@ -9367,6 +9367,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
         }).ConfigureAwait(false);
 
+        if (applied && reconnected && IsNotificationCurrent(notification) && permissionRecoverySnapshot is not null)
+        {
+            await RefreshPermissionRecoveryOwnerAsync(NotificationOwner(notification)).ConfigureAwait(false);
+        }
+
         if (applied && refreshThreadManagementData)
         {
             bool refreshIsCurrent = false;

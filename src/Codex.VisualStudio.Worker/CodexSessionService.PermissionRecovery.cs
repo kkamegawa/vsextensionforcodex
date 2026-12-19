@@ -5,13 +5,34 @@ public sealed partial class CodexSessionService
     private static bool IsValidPermissionThreadId([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] string? threadId)
         => threadId is not null && IsValidOptionalMcpIdentityComponent(threadId);
 
-    private long BeginThreadSelection(ConnectionContext context)
+    private sealed class ThreadSelectionLease(CodexSessionService service, ConnectionContext context, long revision) : IDisposable
+    {
+        public long Revision { get; } = revision;
+
+        public void Dispose()
+        {
+            lock (service.turnStateLock)
+            {
+                if (context.ThreadSelectionRevision == Revision)
+                {
+                    context.ThreadSelectionPending = false;
+                    context.ThreadSelectionEvictions.Clear();
+                    context.ThreadSelectionEvictionOverflow = false;
+                }
+            }
+        }
+    }
+
+    private ThreadSelectionLease BeginThreadSelection(ConnectionContext context)
     {
         lock (turnStateLock)
         {
             EnsureCurrent(context);
             context.ThreadSelectionRevision = ++context.PermissionRevision;
-            return context.ThreadSelectionRevision;
+            context.ThreadSelectionPending = true;
+            context.ThreadSelectionEvictions.Clear();
+            context.ThreadSelectionEvictionOverflow = false;
+            return new ThreadSelectionLease(this, context, context.ThreadSelectionRevision);
         }
     }
 
@@ -20,9 +41,17 @@ public sealed partial class CodexSessionService
         ConnectionContext context, string threadId, System.Text.Json.JsonElement result, long revision)
     {
         EnsureCurrent(context);
-        if (context.ThreadSelectionRevision != revision || context.PermissionOverflowRevision > revision)
+        if (context.ThreadSelectionRevision != revision)
         {
             throw new InvalidOperationException("The selected conversation changed while the operation was running.");
+        }
+
+        context.ThreadSelectionPending = false;
+        bool evicted = context.ThreadSelectionEvictionOverflow || context.ThreadSelectionEvictions.Contains(threadId);
+        context.ThreadSelectionEvictions.Clear();
+        if (evicted)
+        {
+            throw new InvalidOperationException("The selected conversation permissions changed while the operation was running.");
         }
 
         if (context.ThreadPermissions.TryGetValue(threadId, out var existing) && existing.Revision > revision)
@@ -47,12 +76,23 @@ public sealed partial class CodexSessionService
                 .Select(pair => pair.Key).FirstOrDefault();
             if (oldest is null)
             {
-                context.PermissionOverflowRevision = context.PermissionRevision;
+                context.ThreadSelectionEvictionOverflow |= context.ThreadSelectionPending;
                 return;
             }
 
             context.ThreadPermissions.Remove(oldest);
-            context.PermissionOverflowRevision = context.PermissionRevision;
+            if (context.ThreadSelectionPending)
+            {
+                // Fence only the evicted registration while a selection is outstanding.
+                if (context.ThreadSelectionEvictions.Count < maximumThreads)
+                {
+                    context.ThreadSelectionEvictions.Add(oldest);
+                }
+                else
+                {
+                    context.ThreadSelectionEvictionOverflow = true;
+                }
+            }
         }
 
         permissions.Approval.Revision = revision;
