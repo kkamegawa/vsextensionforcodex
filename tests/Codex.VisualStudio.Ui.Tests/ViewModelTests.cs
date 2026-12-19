@@ -7430,6 +7430,120 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ChatViewModel_StatusSlashCommand_OnlyDisplaysResultInConversation(bool useCommandChip)
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        {
+            SelectedThread = new ThreadSummary { Id = "thread-1" },
+        };
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "thread-1" });
+        await RunCommandAsync(vm.JoinThreadCommand);
+
+        if (useCommandChip)
+        {
+            vm.SlashCommands.ShowSuggestions([new SlashCommandSuggestionDescriptor("/status", "Show status")]);
+            await RunCommandAsync(vm.SlashCommands.AcceptSuggestionCommand);
+            Assert.IsTrue(vm.SlashCommands.HasActiveCommand);
+            await RunCommandAsync(vm.SlashCommands.ExecuteCommand);
+            Assert.IsFalse(vm.SlashCommands.HasActiveCommand);
+        }
+        else
+        {
+            vm.ComposerText = "/status";
+            await InvokeComposerSendAsync(vm);
+        }
+
+        ChatItemViewModel[] statusItems = vm.Items
+            .Where(static item => item.Role == "Status" && item.Text.Contains("Connection: Ready", StringComparison.Ordinal))
+            .ToArray();
+        Assert.HasCount(1, statusItems);
+        StringAssert.Contains(statusItems[0].Text, "Thread: thread-1");
+        StringAssert.Contains(statusItems[0].Text, "Effective permissions:");
+        StringAssert.Contains(statusItems[0].Text, "Next-turn sandbox:");
+        Assert.AreEqual(LocalizedStrings.Get("SlashCommand.StatusDisplayed"), vm.SlashCommands.StatusAnnouncement);
+        Assert.IsFalse(vm.SlashCommands.StatusAnnouncement.Contains("Connection:", StringComparison.Ordinal), "The full status belongs in the conversation.");
+        Assert.AreEqual(string.Empty, vm.ComposerText);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_RepeatedStatusSlashCommand_ReannouncesTheShortStatus()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        {
+            SelectedThread = new ThreadSummary { Id = "thread-1" },
+        };
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "thread-1" });
+        await RunCommandAsync(vm.JoinThreadCommand);
+
+        // Execute directly to avoid suggestion selection changing the live-region text between calls.
+        MethodInfo executeStatus = typeof(ChatViewModel).GetMethod(
+            "ExecuteStatusAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("Could not find ExecuteStatusAsync.");
+        Assert.IsTrue(await (Task<bool>)executeStatus.Invoke(vm, ["thread-1"])!);
+
+        var announcements = new List<string>();
+        vm.SlashCommands.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(SlashCommandPresentationViewModel.StatusAnnouncement))
+            {
+                announcements.Add(vm.SlashCommands.StatusAnnouncement);
+            }
+        };
+
+        Assert.IsTrue(await (Task<bool>)executeStatus.Invoke(vm, ["thread-1"])!);
+
+        Assert.IsTrue(announcements.Contains(string.Empty), "Clear the previous live-region value before announcing again.");
+        Assert.AreEqual(LocalizedStrings.Get("SlashCommand.StatusDisplayed"), announcements.Last());
+        Assert.HasCount(2, vm.Items.Where(static item => item.Role == "Status" && item.Text.Contains("Connection: Ready", StringComparison.Ordinal)));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ChatViewModel_PermissionsSlashCommand_StillAnnouncesItsStatus(bool useCommandChip)
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        {
+            SelectedThread = new ThreadSummary { Id = "thread-1" },
+        };
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "thread-1" });
+        await RunCommandAsync(vm.JoinThreadCommand);
+
+        var announcements = new List<string>();
+        vm.SlashCommands.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(SlashCommandPresentationViewModel.StatusAnnouncement))
+            {
+                announcements.Add(vm.SlashCommands.StatusAnnouncement);
+            }
+        };
+
+        if (useCommandChip)
+        {
+            vm.SlashCommands.ShowSuggestions([new SlashCommandSuggestionDescriptor("/permissions", "Show permissions")]);
+            await RunCommandAsync(vm.SlashCommands.AcceptSuggestionCommand);
+            await RunCommandAsync(vm.SlashCommands.ExecuteCommand);
+            StringAssert.Contains(vm.SlashCommands.StatusAnnouncement, "Desired permissions:");
+        }
+        else
+        {
+            vm.ComposerText = "/permissions";
+            await InvokeComposerSendAsync(vm);
+        }
+
+        Assert.IsTrue(announcements.Any(static message => message.Contains("Desired permissions:", StringComparison.Ordinal)));
+        StringAssert.Contains(vm.Items.Last().Text, "Desired permissions:");
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_StatusSlashCommand_DoesNotSteerActiveTurn()
     {
         var bridge = new FakeWorkerBridge

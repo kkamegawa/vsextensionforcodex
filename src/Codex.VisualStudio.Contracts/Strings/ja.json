@@ -53,6 +53,7 @@
   "Diagnostics.TurnError.RateLimitExceeded": "サービスのレート制限に達しました。後で再試行してください。",
   "SlashCommand.ArgumentNoMatches": "一致するスラッシュコマンド引数はありません。",
   "SlashCommand.ArgumentChanged": "入力欄が変更されています。補完を選ぶ前に現在のテキストを確認してください。",
+  "SlashCommand.StatusDisplayed": "会話履歴に状態を表示しました。",
   "ManagedStartup.SignInRequired": "Codex の起動前に組織の構成サービスへのサインインが必要です。",
   "ManagedStartup.SigningIn": "ブラウザーでのサインイン完了を待っています。このサインインはキャンセルできます。",
   "ManagedStartup.SignInCanceled": "構成サービスへのサインインをキャンセルしました。再試行するには再接続してください。",

@@ -5910,6 +5910,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         if (IsCurrentOwner(owner) && string.Equals(ComposerText, composerSnapshot, StringComparison.Ordinal))
                         {
                             SetComposerText(string.Empty);
+                            if (parseResult.Invocation?.Definition.Id == SlashCommandId.Status)
+                            {
+                                // Clearing the composer also closes suggestions and clears their announcement.
+                                SlashCommands.ShowStatus(LocalizedStrings.Get("SlashCommand.StatusDisplayed"));
+                            }
                         }
                     }).ConfigureAwait(false);
                 }
@@ -8980,7 +8985,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             $"IDE context: {(ideContextEnabled ? "enabled" : "disabled")}",
             $"Queued commands: {slashCommandCoordinator.GetQueueCount(threadId)}",
             $"Usage: {usage}");
-        await ShowSlashStatusAsync(message).ConfigureAwait(false);
+        await OnUiAsync(() =>
+        {
+            // Repeat the live-region announcement when /status is run again.
+            SlashCommands.ClearStatusAnnouncement();
+            ShowSlashStatusOnUi(message, LocalizedStrings.Get("SlashCommand.StatusDisplayed"));
+        }).ConfigureAwait(false);
         return true;
     }
 
@@ -9088,10 +9098,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private Task ShowSlashStatusAsync(string message)
         => OnUiAsync(() => ShowSlashStatusOnUi(message));
 
-    private void ShowSlashStatusOnUi(string message)
+    private void ShowSlashStatusOnUi(string message, string? composerAnnouncement = null)
     {
         string safeMessage = markdown.ToSafeText(message);
-        SlashCommands.ShowStatus(safeMessage);
+        SlashCommands.ShowStatus(composerAnnouncement ?? safeMessage);
         Items.Add(new ChatItemViewModel("Status", safeMessage, ConversationEventKind.ItemCompleted));
     }
 
