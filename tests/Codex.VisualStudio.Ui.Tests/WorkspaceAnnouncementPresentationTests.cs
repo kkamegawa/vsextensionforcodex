@@ -91,13 +91,17 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task WorkspaceAnnouncements_RequireSignInAndRecoverTheSameScope()
     {
-        var bridge = new FakeWorkerBridge();
+        var bridge = new FakeWorkerBridge
+        {
+            AccountStatusResult = new AccountStatus { State = AccountState.Checking },
+        };
         using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope", "first"));
         Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
 
-        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        bridge.AccountStatusResult = new AccountStatus { State = AccountState.SignedIn };
+        await bridge.PublishAccountAsync(bridge.AccountStatusResult);
         await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(2, "scope", "first"));
         Assert.IsTrue(viewModel.HasWorkspaceAnnouncement);
         await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.Checking });
@@ -106,7 +110,8 @@ public sealed partial class ViewModelTests
 #pragma warning disable VSTHRD003 // The test controls the simulated Worker response.
         bridge.GetWorkspaceAnnouncementsHandler = (_, _) => verified.Task;
 #pragma warning restore VSTHRD003
-        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        bridge.AccountStatusResult = new AccountStatus { State = AccountState.SignedIn };
+        await bridge.PublishAccountAsync(bridge.AccountStatusResult);
         verified.SetResult(Snapshot(3, "scope", "first"));
         await WaitForAnnouncementAsync(() => viewModel.HasWorkspaceAnnouncement);
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Degraded });
@@ -121,7 +126,8 @@ public sealed partial class ViewModelTests
 #pragma warning disable VSTHRD003 // The test controls the simulated Worker response.
         bridge.GetWorkspaceAnnouncementsHandler = (_, _) => newAccount.Task;
 #pragma warning restore VSTHRD003
-        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        bridge.AccountStatusResult = new AccountStatus { State = AccountState.SignedIn };
+        await bridge.PublishAccountAsync(bridge.AccountStatusResult);
         await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(4, "scope", "old"));
         Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
         newAccount.SetResult(Snapshot(5, "new-scope", "new"));

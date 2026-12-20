@@ -682,6 +682,9 @@ public sealed partial class ViewModelTests
             if (changeConnection)
             {
                 await PublishApprovalOwnerAsync(bridge, owner: "owner-b", generation: 2);
+                // A connection change clears the selected thread. Reopen the saved thread
+                // before checking whether the old catalog can authorize its profile.
+                await SelectApprovalThreadAsync(vm, bridge, "thread-a");
             }
             else
             {
