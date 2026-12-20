@@ -392,7 +392,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         ServiceTiers = [];
         RefreshServiceTiers();
 
-        ApprovalModes = ApprovalModeCatalog.CreateBuiltIns();
+        approvalModes = ApprovalModeCatalog.CreateBuiltIns();
         selectedApprovalMode = FindApprovalMode(ApprovalModeCatalog.CustomId);
         ApprovalModeOption? configuredApprovalMode = FindApprovalMode(settings.ApprovalModeId);
         bool isPendingPermissionProfile = settings.ApprovalModeId?.StartsWith("permission:", StringComparison.Ordinal) == true;
@@ -411,7 +411,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     null,
                     "Loading",
                     rawPermissionId);
-                ApprovalModes.Add(configuredApprovalMode);
+                approvalModes.Add(configuredApprovalMode);
             }
             else
             {
@@ -2158,13 +2158,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         ClearInteractionAuthConnectionState();
 
         ResetThreadApprovalSession();
-        for (int index = ApprovalModes.Count - 1; index >= 0; index--)
-        {
-            if (ApprovalModes[index].Source is "PermissionProfile" or "Loading")
-            {
-                ApprovalModes.RemoveAt(index);
-            }
-        }
         RefreshThreadApprovalSelection();
 
         IsHistoryOpen = false;
@@ -2723,8 +2716,42 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
     } = "Agent";
 
+    private readonly Lock approvalModesGate = new();
+    private ObservableCollection<ApprovalModeOption> approvalModes = [];
+
     [DataMember]
-    public ObservableCollection<ApprovalModeOption> ApprovalModes { get; }
+    public ObservableCollection<ApprovalModeOption> ApprovalModes => Volatile.Read(ref approvalModes);
+
+    // Published collections are never mutated. Remote UI receives a property change for each new snapshot.
+    private void UpdateApprovalModes(Action<List<ApprovalModeOption>> update)
+    {
+        bool changed = false;
+        lock (approvalModesGate)
+        {
+            ObservableCollection<ApprovalModeOption> previous = approvalModes;
+            List<ApprovalModeOption> next = previous.ToList();
+            update(next);
+            changed = PublishApprovalModesLocked(previous, next);
+        }
+        if (changed)
+        {
+            OnPropertyChanged(nameof(ApprovalModes));
+        }
+    }
+
+    private bool PublishApprovalModesLocked(ObservableCollection<ApprovalModeOption> previous, List<ApprovalModeOption> next)
+    {
+        bool changed = previous.Count != next.Count;
+        for (int index = 0; !changed && index < next.Count; index++)
+        {
+            changed = !ReferenceEquals(previous[index], next[index]);
+        }
+        if (changed)
+        {
+            Volatile.Write(ref approvalModes, new ObservableCollection<ApprovalModeOption>(next));
+        }
+        return changed;
+    }
 
     public ApprovalModeOption? SelectedApprovalMode
     {
@@ -2746,6 +2773,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         get => SelectedApprovalMode?.Id ?? string.Empty;
         set
         {
+            // Remote UI can echo SelectedValue when ItemsSource is replaced.
+            if (string.Equals(value, selectedApprovalMode?.Id, StringComparison.Ordinal))
+            {
+                return;
+            }
             ApprovalModeOption? option = FindApprovalMode(value);
             if (option is not null && IsApprovalModeEnabled)
             {
@@ -2766,12 +2798,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     [DataMember]
     public bool HasApprovalModeConfirmation => pendingApprovalMode is not null;
 
+    private string approvalModeConfirmationText = string.Empty;
+
     [DataMember]
     public string ApprovalModeConfirmationText
     {
-        get => field;
-        private set => SetProperty(ref field, value);
-    } = string.Empty;
+        get => approvalModeConfirmationText;
+        private set => SetProperty(ref approvalModeConfirmationText, value);
+    }
 
     [DataMember]
     public AsyncCommand ConfirmApprovalModeCommand { get; }
@@ -7122,13 +7156,23 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     internal async Task PopulatePermissionProfilesAsync()
     {
-        if (!IsThreadApprovalAccountResolved || !IsConnectedState(Status.State))
+        OwnerSnapshot owner;
+        CancellationTokenSource sessionSource;
+        CancellationToken session;
+        long requestSequence;
+        lock (approvalModesGate)
         {
-            return;
+            if (!IsThreadApprovalAccountResolved || !IsConnectedState(Status.State))
+            {
+                return;
+            }
+
+            owner = CaptureOwnerSnapshot();
+            sessionSource = threadApprovalSession;
+            session = sessionSource.Token;
+            requestSequence = Interlocked.Increment(ref permissionProfileCatalogRequestSequence);
         }
 
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
-        CancellationToken session = threadApprovalSession.Token;
         ListPermissionProfilesResult result;
         try
         {
@@ -7173,59 +7217,80 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         await OnUiAsync(() =>
         {
-            if (session.IsCancellationRequested || !IsCurrentOwner(owner) || !IsThreadApprovalAccountResolved)
+            bool changed;
+            bool unavailableSelection = false;
+            bool notifyConfirmation = false;
+            lock (approvalModesGate)
+            {
+                if (!ReferenceEquals(sessionSource, threadApprovalSession) || session.IsCancellationRequested
+                    || !IsCurrentOwner(owner) || !IsThreadApprovalAccountResolved
+                    || requestSequence <= acceptedPermissionProfileCatalogSequence)
+                {
+                    return;
+                }
+
+                ObservableCollection<ApprovalModeOption> previous = approvalModes;
+                List<ApprovalModeOption> next = previous.ToList();
+                string? activeId = selectedApprovalMode?.Id;
+                foreach (ApprovalModeOption option in discovered)
+                {
+                    int index = next.FindIndex(candidate => string.Equals(candidate.Id, option.Id, StringComparison.Ordinal));
+                    if (index < 0)
+                    {
+                        next.Add(option);
+                    }
+                    else if (string.Equals(next[index].Source, "Loading", StringComparison.Ordinal))
+                    {
+                        if (ReferenceEquals(selectedApprovalMode, next[index]))
+                        {
+                            selectedApprovalMode = option;
+                        }
+                        next[index] = option;
+                    }
+                }
+
+                next.RemoveAll(option => (option.Source is "PermissionProfile" or "Loading")
+                    && !discovered.Any(candidate => string.Equals(candidate.Id, option.Id, StringComparison.Ordinal)));
+
+                permissionProfileCatalogOwner = owner;
+                confirmedPermissionProfileIds = new HashSet<string>(discovered.Select(static option => option.Id), StringComparer.Ordinal);
+                acceptedPermissionProfileCatalogSequence = requestSequence;
+                if (activeId?.StartsWith("permission:", StringComparison.Ordinal) == true
+                    && !discovered.Any(candidate => string.Equals(candidate.Id, activeId, StringComparison.Ordinal)))
+                {
+                    selectedApprovalMode = null;
+                    threadApprovalSelectionRequiresChoice = true;
+                    threadApprovalSelectionWarning = "The saved permission profile is unavailable. Select an available permission mode.";
+                    unresolvedThreadApprovalModeId = activeId;
+                    if (pendingApprovalMode is null)
+                    {
+                        threadApprovalSelectionRevision++;
+                        ClearApprovalModeConfirmationState();
+                        notifyConfirmation = true;
+                    }
+                    unavailableSelection = true;
+                }
+                changed = PublishApprovalModesLocked(previous, next);
+            }
+
+            if (changed)
+            {
+                OnPropertyChanged(nameof(ApprovalModes));
+            }
+            if (notifyConfirmation)
+            {
+                NotifyApprovalModeConfirmationChanged();
+            }
+            if (!ReferenceEquals(sessionSource, threadApprovalSession) || session.IsCancellationRequested || !IsCurrentOwner(owner)
+                || requestSequence != Interlocked.Read(ref acceptedPermissionProfileCatalogSequence))
             {
                 return;
             }
-
-            permissionProfileCatalogOwner = owner;
-            confirmedPermissionProfileIds = new HashSet<string>(discovered.Select(static option => option.Id), StringComparer.Ordinal);
-            string? activeId = selectedApprovalMode?.Id;
-            foreach (ApprovalModeOption option in discovered)
+            if (unavailableSelection)
             {
-                ApprovalModeOption? existing = FindApprovalMode(option.Id);
-                if (existing is null)
-                {
-                    ApprovalModes.Add(option);
-                }
-                else if (string.Equals(existing.Source, "Loading", StringComparison.Ordinal))
-                {
-                    ApprovalModes.Insert(ApprovalModes.IndexOf(existing), option);
-                    if (ReferenceEquals(selectedApprovalMode, existing))
-                    {
-                        selectedApprovalMode = option;
-                    }
-                    ApprovalModes.Remove(existing);
-                }
-            }
-
-            if (activeId?.StartsWith("permission:", StringComparison.Ordinal) == true
-                && !discovered.Any(candidate => string.Equals(candidate.Id, activeId, StringComparison.Ordinal)))
-            {
-                selectedApprovalMode = null;
-                threadApprovalSelectionRequiresChoice = true;
-                threadApprovalSelectionWarning = "The saved permission profile is unavailable. Select an available permission mode.";
-                unresolvedThreadApprovalModeId = activeId;
-                if (pendingApprovalMode is null)
-                {
-                    threadApprovalSelectionRevision++;
-                    ClearApprovalModeConfirmation();
-                }
-                ShowSlashStatusOnUi(threadApprovalSelectionWarning);
+                ShowSlashStatusOnUi("The saved permission profile is unavailable. Select an available permission mode.");
             }
             NotifyThreadApprovalPresentation();
-
-            for (int index = ApprovalModes.Count - 1; index >= 0; index--)
-            {
-                ApprovalModeOption option = ApprovalModes[index];
-                if ((string.Equals(option.Source, "PermissionProfile", StringComparison.Ordinal)
-                        || string.Equals(option.Source, "Loading", StringComparison.Ordinal))
-                    && !discovered.Any(candidate => string.Equals(candidate.Id, option.Id, StringComparison.Ordinal)))
-                {
-                    ApprovalModes.RemoveAt(index);
-                }
-            }
-
             if (pendingApprovalMode is null && unresolvedThreadApprovalModeId is { } unresolved
                 && confirmedPermissionProfileIds?.Contains(unresolved) == true)
             {
@@ -9567,16 +9632,27 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         NotifyThreadApprovalPresentation();
     }
 
-    private void ClearApprovalModeConfirmation()
+    private void ClearApprovalModeConfirmationState()
     {
         pendingApprovalMode = null;
         confirmationStartsNewThread = false;
         threadApprovalConfirmationFence = null;
         pendingReportedPermissionConfirmation = null;
-        ApprovalModeConfirmationText = string.Empty;
+        approvalModeConfirmationText = string.Empty;
+    }
+
+    private void NotifyApprovalModeConfirmationChanged()
+    {
+        OnPropertyChanged(nameof(ApprovalModeConfirmationText));
         OnPropertyChanged(nameof(HasApprovalModeConfirmation));
         ConfirmApprovalModeCommand.RaiseCanExecuteChanged();
         CancelApprovalModeCommand.RaiseCanExecuteChanged();
+    }
+
+    private void ClearApprovalModeConfirmation()
+    {
+        ClearApprovalModeConfirmationState();
+        NotifyApprovalModeConfirmationChanged();
     }
 
     private async Task AttachAsync()

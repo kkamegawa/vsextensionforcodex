@@ -26,6 +26,8 @@ public sealed partial class ChatViewModel
     private ReportedPermissionConfirmation? pendingReportedPermissionConfirmation;
     private OwnerSnapshot? permissionProfileCatalogOwner;
     private HashSet<string>? confirmedPermissionProfileIds;
+    private long permissionProfileCatalogRequestSequence;
+    private long acceptedPermissionProfileCatalogSequence;
     private long threadApprovalAccountRefreshSequence;
     private long threadApprovalSelectionRevision;
     private long threadApprovalSaveSequence;
@@ -108,6 +110,23 @@ public sealed partial class ChatViewModel
 
     private void ResetThreadApprovalSession(bool discardPendingDeletions = false)
     {
+        CancellationTokenSource previous;
+        bool modesChanged;
+        lock (approvalModesGate)
+        {
+            previous = threadApprovalSession;
+            threadApprovalSession = new CancellationTokenSource();
+            resolvedThreadApprovalAccountOwner = null;
+            verifiedThreadApprovalOwner = null;
+            permissionProfileCatalogOwner = null;
+            confirmedPermissionProfileIds = null;
+            acceptedPermissionProfileCatalogSequence = 0;
+            var modes = approvalModes;
+            List<ApprovalModeOption> next = modes.ToList();
+            next.RemoveAll(static mode => mode.Source is "PermissionProfile" or "Loading");
+            modesChanged = PublishApprovalModesLocked(modes, next);
+        }
+        previous.Cancel();
         bool discarded = false;
         foreach ((string threadId, PendingThreadApprovalDeletion pending) in pendingApprovalDeletions.ToArray())
         {
@@ -129,26 +148,12 @@ public sealed partial class ChatViewModel
         confirmedFullApprovalThreads.Clear();
         threadlessApprovalSelection = null;
         unresolvedThreadApprovalModeId = null;
-        permissionProfileCatalogOwner = null;
-        confirmedPermissionProfileIds = null;
-        verifiedThreadApprovalOwner = null;
-        resolvedThreadApprovalAccountOwner = null;
         pendingThreadApprovalAccount = null;
         pendingThreadApprovalBinding = null;
         completedNewThreadApprovalBinding = null;
         lastThreadApprovalIdentity = null;
-        for (int index = ApprovalModes.Count - 1; index >= 0; index--)
-        {
-            if (ApprovalModes[index].Source is "PermissionProfile" or "Loading")
-            {
-                ApprovalModes.RemoveAt(index);
-            }
-        }
         pendingThreadApprovalSave = null;
         threadApprovalSelectionLoading = false;
-        CancellationTokenSource previous = threadApprovalSession;
-        threadApprovalSession = new CancellationTokenSource();
-        previous.Cancel();
         QueueThreadApprovalOperation(() =>
         {
             threadApprovalSelectionStore.ClearSession();
@@ -157,6 +162,10 @@ public sealed partial class ChatViewModel
         });
         threadApprovalSelectionRevision++;
         ClearApprovalModeConfirmation();
+        if (modesChanged)
+        {
+            OnPropertyChanged(nameof(ApprovalModes));
+        }
     }
 
     private bool IsThreadApprovalAccountResolved
@@ -587,36 +596,40 @@ public sealed partial class ChatViewModel
 
     private ApprovalModeOption? FindOrCreateThreadApprovalOption(string? id)
     {
-        ApprovalModeOption? option = FindApprovalMode(id);
-        if (option?.Source == "PermissionProfile" && !IsCurrentPermissionProfile(option.Id))
+        ApprovalModeOption? result = null;
+        UpdateApprovalModes(modes =>
         {
-            ApprovalModes.Remove(option);
-            option = null;
-        }
-        if (option is not null || id?.StartsWith("permission:", StringComparison.Ordinal) != true)
-        {
-            return option;
-        }
+            ApprovalModeOption? option = modes.FirstOrDefault(candidate => string.Equals(candidate.Id, id, StringComparison.Ordinal));
+            if (option?.Source == "PermissionProfile" && !IsCurrentPermissionProfile(option.Id))
+            {
+                modes.Remove(option);
+                option = null;
+            }
+            if (option is not null || id?.StartsWith("permission:", StringComparison.Ordinal) != true)
+            {
+                result = option;
+                return;
+            }
 
-        string profileId = id["permission:".Length..];
-        if (!IsValidPermissionProfileId(profileId))
-        {
-            return null;
-        }
+            string profileId = id["permission:".Length..];
+            if (!IsValidPermissionProfileId(profileId))
+            {
+                return;
+            }
 
-        string safeId = markdown.ToSafeText(profileId).Trim();
-        if (permissionProfileCatalogOwner is { } owner && IsCurrentOwner(owner)
-            && confirmedPermissionProfileIds is { } available && !available.Contains(id))
-        {
-            return null;
-        }
+            if (permissionProfileCatalogOwner is { } owner && IsCurrentOwner(owner)
+                && confirmedPermissionProfileIds is { } available && !available.Contains(id))
+            {
+                return;
+            }
 
-        option = new ApprovalModeOption(id, $"Permission: {safeId}", "Loading this Codex permission profile.",
-            null, null, null, "Loading", profileId);
-        ApprovalModes.Add(option);
-        return option;
+            string safeId = markdown.ToSafeText(profileId).Trim();
+            result = new ApprovalModeOption(id, $"Permission: {safeId}", "Loading this Codex permission profile.",
+                null, null, null, "Loading", profileId);
+            modes.Add(result);
+        });
+        return result;
     }
-
     private bool IsCurrentPermissionProfile(string id)
         => IsThreadApprovalAccountResolved && permissionProfileCatalogOwner is { } owner && IsCurrentOwner(owner)
             && confirmedPermissionProfileIds?.Contains(id) == true;

@@ -416,6 +416,205 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ThreadApproval_OverlappingProfileRefreshesPublishStableLatestSnapshots()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var bridge = new FakeWorkerBridge
+        {
+            PermissionProfilesResult = new ListPermissionProfilesResult
+            {
+                Profiles = [new PermissionProfileInfo { Id = "initial", Allowed = true }],
+            },
+        };
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace);
+        await PublishApprovalOwnerAsync(bridge);
+        await vm.PopulatePermissionProfilesAsync();
+
+        var initialSnapshot = vm.ApprovalModes;
+        string[] initialIds = initialSnapshot.Select(static mode => mode.Id).ToArray();
+        Assert.IsTrue(initialIds.Contains("permission:initial"));
+
+        var first = new TaskCompletionSource<ListPermissionProfilesResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<ListPermissionProfilesResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int requests = 0;
+        int publications = 0;
+        bridge.PermissionProfilesHandler = (_, _) =>
+            Interlocked.Increment(ref requests) == 1 ? first.Task : second.Task;
+        vm.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(vm.ApprovalModes))
+            {
+                Interlocked.Increment(ref publications);
+            }
+        };
+
+        Task olderRefresh = vm.PopulatePermissionProfilesAsync();
+        Task? newerRefresh = null;
+        try
+        {
+            await WaitForAsync(() => Volatile.Read(ref requests) >= 1);
+            newerRefresh = vm.PopulatePermissionProfilesAsync();
+            await WaitForAsync(() => Volatile.Read(ref requests) >= 2);
+            Assert.AreEqual(2, Volatile.Read(ref requests), "Both catalog requests must be in flight.");
+            second.TrySetResult(new ListPermissionProfilesResult
+            {
+                Profiles = [new PermissionProfileInfo { Id = "newer", Allowed = true }],
+            });
+            await newerRefresh.WaitAsync(TimeSpan.FromSeconds(10));
+            var newerSnapshot = vm.ApprovalModes;
+            Assert.AreNotSame(initialSnapshot, newerSnapshot);
+            CollectionAssert.AreEqual(initialIds, initialSnapshot.Select(static mode => mode.Id).ToArray(),
+                "A previously published snapshot must remain stable while the new catalog is applied.");
+            Assert.IsTrue(newerSnapshot.Any(static mode => mode.Id == "permission:newer"));
+            Assert.IsFalse(newerSnapshot.Any(static mode => mode.Id == "permission:initial"));
+            Assert.IsTrue(Volatile.Read(ref publications) > 0, "The picker must be notified of the replacement snapshot.");
+
+            first.TrySetResult(new ListPermissionProfilesResult
+            {
+                Profiles = [new PermissionProfileInfo { Id = "older", Allowed = true }],
+            });
+            await olderRefresh.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsTrue(vm.ApprovalModes.Any(static mode => mode.Id == "permission:newer"),
+                "An older response must not replace the newer catalog.");
+            Assert.IsFalse(vm.ApprovalModes.Any(static mode => mode.Id == "permission:older"));
+            Assert.IsTrue(newerSnapshot.Any(static mode => mode.Id == "permission:newer"));
+        }
+        finally
+        {
+            first.TrySetResult(new ListPermissionProfilesResult());
+            second.TrySetResult(new ListPermissionProfilesResult());
+            await Task.WhenAll(olderRefresh, newerRefresh ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [TestMethod]
+    public async Task ThreadApproval_FailedNewerProfileRefreshDoesNotDiscardOlderSuccess()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace);
+        await PublishApprovalOwnerAsync(bridge);
+        await vm.PopulatePermissionProfilesAsync();
+
+        var first = new TaskCompletionSource<ListPermissionProfilesResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<ListPermissionProfilesResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int requests = 0;
+        bridge.PermissionProfilesHandler = (_, _) =>
+            Interlocked.Increment(ref requests) == 1 ? first.Task : second.Task;
+
+        Task olderRefresh = vm.PopulatePermissionProfilesAsync();
+        Task? newerRefresh = null;
+        try
+        {
+            await WaitForAsync(() => Volatile.Read(ref requests) >= 1);
+            newerRefresh = vm.PopulatePermissionProfilesAsync();
+            await WaitForAsync(() => Volatile.Read(ref requests) >= 2);
+            second.TrySetException(new InvalidOperationException("Catalog unavailable."));
+            await newerRefresh.WaitAsync(TimeSpan.FromSeconds(10));
+            first.TrySetResult(new ListPermissionProfilesResult
+            {
+                Profiles = [new PermissionProfileInfo { Id = "older-success", Allowed = true }],
+            });
+            await olderRefresh.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.IsTrue(vm.ApprovalModes.Any(static mode => mode.Id == "permission:older-success"),
+                "A failed newer request must not suppress an older successful catalog.");
+        }
+        finally
+        {
+            first.TrySetResult(new ListPermissionProfilesResult());
+            second.TrySetResult(new ListPermissionProfilesResult());
+            await Task.WhenAll(olderRefresh, newerRefresh ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+    [TestMethod]
+    public async Task ThreadApproval_ProfileSnapshotBindingEchoPreservesPendingConfirmation()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var bridge = new FakeWorkerBridge
+        {
+            PermissionProfilesResult = new ListPermissionProfilesResult
+            {
+                Profiles = [new PermissionProfileInfo { Id = "workspace-safe", Allowed = true }],
+            },
+        };
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace);
+        await PublishApprovalOwnerAsync(bridge);
+        await SelectApprovalThreadAsync(vm, bridge, "thread-a");
+        await vm.PopulatePermissionProfilesAsync();
+        vm.SelectedApprovalModeId = "permission:workspace-safe";
+        await AwaitApprovalOperationsAsync(vm);
+        vm.SelectedApprovalModeId = "full";
+        Assert.IsTrue(vm.HasApprovalModeConfirmation);
+        string confirmation = vm.ApprovalModeConfirmationText;
+        var previousSnapshot = vm.ApprovalModes;
+        int echoes = 0;
+        vm.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(vm.ApprovalModes))
+            {
+                // A two-way SelectedValue binding can clear and then echo the selected ID
+                // while its ItemsSource is being replaced.
+                string selected = vm.SelectedApprovalModeId;
+                vm.SelectedApprovalModeId = null!;
+                vm.SelectedApprovalModeId = string.Empty;
+                vm.SelectedApprovalModeId = selected;
+                Interlocked.Increment(ref echoes);
+            }
+        };
+
+        bridge.PermissionProfilesResult = new ListPermissionProfilesResult
+        {
+            Profiles =
+            [
+                new PermissionProfileInfo { Id = "workspace-safe", Allowed = true },
+                new PermissionProfileInfo { Id = "another", Allowed = true },
+            ],
+        };
+        await vm.PopulatePermissionProfilesAsync();
+        await AwaitApprovalOperationsAsync(vm);
+
+        Assert.AreNotSame(previousSnapshot, vm.ApprovalModes);
+        Assert.IsTrue(Volatile.Read(ref echoes) > 0);
+        Assert.AreEqual("permission:workspace-safe", vm.SelectedApprovalModeId);
+        Assert.IsTrue(vm.HasApprovalModeConfirmation);
+        Assert.AreEqual(confirmation, vm.ApprovalModeConfirmationText);
+        Assert.AreEqual("Full access", vm.DesiredApprovalModeText);
+        await RunCommandAsync(vm.ConfirmApprovalModeCommand);
+        await AwaitApprovalOperationsAsync(vm);
+        Assert.AreEqual("full", vm.SelectedApprovalModeId);
+        Assert.IsFalse(vm.HasApprovalModeConfirmation);
+    }
+
+    [TestMethod]
+    public async Task ThreadApproval_DisconnectionReplacesTheProfileSnapshot()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var bridge = new FakeWorkerBridge
+        {
+            PermissionProfilesResult = new ListPermissionProfilesResult
+            {
+                Profiles = [new PermissionProfileInfo { Id = "workspace-safe", Allowed = true }],
+            },
+        };
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace);
+        await PublishApprovalOwnerAsync(bridge);
+        await vm.PopulatePermissionProfilesAsync();
+        var previousSnapshot = vm.ApprovalModes;
+        Assert.IsTrue(previousSnapshot.Any(static mode => mode.Id == "permission:workspace-safe"));
+
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Disconnected,
+            Target = vm.Status.Target?.Clone(),
+        });
+        await AwaitApprovalOperationsAsync(vm);
+
+        Assert.AreNotSame(previousSnapshot, vm.ApprovalModes);
+        Assert.IsTrue(previousSnapshot.Any(static mode => mode.Id == "permission:workspace-safe"),
+            "A published snapshot remains stable after the session resets.");
+        Assert.IsFalse(vm.ApprovalModes.Any(static mode => mode.Source is "PermissionProfile" or "Loading"));
+    }
+    [TestMethod]
     public async Task ThreadApproval_RemovedProfileCannotSendAndDoesNotDiscardPendingFullConfirmation()
     {
         using var workspace = new ApprovalSelectionWorkspace();
