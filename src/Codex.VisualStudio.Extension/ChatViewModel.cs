@@ -150,7 +150,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private string selectedReasoningEffortId = ReasoningEffortCatalog.DefaultId;
     private ApprovalModeOption? selectedApprovalMode;
     private ApprovalModeOption? pendingApprovalMode;
-    private string? approvalModeBeforeConfirmationId;
     private bool confirmationStartsNewThread;
     private string? workingDirectory;
     private readonly Dictionary<string, PendingReasoningOverride> pendingReasoningByThread = new(StringComparer.Ordinal);
@@ -241,7 +240,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         TimeProvider? timeProvider = null,
         Func<IWorkerBridge>? bridgeFactory = null,
         Func<Action, Task>? trackedMutationUiAsync = null,
-        Func<string, CancellationToken, Task<bool>>? deleteThreadConfirmationPrompt = null)
+        Func<string, CancellationToken, Task<bool>>? deleteThreadConfirmationPrompt = null,
+        IThreadApprovalSelectionStore? threadApprovalSelectionStore = null)
     {
         this.bridge = bridge;
         this.bridgeFactory = bridgeFactory ?? (() => new WorkerBridge(outputChannel));
@@ -261,6 +261,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             ?? new WorkspaceFileSearchService(extensibility, this.timeProvider);
         this.protectedDirectoryPolicy = protectedDirectoryPolicy ?? new ProtectedDirectoryPolicy();
         this.settingsStore = settingsStore ?? new FileExtensionSettingsStore();
+        this.threadApprovalSelectionStore = threadApprovalSelectionStore ?? new ThreadApprovalSelectionStore();
         this.externalLinkOpener = externalLinkOpener ?? new ExternalLinkOpener();
         InitializeConversationText();
         InitializeTranscriptSearch();
@@ -429,7 +430,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (string.Equals(desiredApprovalMode.Id, ApprovalModeCatalog.FullAccessId, StringComparison.Ordinal))
         {
             selectedApprovalMode = FindApprovalMode(ApprovalModeCatalog.CustomId);
-            approvalModeBeforeConfirmationId = ApprovalModeCatalog.CustomId;
             BeginApprovalModeConfirmation(desiredApprovalMode, startsNewThread: false);
         }
         else
@@ -850,8 +850,19 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 else if ((previousGeneration ?? 0) != currentGeneration
                     || value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded)
                 {
+                    if ((previousGeneration ?? 0) != currentGeneration
+                        || (value.State == WorkerConnectionState.Disconnected && previousState != WorkerConnectionState.Disconnected))
+                    {
+                        ResetThreadApprovalSession();
+                        RefreshThreadApprovalSelection();
+                    }
                     ClearLocalTurnTracking();
                     ClearInteractionAuthConnectionState();
+                }
+
+                if (IsConnectedState(value.State) && !IsConnectedState(previousState))
+                {
+                    OnThreadApprovalConnectionReady();
                 }
 
                 // Goal presentation changes notify interruptibility, so a reset already re-evaluated it.
@@ -928,7 +939,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     && value.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
                 {
                     announcementAccountRefreshRequired = false;
-                    _ = RefreshWorkspaceAnnouncementAccountAsync();
+                    _ = RefreshThreadApprovalAfterAnnouncementAsync();
                 }
             }
         }
@@ -2146,7 +2157,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
         ClearInteractionAuthConnectionState();
 
-        ClearApprovalModeConfirmation();
+        ResetThreadApprovalSession();
         for (int index = ApprovalModes.Count - 1; index >= 0; index--)
         {
             if (ApprovalModes[index].Source is "PermissionProfile" or "Loading")
@@ -2154,11 +2165,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 ApprovalModes.RemoveAt(index);
             }
         }
-
-        if (settings.ApprovalModeId.StartsWith("permission:", StringComparison.Ordinal))
-        {
-            ApplyApprovalMode(FindApprovalMode(ApprovalModeCatalog.CustomId)!);
-        }
+        RefreshThreadApprovalSelection();
 
         IsHistoryOpen = false;
         IsUsageOpen = false;
@@ -2285,6 +2292,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     ThreadAttachmentsStatusText = string.Empty;
                     ThreadTurns.Clear();
                 }
+                RefreshThreadApprovalSelection();
             }
         }
     }
@@ -2705,6 +2713,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref field, value))
             {
+                if (IsApprovalModeEnabled)
+                {
+                    EnsureCustomThreadConfirmation();
+                }
                 OnPropertyChanged(nameof(IsApprovalModeEnabled));
                 OnPropertyChanged(nameof(ApprovalModeHelpText));
             }
@@ -2719,7 +2731,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         get => selectedApprovalMode;
         set
         {
-            if (value is null || ReferenceEquals(value, selectedApprovalMode) || !IsApprovalModeEnabled)
+            if (value is null || !IsApprovalModeEnabled)
             {
                 return;
             }
@@ -2731,11 +2743,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     [DataMember]
     public string SelectedApprovalModeId
     {
-        get => SelectedApprovalMode?.Id ?? ApprovalModeCatalog.CustomId;
+        get => SelectedApprovalMode?.Id ?? string.Empty;
         set
         {
             ApprovalModeOption? option = FindApprovalMode(value);
-            if (option is not null && !ReferenceEquals(option, selectedApprovalMode) && IsApprovalModeEnabled)
+            if (option is not null && IsApprovalModeEnabled)
             {
                 RequestApprovalMode(option);
             }
@@ -2746,9 +2758,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     public bool IsApprovalModeEnabled => string.Equals(SelectedMode, "Agent", StringComparison.Ordinal);
 
     [DataMember]
-    public string ApprovalModeHelpText => IsApprovalModeEnabled
-        ? SelectedApprovalMode?.Description ?? "Select the approval and sandbox policy used for Agent turns."
-        : "Approval mode is unavailable in Chat mode. Chat uses a read-only sandbox without approval prompts.";
+    public string ApprovalModeHelpText => !IsApprovalModeEnabled
+        ? "Approval mode is unavailable in Chat mode. Chat uses a read-only sandbox without approval prompts."
+        : string.Join(" ", new[] { SelectedApprovalMode?.Description ?? "Select a permission mode.", threadApprovalSelectionWarning }
+            .Where(static text => !string.IsNullOrWhiteSpace(text)));
 
     [DataMember]
     public bool HasApprovalModeConfirmation => pendingApprovalMode is not null;
@@ -2768,7 +2781,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     [DataMember]
     public string DesiredApprovalModeText
-        => FindApprovalMode(settings.ApprovalModeId)?.DisplayText ?? settings.ApprovalModeId;
+        => pendingApprovalMode?.DisplayText ?? selectedApprovalMode?.DisplayText ?? "Selection required";
 
     [DataMember]
     public string EffectiveApprovalModeText
@@ -3743,8 +3756,19 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private async Task NewThreadAsync()
     {
+        await CreateThreadAsync().ConfigureAwait(false);
+    }
+
+    private async Task<bool> CreateThreadAsync(
+        ApprovalModeOption? confirmedCustom = null,
+        ThreadApprovalConfirmationFence? expectedConfirmation = null)
+    {
         // New conversations omit the provider so the app-server uses its effective Codex configuration.
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        long sourceGeneration = Interlocked.Read(ref selectedThreadGeneration);
+        long sourceApprovalRevision = threadApprovalSelectionRevision;
+        string? sourceThreadId = SelectedThread?.Id;
+        bool adopted = false;
         ModelProviderInfo? defaultProvider = ModelProviders.FirstOrDefault(static provider => provider.IsDefault);
         string? defaultProviderId = defaultProvider?.Id;
         string? defaultProviderName = defaultProvider?.Name;
@@ -3779,7 +3803,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }).ConfigureAwait(false);
             }
 
-            return;
+            return false;
         }
 
         await OnUiAsync(() =>
@@ -3790,6 +3814,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
 
             Threads.Insert(0, thread);
+            cleanApprovalThreads.Add(thread.Id);
+            if (sourceGeneration != Interlocked.Read(ref selectedThreadGeneration)
+                || !string.Equals(sourceThreadId, SelectedThread?.Id, StringComparison.Ordinal)
+                || (expectedConfirmation is not null
+                    && (sourceApprovalRevision != threadApprovalSelectionRevision
+                        || !ReferenceEquals(expectedConfirmation, threadApprovalConfirmationFence)
+                        || !IsThreadApprovalConfirmationCurrent())))
+            {
+                return;
+            }
             // The threadless Plan selection moves to the conversation created from it.
             if (selectedThread is null && unassignedPlanModeEnabled)
             {
@@ -3833,10 +3867,24 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             NotifySelectedThreadReadStateChanged();
             OnPropertyChanged(nameof(IsHistoryOnly));
             OnPropertyChanged(nameof(EffectiveApprovalModeText));
+            string? boundMode = confirmedCustom?.Id ?? (sourceThreadId is null ? threadlessApprovalSelection : null);
+            bool bindFull = boundMode == ApprovalModeCatalog.FullAccessId && confirmedFullApprovalThreads.Contains(string.Empty);
+            if (sourceThreadId is null)
+            {
+                confirmedFullApprovalThreads.Remove(string.Empty);
+                lastNonFullThreadApprovalSelections.Remove(string.Empty);
+                threadlessApprovalSelection = null;
+            }
             ResetSelectedHistoryState(thread);
+            RefreshThreadApprovalSelection(boundMode, bindFull);
+            adopted = true;
         }).ConfigureAwait(false);
 
-        await RefreshThreadReadStateAfterLifecycleAsync(thread.Id, owner).ConfigureAwait(false);
+        if (adopted)
+        {
+            await RefreshThreadReadStateAfterLifecycleAsync(thread.Id, owner).ConfigureAwait(false);
+        }
+        return adopted;
     }
 
     private async Task JoinSelectedThreadAsync()
@@ -6026,7 +6074,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     Items.Add(optimisticItem);
                 }
             }).ConfigureAwait(false);
-            StartTurnRequest request = await CreateStartTurnRequestAsync(
+            (StartTurnRequest request, ThreadApprovalDispatchFence? approvalFence) = await CreateStartTurnRequestAsync(
                 targetThreadId,
                 text,
                 forcePlanMode: false).ConfigureAwait(false);
@@ -6048,6 +6096,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 await OnUiAsync(() =>
                 {
                     if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge)
+                        || approvalFence is null || !CanDispatchThreadApproval(approvalFence)
                         || !CanSendWithRecoveredPermissions(targetThreadId))
                     {
                         return;
@@ -6058,6 +6107,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         inFlightMutations[operationId] = optimisticItem;
                     }
                     permissionRecovery.Begin(operationId, targetThreadId, request, GetSelectedEffectivePermissions());
+                    RecordThreadApprovalDispatch(request);
                     BeginLocalTurnStart(operationId, owner, targetThreadId);
                     dispatchAllowed = true;
                 }).ConfigureAwait(false);
@@ -6068,6 +6118,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         await OnUiAsync(() => Items.Remove(optimisticItem)).ConfigureAwait(false);
                     }
 
+                    await ShowThreadApprovalDispatchBlockedAsync(owner, targetThreadId).ConfigureAwait(false);
                     return;
                 }
 
@@ -6312,13 +6363,20 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         ExtensionDiagnostics.Write("Turn start outcome is unknown after dispatch", exception);
     }
 
-    private async Task<StartTurnRequest> CreateStartTurnRequestAsync(
+    private async Task<(StartTurnRequest Request, ThreadApprovalDispatchFence? Fence)> CreateStartTurnRequestAsync(
         string threadId,
         string text,
         bool forcePlanMode)
     {
-        bool useReportedPermissions = false;
-        await OnUiAsync(() => useReportedPermissions = permissionRecovery.UsesReported(threadId, GetSelectedEffectivePermissions())).ConfigureAwait(false);
+        ThreadApprovalDispatchFence? fence = null;
+        ApprovalModeOption? approvalMode = null;
+        await OnUiAsync(() =>
+        {
+            fence = CaptureThreadApprovalDispatch(threadId);
+            approvalMode = selectedApprovalMode;
+        }).ConfigureAwait(false);
+        bool useReportedPermissions = fence?.UsesReported == true;
+        bool isChat = fence?.IsChat == true;
         bool isPlanModeEnabled = forcePlanMode || GetPlanModeForThread(threadId);
         string? model = SelectedModel;
         // Callers check GetCollaborationModeBlocker first, so a required mode always has a model
@@ -6342,16 +6400,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string? modelProviderId = string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal)
             ? SelectedThread?.ModelProviderId
             : null;
-        return StampOwner(new StartTurnRequest
+        return (StampOwner(new StartTurnRequest
         {
             ThreadId = threadId,
             ModelProviderId = modelProviderId,
             Text = text,
             Model = model,
-            ApprovalPolicy = useReportedPermissions ? null : GetTurnApprovalPolicy(),
-            ApprovalsReviewer = useReportedPermissions ? null : GetTurnApprovalsReviewer(),
-            SandboxMode = useReportedPermissions ? null : GetTurnSandboxMode(),
-            Permissions = useReportedPermissions ? null : GetTurnPermissions(),
+            ApprovalPolicy = useReportedPermissions ? null : isChat ? "never" : approvalMode?.ApprovalPolicy,
+            ApprovalsReviewer = useReportedPermissions ? null : isChat ? "user" : approvalMode?.ApprovalsReviewer,
+            SandboxMode = useReportedPermissions ? null : isChat ? "readOnly" : approvalMode?.SandboxMode,
+            Permissions = useReportedPermissions || isChat ? null : approvalMode?.Permissions,
             HasEffort = reasoning.HasValue,
             Effort = reasoning.Value,
             HasServiceTier = serviceTier.HasValue,
@@ -6367,7 +6425,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             IdeContext = ideContext,
             Attachments = attachments,
             Skill = PendingSkills.FirstOrDefault()?.Invocation,
-        });
+        }), fence);
     }
 
     // A connection that negotiated experimentalApi sends an explicit collaboration mode on every
@@ -7014,7 +7072,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     internal async Task PopulatePermissionProfilesAsync()
     {
+        if (!IsThreadApprovalAccountResolved || !IsConnectedState(Status.State))
+        {
+            return;
+        }
+
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        CancellationToken session = threadApprovalSession.Token;
         ListPermissionProfilesResult result;
         try
         {
@@ -7059,17 +7123,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         await OnUiAsync(() =>
         {
-            if (!IsCurrentOwner(owner))
+            if (session.IsCancellationRequested || !IsCurrentOwner(owner) || !IsThreadApprovalAccountResolved)
             {
                 return;
             }
 
-            if (!IsCurrentOwner(owner))
-            {
-                return;
-            }
-
-            string savedId = settings.ApprovalModeId;
+            permissionProfileCatalogOwner = owner;
+            confirmedPermissionProfileIds = new HashSet<string>(discovered.Select(static option => option.Id), StringComparer.Ordinal);
+            string? activeId = selectedApprovalMode?.Id;
             foreach (ApprovalModeOption option in discovered)
             {
                 ApprovalModeOption? existing = FindApprovalMode(option.Id);
@@ -7080,26 +7141,29 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 else if (string.Equals(existing.Source, "Loading", StringComparison.Ordinal))
                 {
                     ApprovalModes.Insert(ApprovalModes.IndexOf(existing), option);
-                    if (string.Equals(savedId, option.Id, StringComparison.Ordinal))
+                    if (ReferenceEquals(selectedApprovalMode, existing))
                     {
-                        ApplyApprovalMode(option);
+                        selectedApprovalMode = option;
                     }
-
                     ApprovalModes.Remove(existing);
                 }
             }
 
-            ApprovalModeOption? savedOption = FindApprovalMode(savedId);
-            if (savedOption is null && savedId.StartsWith("permission:", StringComparison.Ordinal))
+            if (activeId?.StartsWith("permission:", StringComparison.Ordinal) == true
+                && !discovered.Any(candidate => string.Equals(candidate.Id, activeId, StringComparison.Ordinal)))
             {
-                // Move the selection and persistence first. Removing an active item first makes
-                // the Remote UI ComboBox write null back and can erase a newer stable selection.
-                ApplyApprovalMode(FindApprovalMode(ApprovalModeCatalog.CustomId)!);
+                selectedApprovalMode = null;
+                threadApprovalSelectionRequiresChoice = true;
+                threadApprovalSelectionWarning = "The saved permission profile is unavailable. Select an available permission mode.";
+                unresolvedThreadApprovalModeId = activeId;
+                if (pendingApprovalMode is null)
+                {
+                    threadApprovalSelectionRevision++;
+                    ClearApprovalModeConfirmation();
+                }
+                ShowSlashStatusOnUi(threadApprovalSelectionWarning);
             }
-            else if (savedOption is not null)
-            {
-                ApplyApprovalMode(savedOption);
-            }
+            NotifyThreadApprovalPresentation();
 
             for (int index = ApprovalModes.Count - 1; index >= 0; index--)
             {
@@ -7110,6 +7174,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 {
                     ApprovalModes.RemoveAt(index);
                 }
+            }
+
+            if (pendingApprovalMode is null && unresolvedThreadApprovalModeId is { } unresolved
+                && confirmedPermissionProfileIds?.Contains(unresolved) == true)
+            {
+                RefreshThreadApprovalSelection();
             }
         }).ConfigureAwait(false);
     }
@@ -8387,6 +8457,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(IsHistoryOnly));
             OnPropertyChanged(nameof(EffectiveApprovalModeText));
             ResetSelectedHistoryState(thread);
+            RefreshThreadApprovalSelection();
             adopted = true;
         }).ConfigureAwait(false);
         if (!adopted)
@@ -8775,7 +8846,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return false;
         }
 
-        StartTurnRequest request = await CreateStartTurnRequestAsync(threadId, prompt, forcePlanMode: true).ConfigureAwait(false);
+        (StartTurnRequest request, ThreadApprovalDispatchFence? approvalFence) =
+            await CreateStartTurnRequestAsync(threadId, prompt, forcePlanMode: true).ConfigureAwait(false);
         if (!IsCurrentOwner(owner)
             || IsRecovering
             || !ReferenceEquals(bridge, turnBridge)
@@ -8794,9 +8866,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         await OnUiAsync(() =>
         {
             if (IsCurrentOwner(owner) && !IsRecovering && ReferenceEquals(bridge, turnBridge)
+                && approvalFence is not null && CanDispatchThreadApproval(approvalFence)
                 && CanSendWithRecoveredPermissions(threadId))
             {
                 permissionRecovery.Begin(operationId, threadId, request, GetSelectedEffectivePermissions());
+                RecordThreadApprovalDispatch(request);
                 BeginLocalTurnStart(operationId, owner, threadId);
                 dispatchAllowed = true;
             }
@@ -8804,6 +8878,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (!dispatchAllowed)
         {
             await OnUiAsync(() => Items.Remove(planPrompt)).ConfigureAwait(false);
+            await ShowThreadApprovalDispatchBlockedAsync(owner, threadId).ConfigureAwait(false);
             return false;
         }
 
@@ -9125,7 +9200,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         long goalFenceVersion = CaptureGoalStopFenceVersion();
         // A pending /permissions confirmation holds the queue: queued commands must not run under
         // the permissions the user is still deciding to change.
-        if ((SelectedThread is not null && !IsThreadJoined)
+        if ((SelectedThread is not null && (!IsThreadJoined || !IsThreadApprovalAccountResolved
+                || threadApprovalSelectionLoading || pendingThreadApprovalSave is not null))
             || IsGoalStopUnresolved
             || permissionRecoverySnapshot is not null
             || permissionRecovery.IsHeld(SelectedThread?.Id)
@@ -9169,7 +9245,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     && !permissionRecovery.IsHeld(executionThreadId)
                     && await CanSendWithRecoveredPermissionsAsync(executionThreadId).ConfigureAwait(false)
                     && pendingApprovalMode is null
-                    && (SelectedThread is null || IsThreadJoined)
+                    && (SelectedThread is null || (IsThreadJoined && IsThreadApprovalAccountResolved
+                        && !threadApprovalSelectionLoading && pendingThreadApprovalSave is null))
                     && Status.TurnId is null
                     && slashCommandCoordinator.TryDequeue(queueKey, out SlashCommandInvocation? invocation)
                     && invocation is not null)
@@ -9210,24 +9287,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         => string.Equals(mode, "Chat", StringComparison.Ordinal) ? "readOnly" : null;
 
     private string? GetTurnApprovalPolicy()
-        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal)
-            ? "never"
-            : SelectedApprovalMode?.ApprovalPolicy;
+        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal) ? "never" : SelectedApprovalMode?.ApprovalPolicy;
 
     private string? GetTurnSandboxMode()
-        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal)
-            ? "readOnly"
-            : SelectedApprovalMode?.SandboxMode;
+        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal) ? "readOnly" : SelectedApprovalMode?.SandboxMode;
 
     private string? GetTurnApprovalsReviewer()
-        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal)
-            ? "user"
-            : SelectedApprovalMode?.ApprovalsReviewer;
+        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal) ? "user" : SelectedApprovalMode?.ApprovalsReviewer;
 
     private string? GetTurnPermissions()
-        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal)
-            ? null
-            : SelectedApprovalMode?.Permissions;
+        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal) ? null : SelectedApprovalMode?.Permissions;
 
     private ApprovalModeOption? FindApprovalMode(string? id)
         => ApprovalModes.FirstOrDefault(candidate => string.Equals(candidate.Id, id, StringComparison.Ordinal));
@@ -9240,16 +9309,45 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return;
         }
 
-        bool requiresFullAccessConfirmation = string.Equals(option.Id, ApprovalModeCatalog.FullAccessId, StringComparison.Ordinal);
-        bool requiresNewThread = string.Equals(option.Id, ApprovalModeCatalog.CustomId, StringComparison.Ordinal)
-            && SelectedThread is not null
-            && HasPerTurnApprovalOverride(selectedApprovalMode);
+        if (SelectedThread is not null && !IsThreadApprovalAccountResolved)
+        {
+            _ = ShowSlashStatusAsync("Wait for the account to be verified before selecting permissions.");
+            return;
+        }
+
+        if (option.Source == "Loading" || (option.Source == "PermissionProfile" && !IsCurrentPermissionProfile(option.Id)))
+        {
+            _ = PopulatePermissionProfilesAsync();
+            _ = ShowSlashStatusAsync("Wait for the permission profile catalog to finish loading.");
+            return;
+        }
+
+        bool alreadyExplicit = SelectedThread is { } selected
+            ? explicitThreadApprovalSelections.TryGetValue(selected.Id, out string? explicitId) && explicitId == option.Id
+            : threadlessApprovalSelection == option.Id;
+        bool usesReported = SelectedThread is { } current
+            && permissionRecovery.UsesReported(current.Id, GetSelectedEffectivePermissions());
+        bool selectionConfirmed = option.Id != ApprovalModeCatalog.FullAccessId
+            || confirmedFullApprovalThreads.Contains(CurrentApprovalThreadKey);
+        bool customClean = option.Id != ApprovalModeCatalog.CustomId || SelectedThread is null
+            || cleanApprovalThreads.Contains(SelectedThread.Id);
+        if (selectedApprovalMode?.Id == option.Id && alreadyExplicit && !usesReported
+            && pendingApprovalMode is null && selectionConfirmed && customClean)
+        {
+            return;
+        }
+
+        threadApprovalSelectionRevision++;
+        threadApprovalSelectionLoading = false;
+        ClearApprovalModeConfirmation();
+        bool requiresFullAccessConfirmation = option.Id == ApprovalModeCatalog.FullAccessId
+            && !confirmedFullApprovalThreads.Contains(CurrentApprovalThreadKey);
+        bool requiresNewThread = option.Id == ApprovalModeCatalog.CustomId
+            && SelectedThread is { } thread && !cleanApprovalThreads.Contains(thread.Id);
         if (requiresFullAccessConfirmation || requiresNewThread)
         {
-            approvalModeBeforeConfirmationId = selectedApprovalMode?.Id ?? ApprovalModeCatalog.CustomId;
             BeginApprovalModeConfirmation(option, requiresNewThread);
-            OnPropertyChanged(nameof(SelectedApprovalMode));
-            OnPropertyChanged(nameof(SelectedApprovalModeId));
+            NotifyThreadApprovalPresentation();
             return;
         }
 
@@ -9260,6 +9358,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         pendingApprovalMode = option;
         confirmationStartsNewThread = startsNewThread;
+        threadApprovalConfirmationFence = new ThreadApprovalConfirmationFence(
+            CaptureOwnerSnapshot(), SelectedThread?.Id, Interlocked.Read(ref selectedThreadGeneration),
+            threadApprovalSelectionRevision);
         ApprovalModeConfirmationText = startsNewThread
             ? "Custom cannot reset approval overrides already applied to this thread. Start a new thread and use config.toml settings?"
             : "Full access disables the Codex sandbox and normal approval prompts. Operations may run without any request reaching the extension approval policy. Continue?";
@@ -9270,15 +9371,38 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private async Task ConfirmApprovalModeAsync()
     {
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
         ApprovalModeOption? option = pendingApprovalMode;
-        bool startNewThread = confirmationStartsNewThread;
-        if (option is null || !IsCurrentOwner(owner))
+        ThreadApprovalConfirmationFence? fence = threadApprovalConfirmationFence;
+        if (option is null || fence is null || !IsThreadApprovalConfirmationCurrent())
         {
             return;
         }
 
-        if (startNewThread)
+        if (pendingReportedPermissionConfirmation is { } reportedConfirmation)
+        {
+            await OnUiAsync(() =>
+            {
+                if (!ReferenceEquals(fence, threadApprovalConfirmationFence) || !IsThreadApprovalConfirmationCurrent())
+                {
+                    return;
+                }
+
+                EffectiveApprovalState? effective = GetSelectedEffectivePermissions();
+                if (CanUseReportedPermissions() && SelectedThread is { } thread && effective is not null
+                    && ReportedPermissionConfirmation.From(effective) == reportedConfirmation
+                    && permissionRecovery.UseReported(thread.Id, effective))
+                {
+                    ClearApprovalModeConfirmation();
+                    NotifyPermissionRecoveryChanged();
+                }
+                else
+                {
+                    ClearApprovalModeConfirmation();
+                    ShowSlashStatusOnUi("Reported permissions changed. Review them again before continuing.");
+                }
+            }).ConfigureAwait(false);
+        }
+        else if (confirmationStartsNewThread)
         {
             if (Status.State != WorkerConnectionState.Ready)
             {
@@ -9286,66 +9410,109 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            await NewThreadAsync().ConfigureAwait(false);
-            if (!IsCurrentOwner(owner) || !ReferenceEquals(pendingApprovalMode, option))
-            {
-                return;
-            }
+            await CreateThreadAsync(option, fence).ConfigureAwait(false);
         }
-
-        if (!IsCurrentOwner(owner) || !ReferenceEquals(pendingApprovalMode, option))
+        else
         {
-            return;
+            await OnUiAsync(() =>
+            {
+                if (ReferenceEquals(fence, threadApprovalConfirmationFence) && IsThreadApprovalConfirmationCurrent())
+                {
+                    ApplyApprovalMode(option, fullConfirmed: true);
+                }
+            }).ConfigureAwait(false);
         }
 
-        ClearApprovalModeConfirmation();
-        ApplyApprovalMode(option);
         await DrainSlashQueuesAsync(SelectedThread?.Id).ConfigureAwait(false);
     }
 
-    private static bool HasPerTurnApprovalOverride(ApprovalModeOption? option)
-        => option is not null
-            && (option.ApprovalPolicy is not null
-                || option.ApprovalsReviewer is not null
-                || option.SandboxMode is not null
-                || option.Permissions is not null);
-
     private Task CancelApprovalModeAsync()
     {
-        if (approvalModeBeforeConfirmationId is not null)
+        if (!IsThreadApprovalConfirmationCurrent())
         {
-            settings.ApprovalModeId = approvalModeBeforeConfirmationId;
-            settingsStore.Save(settings);
-            OnPropertyChanged(nameof(DesiredApprovalModeText));
+            ClearApprovalModeConfirmation();
+            RefreshThreadApprovalSelection();
+            return DrainSlashQueuesAsync(SelectedThread?.Id);
         }
 
+        if (pendingReportedPermissionConfirmation is not null)
+        {
+            threadApprovalSelectionRevision++;
+            ClearApprovalModeConfirmation();
+            return Task.CompletedTask;
+        }
+
+        // Keep the saved selection intact when a restored selection is cancelled.
+        if (selectedApprovalMode is { } active && ReferenceEquals(active, pendingApprovalMode))
+        {
+            if (lastNonFullThreadApprovalSelections.TryGetValue(CurrentApprovalThreadKey, out string? previous)
+                && FindApprovalMode(previous) is { } fallback
+                && fallback.Id != ApprovalModeCatalog.FullAccessId
+                && (fallback.Id != ApprovalModeCatalog.CustomId || SelectedThread is null || cleanApprovalThreads.Contains(SelectedThread.Id)))
+            {
+                selectedApprovalMode = fallback;
+                threadApprovalSelectionRequiresChoice = false;
+            }
+            else
+            {
+                selectedApprovalMode = null;
+                threadApprovalSelectionRequiresChoice = true;
+                threadApprovalSelectionWarning = "Select a permission mode before sending.";
+            }
+        }
+
+        if (selectedApprovalMode is null)
+        {
+            threadApprovalSelectionRequiresChoice = true;
+            threadApprovalSelectionWarning = "Select a permission mode before sending.";
+        }
+        threadApprovalSelectionRevision++;
         ClearApprovalModeConfirmation();
-        OnPropertyChanged(nameof(SelectedApprovalMode));
-        OnPropertyChanged(nameof(SelectedApprovalModeId));
+        NotifyThreadApprovalPresentation();
         return DrainSlashQueuesAsync(SelectedThread?.Id);
     }
 
-    private void ApplyApprovalMode(ApprovalModeOption option)
+    private void ApplyApprovalMode(ApprovalModeOption option, bool fullConfirmed = false)
     {
+        string scope = CurrentApprovalThreadKey;
+        threadApprovalSelectionWarning = null;
+        unresolvedThreadApprovalModeId = null;
+        threadApprovalSelectionRevision++;
+        ClearApprovalModeConfirmation();
+        threadApprovalSelectionRequiresChoice = false;
+        threadApprovalSelectionLoading = false;
+        selectedApprovalMode = option;
+
+        if (option.Id == ApprovalModeCatalog.FullAccessId && fullConfirmed)
+        {
+            confirmedFullApprovalThreads.Add(scope);
+        }
+        else if (option.Id != ApprovalModeCatalog.FullAccessId)
+        {
+            confirmedFullApprovalThreads.Remove(scope);
+            lastNonFullThreadApprovalSelections[scope] = option.Id;
+        }
+
         if (SelectedThread is { } thread)
         {
             permissionRecovery.SelectMode(thread.Id);
+            SaveThreadApprovalSelection(thread.Id, option.Id);
+            NotifyPermissionRecoveryChanged();
+        }
+        else
+        {
+            threadlessApprovalSelection = option.Id;
         }
 
-        settings.ApprovalModeId = option.Id;
-        settingsStore.Save(settings);
-        selectedApprovalMode = option;
-        OnPropertyChanged(nameof(SelectedApprovalMode));
-        OnPropertyChanged(nameof(SelectedApprovalModeId));
-        OnPropertyChanged(nameof(ApprovalModeHelpText));
-        OnPropertyChanged(nameof(DesiredApprovalModeText));
+        NotifyThreadApprovalPresentation();
     }
 
     private void ClearApprovalModeConfirmation()
     {
         pendingApprovalMode = null;
         confirmationStartsNewThread = false;
-        approvalModeBeforeConfirmationId = null;
+        threadApprovalConfirmationFence = null;
+        pendingReportedPermissionConfirmation = null;
         ApprovalModeConfirmationText = string.Empty;
         OnPropertyChanged(nameof(HasApprovalModeConfirmation));
         ConfirmApprovalModeCommand.RaiseCanExecuteChanged();
@@ -12094,6 +12261,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         // The workspace name comes from the app-server and is shown in the account header.
         // Sanitize a copy once here; readers use Account.WorkspaceName as is.
         TryRestorePermissionRecovery(value);
+        OnThreadApprovalAccountChanged(value);
         Account.Update(new AccountStatus
         {
             State = value.State,

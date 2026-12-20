@@ -7258,20 +7258,24 @@ public sealed partial class ViewModelTests
     public async Task ChatViewModel_SendMessage_UsesAgentPresetForAgentMode()
     {
         var bridge = new FakeWorkerBridge();
-        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings { ApprovalModeId = "ask" }))
         {
             SelectedThread = new ThreadSummary { Id = "thread-1" },
             SelectedModel = "gpt-5-codex",
             SelectedMode = "Agent",
         };
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await AwaitApprovalOperationsAsync(vm);
 
         await SendMessageAsync(vm, "hello", clearComposer: false);
 
         Assert.IsNotNull(bridge.LastStartTurnRequest);
-        Assert.AreEqual("gpt-5-codex", bridge.LastStartTurnRequest!.Model);
-        Assert.IsNull(bridge.LastStartTurnRequest.ApprovalPolicy);
-        Assert.IsNull(bridge.LastStartTurnRequest.SandboxMode);
+        Assert.AreEqual("thread-1", bridge.LastStartTurnRequest!.ThreadId);
+        Assert.AreEqual("gpt-5-codex", bridge.LastStartTurnRequest.Model);
+        Assert.AreEqual("on-request", bridge.LastStartTurnRequest.ApprovalPolicy);
+        Assert.AreEqual("user", bridge.LastStartTurnRequest.ApprovalsReviewer);
+        Assert.AreEqual("workspaceWrite", bridge.LastStartTurnRequest.SandboxMode);
     }
 
     [TestMethod]
@@ -7340,7 +7344,7 @@ public sealed partial class ViewModelTests
         await WaitForAsync(() => !vm.HasApprovalModeConfirmation);
 
         Assert.AreEqual("full", vm.SelectedApprovalModeId);
-        Assert.AreEqual("full", store.Settings.ApprovalModeId);
+        Assert.AreEqual("custom", store.Settings.ApprovalModeId, "A threadless selection must not change the global default.");
     }
 
     [TestMethod]
@@ -7368,15 +7372,18 @@ public sealed partial class ViewModelTests
                     new PermissionProfileInfo { Id = "blocked", Allowed = false },
                 ],
             },
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "thread-custom" }),
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: store)
         {
             SelectedThread = new ThreadSummary { Id = "thread-1" },
         };
+        await AwaitApprovalOperationsAsync(vm);
         Assert.AreEqual("permission:workspace-safe", vm.SelectedApprovalModeId);
         Assert.AreEqual("Loading", vm.ApprovalModes.Single(mode => mode.Id == "permission:workspace-safe").Source);
-        await vm.PopulatePermissionProfilesAsync();
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await vm.PopulatePermissionProfilesAsync();
+        await AwaitApprovalOperationsAsync(vm);
 
         await SendMessageAsync(vm, "hello", clearComposer: false);
 
@@ -7390,9 +7397,12 @@ public sealed partial class ViewModelTests
         vm.SelectedApprovalModeId = "custom";
         Assert.IsTrue(vm.HasApprovalModeConfirmation);
         Assert.AreEqual("permission:workspace-safe", store.Settings.ApprovalModeId);
-        vm.ConfirmApprovalModeCommand.Execute(null);
-        await WaitForAsync(() => vm.SelectedApprovalModeId == "custom");
-        Assert.AreEqual("custom", store.Settings.ApprovalModeId);
+        await RunCommandAsync(vm.ConfirmApprovalModeCommand);
+        await AwaitApprovalOperationsAsync(vm);
+        Assert.AreEqual("custom", vm.SelectedApprovalModeId);
+        Assert.AreEqual("thread-custom", vm.SelectedThread?.Id);
+        Assert.AreEqual("permission:workspace-safe", store.Settings.ApprovalModeId,
+            "Changing one thread must not change the global default.");
     }
 
     [TestMethod]
@@ -10955,6 +10965,7 @@ public sealed partial class ViewModelTests
 
     private static async Task<bool> InvokeExecutePlanAsync(ChatViewModel viewModel, string? threadId, string prompt)
     {
+        await PrepareLegacyThreadApprovalAsync(viewModel);
         MethodInfo method = typeof(ChatViewModel).GetMethod("ExecutePlanAsync", BindingFlags.NonPublic | BindingFlags.Instance)
             ?? throw new InvalidOperationException("Could not find ExecutePlanAsync.");
         FieldInfo fence = typeof(ChatViewModel).GetField("goalStopFenceVersion", BindingFlags.NonPublic | BindingFlags.Instance)
@@ -10963,8 +10974,35 @@ public sealed partial class ViewModelTests
         return await execution.ConfigureAwait(false);
     }
 
+    private static async Task PrepareLegacyThreadApprovalAsync(ChatViewModel viewModel)
+    {
+        if (GetPrivateField<IWorkerBridge>(viewModel, "bridge") is not FakeWorkerBridge { UseLegacyApprovalFixture: true } bridge
+            || viewModel.Status.State is not (WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval))
+        {
+            return;
+        }
+
+        if (!bridge.HasPublishedAccount)
+        {
+            var account = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "legacy-test-owner" };
+            bridge.AccountStatusResult = account;
+            await bridge.PublishAccountAsync(account);
+        }
+
+        await AwaitApprovalOperationsAsync(viewModel);
+        // Older tests exercise unrelated behavior. Choose a safe explicit preset for an existing
+        // thread instead of assuming that an inherited Custom selection is safe to dispatch.
+        if (viewModel.SelectedThread is not null && viewModel.SelectedApprovalModeId == "custom"
+            && viewModel.IsApprovalModeEnabled && !viewModel.HasApprovalModeConfirmation)
+        {
+            viewModel.SelectedApprovalModeId = "ask";
+            await AwaitApprovalOperationsAsync(viewModel);
+        }
+    }
+
     private static async Task EnsureExplicitJoinAsync(ChatViewModel viewModel)
     {
+        await PrepareLegacyThreadApprovalAsync(viewModel);
         if (viewModel.SelectedThread is not null
             && !viewModel.IsThreadJoined
             && viewModel.Status.State == WorkerConnectionState.Ready
@@ -13112,6 +13150,7 @@ public sealed partial class ViewModelTests
         public SetDefaultModelProviderRequest? LastSetDefaultModelProviderRequest => Volatile.Read(ref lastSetDefaultModelProviderRequest);
 
         public ListPermissionProfilesResult PermissionProfilesResult { get; set; } = new();
+        public Func<ListPermissionProfilesRequest, CancellationToken, Task<ListPermissionProfilesResult>>? PermissionProfilesHandler { get; set; }
 
         public int ModelListCallCount => Volatile.Read(ref modelListCallCount);
 
@@ -13317,8 +13356,15 @@ public sealed partial class ViewModelTests
             return StateChanged?.Invoke(Notification(status, status)) ?? Task.CompletedTask;
         }
 
+        public bool UseLegacyApprovalFixture { get; set; } = true;
+
+        public bool HasPublishedAccount { get; private set; }
+
         public Task PublishAccountAsync(AccountStatus status, WorkerStatus? owner = null)
-            => AccountChanged?.Invoke(Notification(status, owner ?? currentStatus)) ?? Task.CompletedTask;
+        {
+            HasPublishedAccount = true;
+            return AccountChanged?.Invoke(Notification(status, owner ?? currentStatus)) ?? Task.CompletedTask;
+        }
 
         public Task PublishRateLimitsAsync(RateLimitsResult result)
             => RateLimitsChanged?.Invoke(Notification(result, currentStatus)) ?? Task.CompletedTask;
@@ -13696,7 +13742,7 @@ public sealed partial class ViewModelTests
         }
 
         public Task<ListPermissionProfilesResult> ListPermissionProfilesAsync(ListPermissionProfilesRequest request, CancellationToken cancellationToken)
-            => Task.FromResult(PermissionProfilesResult);
+            => PermissionProfilesHandler?.Invoke(request, cancellationToken) ?? Task.FromResult(PermissionProfilesResult);
 
         public Task<ThreadSummary> StartThreadAsync(StartThreadRequest request, CancellationToken cancellationToken)
         {
