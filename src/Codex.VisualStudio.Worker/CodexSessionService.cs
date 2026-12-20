@@ -2301,6 +2301,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             }
 
             string? errorReason = ReadTurnErrorReason(turn, FeatureTier);
+            bool hasError = turn.TryGetProperty("error", out JsonElement error)
+                && error.ValueKind == JsonValueKind.Object;
             turns.Add(new ThreadTurnSummary
             {
                 Id = id,
@@ -2308,7 +2310,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 StartedAt = GetInt64(turn, "startedAt"),
                 CompletedAt = GetInt64(turn, "completedAt"),
                 ErrorReason = errorReason,
-                ErrorText = BuildTurnErrorText(turn, errorReason),
+                ErrorText = status == "failed" || hasError ? BuildTurnErrorText(turn, errorReason) : null,
             });
             if (turns.Count == boundedLimit)
             {
