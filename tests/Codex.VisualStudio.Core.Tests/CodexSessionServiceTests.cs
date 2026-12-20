@@ -1123,6 +1123,55 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task ListThreadTurnsOnlyProjectsActualOrFailedTurnErrors()
+    {
+        const string secret = "history-turn-secret-value";
+        var redactor = new SecretRedactor();
+        using IDisposable secretLease = redactor.RegisterSecret(secret);
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) => method == "thread/turns/list"
+                ? JsonSerializer.SerializeToElement(new
+                {
+                    data = new object[]
+                    {
+                        new { id = "completed", status = "completed" },
+                        new { id = "completed-null", status = "completed", error = (object?)null },
+                        new { id = "running", status = "inProgress", error = (object?)null },
+                        new { id = "interrupted", status = "interrupted", error = (object?)null },
+                        new { id = "interrupted-missing", status = "interrupted" },
+                        new { id = "failed", status = "failed", error = (object?)null },
+                        new { id = "interrupted-error", status = "interrupted", error = new { message = secret, codexErrorInfo = "futureReason" } },
+                        new { id = "completed-error", status = "completed", error = new { message = secret } },
+                    },
+                })
+                : JsonSerializer.SerializeToElement(new { }),
+        };
+        await using var service = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), redactor);
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        ThreadTurnsPage page = await service.ListThreadTurnsAsync("thread-1", null, 10, CancellationToken.None);
+        foreach (string id in new[] { "completed", "completed-null", "running", "interrupted", "interrupted-missing" })
+        {
+            ThreadTurnSummary turn = page.Turns.Single(value => value.Id == id);
+            Assert.IsNull(turn.ErrorReason, id);
+            Assert.IsNull(turn.ErrorText, id);
+        }
+
+        ThreadTurnSummary failed = page.Turns.Single(value => value.Id == "failed");
+        Assert.IsNull(failed.ErrorReason);
+        Assert.AreEqual(LocalizedStrings.Get("Diagnostics.TurnError.Unknown"), failed.ErrorText);
+        foreach (string id in new[] { "interrupted-error", "completed-error" })
+        {
+            ThreadTurnSummary turn = page.Turns.Single(value => value.Id == id);
+            Assert.IsNull(turn.ErrorReason, id);
+            Assert.IsNotNull(turn.ErrorText, id);
+            Assert.IsTrue(turn.ErrorText.Contains("[REDACTED]", StringComparison.Ordinal), id);
+            Assert.IsFalse(turn.ErrorText.Contains(secret, StringComparison.Ordinal), id);
+        }
+    }
+
+    [TestMethod]
     public async Task ThreadClosedClearsTheActiveThreadAndPublishesAResumableEvent()
     {
         var connection = new RecordingConnection
