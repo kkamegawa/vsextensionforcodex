@@ -268,6 +268,60 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ThreadApproval_FirstSendCannotDispatchAfterSelectionChangesDuringCreation()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var creation = new TaskCompletionSource<ThreadSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // The fake deliberately delays the new-thread response.
+        var bridge = new FakeWorkerBridge { StartThreadHandler = (_, _) => creation.Task };
+#pragma warning restore VSTHRD003
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace);
+        await PublishApprovalOwnerAsync(bridge);
+
+        vm.ComposerText = "first message";
+        Task send = SendMessageAsync(vm, "first message", clearComposer: true);
+        try
+        {
+            await WaitForAsync(() => bridge.StartThreadCallCount == 1);
+            await SelectApprovalThreadAsync(vm, bridge, "other-thread");
+        }
+        finally
+        {
+            creation.TrySetResult(new ThreadSummary { Id = "late-thread" });
+        }
+
+        await send.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.AreEqual("other-thread", vm.SelectedThread?.Id);
+        Assert.AreEqual("first message", vm.ComposerText, "The unsent draft must remain available.");
+        Assert.IsTrue(vm.Threads.Any(thread => thread.Id == "late-thread"), "The created thread remains available in history.");
+        Assert.AreEqual(0, bridge.StartTurnCallCount, "The first message must not be sent to the new selection.");
+    }
+
+    [TestMethod]
+    public async Task ThreadApproval_FirstSendOnNewThreadDoesNotLoadAnExistingSelection()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var store = new FailingApprovalSelectionStore(workspace.StoreDirectory) { DelayFirstLoad = true };
+        var bridge = new FakeWorkerBridge
+        {
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "new-thread" }),
+        };
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace, selectionStore: store);
+        await PublishApprovalOwnerAsync(bridge);
+        try
+        {
+            await SendMessageAsync(vm, "first message", clearComposer: false).WaitAsync(TimeSpan.FromSeconds(5));
+            await AwaitApprovalOperationsAsync(vm);
+            Assert.AreEqual(0, store.LoadCalls, "A new thread must not wait for a saved selection.");
+            AssertApprovalTuple(bridge.LastStartTurnRequest, "new-thread", "on-request", "user", "workspaceWrite");
+        }
+        finally
+        {
+            store.CompleteDelayedLoad(new ThreadApprovalSelectionResult(null, ThreadApprovalSelectionStatus.Missing));
+        }
+    }
+
+    [TestMethod]
     public async Task ThreadApproval_ThreadlessFullIsConsumedOnlyBySuccessfulCreation()
     {
         using var workspace = new ApprovalSelectionWorkspace();

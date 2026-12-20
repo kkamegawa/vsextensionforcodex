@@ -264,6 +264,9 @@ public sealed partial class ViewModelTests
             FeatureTier = CodexFeatureTier.Baseline,
         });
         Assert.AreEqual(0, modelCalls, "Publishing Ready does not start an additional catalog refresh in this fixture.");
+        // Complete the proactive account verification before exercising the independent
+        // catalog snapshot. Otherwise its newer read can legitimately supersede Checking.
+        await WaitForAsync(() => vm.Account.State == AccountState.SignedIn);
         Task refreshTask = vm.RefreshReadyStateAsync(reloadThreads: false);
         await modelRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -314,6 +317,9 @@ public sealed partial class ViewModelTests
             State = WorkerConnectionState.Ready,
             FeatureTier = CodexFeatureTier.Baseline,
         });
+        // Complete the proactive account verification before exercising the independent
+        // catalog snapshot. Otherwise its newer read can legitimately supersede Checking.
+        await WaitForAsync(() => vm.Account.State == AccountState.SignedIn);
         Task refreshTask = vm.RefreshReadyStateAsync(reloadThreads: false);
         await modelRequestStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -335,27 +341,56 @@ public sealed partial class ViewModelTests
         {
             AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, WorkspaceName = "Current workspace", SnapshotRevision = 2 },
         };
+        var initialRead = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
         bridge.GetAccountStatusHandler = async cancellationToken =>
         {
-            Interlocked.Increment(ref accountReads);
+            int read = Interlocked.Increment(ref accountReads);
+            if (read == 1)
+            {
+#pragma warning disable VSTHRD003 // The test holds the proactive read until the explicit refresh completes.
+                return await initialRead.Task.WaitAsync(cancellationToken);
+#pragma warning restore VSTHRD003
+            }
+
             await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.Checking, SnapshotRevision = 1 });
             cancellationToken.ThrowIfCancellationRequested();
             return bridge.AccountStatusResult;
         };
 
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Connecting });
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
         await bridge.PublishStateAsync(new WorkerStatus
         {
             State = WorkerConnectionState.Ready,
             FeatureTier = CodexFeatureTier.Baseline,
         });
-        Assert.AreEqual(0, accountReads, "Publishing Ready updates the connection status but does not start a second account refresh in this fixture.");
+        Assert.AreEqual(0, Volatile.Read(ref accountReads), "The initial account is already resolved.");
+        int initialRateLimitCalls = bridge.RateLimitCallCount;
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.Checking });
 
-        await vm.RefreshReadyStateAsync(reloadThreads: false).WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.AreEqual(1, accountReads, "The normal Ready-state synchronization performs exactly one account refresh.");
+        // Await the refresh itself so its stale response has been applied or rejected.
+        // The read counter alone only observes completion of the underlying bridge call.
+        var refreshMethod = typeof(ChatViewModel).GetMethod("RefreshThreadApprovalAccountAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        Task proactiveRefresh = (Task)refreshMethod.Invoke(vm, [vm.CaptureOwnerSnapshot(), bridge])!;
+        try
+        {
+            await WaitForAsync(() => Volatile.Read(ref accountReads) == 1);
+            await vm.RefreshReadyStateAsync(reloadThreads: false).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual(2, accountReads, "Proactive verification and explicit catalog refresh each read the account.");
+            Assert.AreEqual(initialRateLimitCalls + 1, bridge.RateLimitCallCount, "The signed-in catalog result must refresh usage after Checking invalidates the cache.");
+        }
+        finally
+        {
+            initialRead.TrySetResult(new AccountStatus { State = AccountState.Checking, SnapshotRevision = 1 });
+#pragma warning disable VSTHRD003 // The test awaits the explicitly invoked refresh and its UI continuation.
+            await proactiveRefresh.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+        }
         Assert.AreEqual(AccountState.SignedIn, vm.Account.State);
         Assert.AreEqual("Current workspace", vm.Account.WorkspaceName);
-        Assert.AreEqual(1, bridge.RateLimitCallCount, "The signed-in catalog result must still refresh usage after the transient Checking notification.");
+        Assert.AreEqual(initialRateLimitCalls + 1, bridge.RateLimitCallCount, "The stale proactive response must not refresh usage again.");
     }
 
     [TestMethod]

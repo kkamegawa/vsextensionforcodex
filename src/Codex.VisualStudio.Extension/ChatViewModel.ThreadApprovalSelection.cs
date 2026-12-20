@@ -17,7 +17,8 @@ public sealed partial class ChatViewModel
     private (OwnerSnapshot Owner, string Identity)? verifiedThreadApprovalOwner;
     private OwnerSnapshot? resolvedThreadApprovalAccountOwner;
     private (OwnerSnapshot Owner, AccountStatus Account)? pendingThreadApprovalAccount;
-    private (OwnerSnapshot Owner, string ThreadId, long Generation, string ModeId, bool FullConfirmed)? pendingThreadApprovalBinding;
+    private (OwnerSnapshot Owner, string ThreadId, long Generation, long Revision, string? ModeId, bool FullConfirmed, bool IsNewThread)? pendingThreadApprovalBinding;
+    private (OwnerSnapshot Owner, string ThreadId, long Generation, long PreviousRevision, long Revision)? completedNewThreadApprovalBinding;
     private string? lastThreadApprovalIdentity;
     private string? threadlessApprovalSelection;
     private string? threadApprovalSelectionWarning;
@@ -134,6 +135,7 @@ public sealed partial class ChatViewModel
         resolvedThreadApprovalAccountOwner = null;
         pendingThreadApprovalAccount = null;
         pendingThreadApprovalBinding = null;
+        completedNewThreadApprovalBinding = null;
         lastThreadApprovalIdentity = null;
         for (int index = ApprovalModes.Count - 1; index >= 0; index--)
         {
@@ -323,7 +325,20 @@ public sealed partial class ChatViewModel
         {
             resolvedThreadApprovalAccountOwner = null;
             verifiedThreadApprovalOwner = null;
-            RefreshThreadApprovalSelection();
+            if (pendingThreadApprovalBinding is { } checkingBinding && IsCurrentOwner(checkingBinding.Owner)
+                && checkingBinding.Generation == Interlocked.Read(ref selectedThreadGeneration)
+                && checkingBinding.Revision == threadApprovalSelectionRevision
+                && string.Equals(checkingBinding.ThreadId, SelectedThread?.Id, StringComparison.Ordinal))
+            {
+                // Keep the exact pending checkingBinding through a transient account check.
+                selectedApprovalMode = null;
+                threadApprovalSelectionLoading = true;
+                NotifyThreadApprovalPresentation();
+            }
+            else
+            {
+                RefreshThreadApprovalSelection();
+            }
             return;
         }
         if (account.State == AccountState.SignedOut)
@@ -366,10 +381,16 @@ public sealed partial class ChatViewModel
         RetryPendingThreadApprovalDeletions();
         if (pendingThreadApprovalBinding is { } binding && IsCurrentOwner(binding.Owner)
             && binding.Generation == Interlocked.Read(ref selectedThreadGeneration)
+            && binding.Revision == threadApprovalSelectionRevision
             && string.Equals(binding.ThreadId, SelectedThread?.Id, StringComparison.Ordinal))
         {
             pendingThreadApprovalBinding = null;
-            RefreshThreadApprovalSelection(binding.ModeId, binding.FullConfirmed);
+            RefreshThreadApprovalSelection(binding.ModeId, binding.FullConfirmed, isNewThread: binding.IsNewThread);
+            if (binding.IsNewThread)
+            {
+                completedNewThreadApprovalBinding = (binding.Owner, binding.ThreadId, binding.Generation,
+                    binding.Revision, threadApprovalSelectionRevision);
+            }
         }
         else
         {
@@ -379,8 +400,31 @@ public sealed partial class ChatViewModel
         _ = PopulatePermissionProfilesAsync();
     }
 
+    private CreatedThreadApprovalContext? ResolveCreatedThreadApprovalContext(CreatedThreadApprovalContext context)
+    {
+        if (!IsCurrentOwner(context.Owner) || context.Generation != Interlocked.Read(ref selectedThreadGeneration)
+            || !string.Equals(context.ThreadId, SelectedThread?.Id, StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        if (context.Revision == threadApprovalSelectionRevision)
+        {
+            return context;
+        }
+
+        if (completedNewThreadApprovalBinding is { } binding && binding.Owner == context.Owner
+            && binding.ThreadId == context.ThreadId && binding.Generation == context.Generation
+            && binding.PreviousRevision == context.Revision && binding.Revision == threadApprovalSelectionRevision)
+        {
+            return context with { Revision = binding.Revision };
+        }
+
+        return null;
+    }
+
     private void RefreshThreadApprovalSelection(
-        string? boundModeId = null, bool boundFullConfirmed = false, ThreadApprovalSelectionResult? restored = null)
+        string? boundModeId = null, bool boundFullConfirmed = false, ThreadApprovalSelectionResult? restored = null, bool isNewThread = false)
     {
         threadApprovalSelectionRevision++;
         ClearApprovalModeConfirmation();
@@ -397,9 +441,9 @@ public sealed partial class ChatViewModel
         {
             if (!IsThreadApprovalAccountResolved)
             {
-                if (boundModeId is not null)
+                if (boundModeId is not null || isNewThread)
                 {
-                    pendingThreadApprovalBinding = (owner, threadId, generation, boundModeId, boundFullConfirmed);
+                    pendingThreadApprovalBinding = (owner, threadId, generation, revision, boundModeId, boundFullConfirmed, isNewThread);
                 }
                 selectedApprovalMode = null;
                 threadApprovalSelectionLoading = true;
@@ -411,7 +455,7 @@ public sealed partial class ChatViewModel
                 threadApprovalSelectionRequiresChoice = true;
                 threadApprovalSelectionWarning = "This conversation's permission selection was deleted.";
             }
-            else if (modeId is null && restored is null)
+            else if (modeId is null && restored is null && !isNewThread)
             {
                 ThreadApprovalSelectionKey? key = GetThreadApprovalSelectionKey(threadId);
                 if (key is null)

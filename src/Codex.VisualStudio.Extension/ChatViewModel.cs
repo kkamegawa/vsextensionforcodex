@@ -3759,7 +3759,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         await CreateThreadAsync().ConfigureAwait(false);
     }
 
-    private async Task<bool> CreateThreadAsync(
+    private sealed record CreatedThreadApprovalContext(OwnerSnapshot Owner, string ThreadId, long Generation, long Revision);
+
+    private async Task<CreatedThreadApprovalContext?> CreateThreadAsync(
         ApprovalModeOption? confirmedCustom = null,
         ThreadApprovalConfirmationFence? expectedConfirmation = null)
     {
@@ -3769,6 +3771,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         long sourceApprovalRevision = threadApprovalSelectionRevision;
         string? sourceThreadId = SelectedThread?.Id;
         bool adopted = false;
+        Task bindingOperation = Task.CompletedTask;
+        long adoptedGeneration = 0;
+        long adoptedApprovalRevision = 0;
         ModelProviderInfo? defaultProvider = ModelProviders.FirstOrDefault(static provider => provider.IsDefault);
         string? defaultProviderId = defaultProvider?.Id;
         string? defaultProviderName = defaultProvider?.Name;
@@ -3803,7 +3808,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }).ConfigureAwait(false);
             }
 
-            return false;
+            return null;
         }
 
         await OnUiAsync(() =>
@@ -3868,7 +3873,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(IsHistoryOnly));
             OnPropertyChanged(nameof(EffectiveApprovalModeText));
             string? boundMode = confirmedCustom?.Id ?? (sourceThreadId is null ? threadlessApprovalSelection : null);
-            bool bindFull = boundMode == ApprovalModeCatalog.FullAccessId && confirmedFullApprovalThreads.Contains(string.Empty);
+            bool bindFull = boundMode == ApprovalModeCatalog.FullAccessId
+                && confirmedFullApprovalThreads.Contains(string.Empty);
             if (sourceThreadId is null)
             {
                 confirmedFullApprovalThreads.Remove(string.Empty);
@@ -3876,15 +3882,31 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 threadlessApprovalSelection = null;
             }
             ResetSelectedHistoryState(thread);
-            RefreshThreadApprovalSelection(boundMode, bindFull);
+            RefreshThreadApprovalSelection(boundMode, bindFull, isNewThread: true);
+            adoptedGeneration = Interlocked.Read(ref selectedThreadGeneration);
+            adoptedApprovalRevision = threadApprovalSelectionRevision;
+            if (boundMode is not null)
+            {
+                lock (threadApprovalOperationGate)
+                {
+                    bindingOperation = threadApprovalOperationTail;
+                }
+            }
             adopted = true;
         }).ConfigureAwait(false);
 
         if (adopted)
         {
+#pragma warning disable VSTHRD003 // This is the captured ordered selection operation.
+            await bindingOperation.ConfigureAwait(false);
+#pragma warning restore VSTHRD003
             await RefreshThreadReadStateAfterLifecycleAsync(thread.Id, owner).ConfigureAwait(false);
+            CreatedThreadApprovalContext? result = null;
+            await OnUiAsync(() => result = ResolveCreatedThreadApprovalContext(
+                new CreatedThreadApprovalContext(owner, thread.Id, adoptedGeneration, adoptedApprovalRevision))).ConfigureAwait(false);
+            return result;
         }
-        return adopted;
+        return null;
     }
 
     private async Task JoinSelectedThreadAsync()
@@ -6028,17 +6050,25 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return;
         }
 
+        CreatedThreadApprovalContext? created = null;
         if (SelectedThread is null)
         {
-            await NewThreadAsync().ConfigureAwait(false);
+            created = await CreateThreadAsync().ConfigureAwait(false);
+            if (created is null)
+            {
+                if (IsCurrentOwner(owner))
+                {
+                    await ShowSlashFailureAsync("The message was not sent because the new conversation could not be selected.").ConfigureAwait(false);
+                }
+                return;
+            }
         }
 
-        if (SelectedThread is null)
+        string? targetThreadId = created?.ThreadId ?? SelectedThread?.Id;
+        if (targetThreadId is null)
         {
             return;
         }
-
-        string targetThreadId = SelectedThread.Id;
         IWorkerBridge turnBridge = bridge;
 
         if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
@@ -6078,6 +6108,26 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 targetThreadId,
                 text,
                 forcePlanMode: false).ConfigureAwait(false);
+            CreatedThreadApprovalContext? resolvedCreation = null;
+            if (created is not null)
+            {
+                CreatedThreadApprovalContext captured = created;
+                await OnUiAsync(() => resolvedCreation = ResolveCreatedThreadApprovalContext(captured)).ConfigureAwait(false);
+            }
+            if (created is not null && (resolvedCreation is null || approvalFence is null || approvalFence.Owner != resolvedCreation.Owner
+                || approvalFence.ThreadId != resolvedCreation.ThreadId || approvalFence.ThreadGeneration != resolvedCreation.Generation
+                || approvalFence.SelectionRevision != resolvedCreation.Revision))
+            {
+                if (optimisticItem is not null)
+                {
+                    await OnUiAsync(() => Items.Remove(optimisticItem)).ConfigureAwait(false);
+                }
+                if (IsCurrentOwner(owner))
+                {
+                    await ShowSlashFailureAsync("The message was not sent because the conversation or permission selection changed.").ConfigureAwait(false);
+                }
+                return;
+            }
             if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
             {
                 if (optimisticItem is not null)
@@ -6264,7 +6314,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             bool dispatchAllowed = false;
             var optimisticItem = new ChatItemViewModel("You", markdown.ToSafeText(text), ConversationEventKind.ItemStarted)
             {
-                ThreadId = SelectedThread.Id,
+                ThreadId = targetThreadId,
                 TurnId = Status.TurnId,
                 StatePartitionFingerprint = owner.StatePartitionFingerprint,
                 OwnerGeneration = owner.OwnerGeneration,
@@ -6290,7 +6340,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             try
             {
                 await turnBridge.SteerTurnAsync(
-                    StampOwner(new SteerTurnRequest { ThreadId = SelectedThread.Id, ExpectedTurnId = Status.TurnId, Text = text }, owner),
+                    StampOwner(new SteerTurnRequest { ThreadId = targetThreadId, ExpectedTurnId = Status.TurnId, Text = text }, owner),
                     lifetime.Token).ConfigureAwait(false);
                 await OnUiAsync(() => inFlightMutations.Remove(operationId)).ConfigureAwait(false);
             }
@@ -7703,13 +7753,23 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         bool requiresThread = RequiresThread(invocation);
         if (requiresThread && targetThreadId is null)
         {
-            await NewThreadAsync().ConfigureAwait(false);
+            CreatedThreadApprovalContext? created = await CreateThreadAsync().ConfigureAwait(false);
             if (!IsCurrentOwner(owner))
             {
                 return false;
             }
 
-            targetThreadId = SelectedThread?.Id;
+            CreatedThreadApprovalContext? current = null;
+            if (created is not null)
+            {
+                await OnUiAsync(() => current = ResolveCreatedThreadApprovalContext(created)).ConfigureAwait(false);
+            }
+            if (current is null)
+            {
+                await ShowSlashFailureAsync("The slash command was not run because the new conversation could not be selected.").ConfigureAwait(false);
+                return false;
+            }
+            targetThreadId = current.ThreadId;
         }
 
         if (requiresThread && targetThreadId is null)
