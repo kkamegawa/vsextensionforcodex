@@ -10993,7 +10993,7 @@ public sealed partial class ViewModelTests
         // Older tests exercise unrelated behavior. Choose a safe explicit preset for an existing
         // thread instead of assuming that an inherited Custom selection is safe to dispatch.
         if (viewModel.SelectedThread is not null && viewModel.SelectedApprovalModeId == "custom"
-            && viewModel.IsApprovalModeEnabled && !viewModel.HasApprovalModeConfirmation)
+            && viewModel.IsApprovalModeEnabled)
         {
             viewModel.SelectedApprovalModeId = "ask";
             await AwaitApprovalOperationsAsync(viewModel);
@@ -11009,6 +11009,10 @@ public sealed partial class ViewModelTests
             && viewModel.JoinThreadCommand.CanExecute)
         {
             await RunCommandAsync(viewModel.JoinThreadCommand);
+            if (GetPrivateField<IWorkerBridge>(viewModel, "bridge") is FakeWorkerBridge { UseLegacyApprovalFixture: true })
+            {
+                await AwaitApprovalOperationsAsync(viewModel);
+            }
         }
     }
 
