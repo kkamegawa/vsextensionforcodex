@@ -43,6 +43,8 @@ For a routable request with an invalid callback ID or a forged decision on a liv
 
 ## 3. Recovery and permissions
 
+See [Thread approval selection](thread-approval-selection-design.md) for the per-thread selection and persistence contract.
+
 | Scenario | Expected behavior |
 | --- | --- |
 | Transient HTTP failure during MCP startup | The CLI retries on a subsequent turn. Apply the newest status for the same registration and clear old failure details on ready. Use the existing status query when notifications are inconclusive |
