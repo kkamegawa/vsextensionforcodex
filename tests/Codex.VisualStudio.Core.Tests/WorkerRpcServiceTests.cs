@@ -2376,6 +2376,9 @@ public sealed class WorkerRpcServiceTests
         AccountStatus afterNotice = await worker.GetAccountStatusAsync(CancellationToken.None);
         Assert.AreEqual(AccountState.SignedIn, signedIn.State);
         Assert.AreEqual(AccountState.Unavailable, unavailable.State);
+        Assert.IsNotNull(signedIn.RecoveryOwnerIdentity, "The connected account snapshot must retain its verified permission owner.");
+        Assert.IsNull(unavailableRpc.RecoveryOwnerIdentity, "An unavailable snapshot must not reuse the previous owner.");
+        Assert.IsNull(afterNotice.RecoveryOwnerIdentity);
         Assert.IsNull(unavailable.SecuritySetupNotice);
         Assert.AreEqual(AccountState.Unavailable, unavailableRpc.State);
         Assert.IsNull(unavailableRpc.SecuritySetupNotice);

@@ -880,6 +880,32 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ThreadApproval_VerifiedCatalogRefreshAllowsFirstPlanSend()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var bridge = new FakeWorkerBridge { ExperimentalApi = true };
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace);
+        await PublishApprovalOwnerAsync(bridge);
+
+        // A catalog read returns a separate account snapshot for the same verified owner.
+        bridge.AccountStatusResult = new AccountStatus
+        {
+            State = AccountState.SignedIn,
+            RecoveryOwnerIdentity = "owner-a",
+        };
+        await vm.RefreshReadyStateAsync(reloadThreads: false).WaitAsync(TimeSpan.FromSeconds(10));
+        vm.SelectedModel = "gpt-5";
+        vm.PlanModeEnabled = true;
+        Assert.IsTrue(vm.PlanModeEnabled);
+
+        await SendMessageAsync(vm, "first plan", clearComposer: false).WaitAsync(TimeSpan.FromSeconds(10));
+        await AwaitApprovalOperationsAsync(vm);
+        Assert.AreEqual(1, bridge.StartTurnCallCount);
+        Assert.AreEqual("plan", bridge.LastStartTurnRequest!.CollaborationMode!.Mode);
+        AssertApprovalTuple(bridge.LastStartTurnRequest, "thread-1", "on-request", "user", "workspaceWrite");
+    }
+
+    [TestMethod]
     public async Task ThreadApproval_SignedInBeforeConnectedRestoresTheOwnerSelection()
     {
         using var workspace = new ApprovalSelectionWorkspace();
