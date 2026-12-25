@@ -11,7 +11,7 @@
     <PackageVersion Include="Microsoft.VSSDK.BuildTools" Version="18.12.1606" />
     <!-- Out-of-process Visual Studio Extensibility SDK -->
     <PackageVersion Include="Microsoft.VisualStudio.Extensibility" Version="18.12.1603" />
-    <PackageVersion Include="Microsoft.VisualStudio.ProjectSystem.Query" Version="18.12.54" />
+    <PackageVersion Include="Microsoft.VisualStudio.ProjectSystem.Query" Version="18.13.43" />
     <PackageVersion Include="Microsoft.VisualStudio.Extensibility.Sdk" Version="18.12.1603" />
     <PackageVersion Include="Microsoft.VisualStudio.Extensibility.Build" Version="18.12.1606" />
     <!-- Test -->
