@@ -10675,6 +10675,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             card.RequestId);
         lock (interactionPresentationGate)
         {
+            card.ThreadId = threadId;
             if (Volatile.Read(ref disposed) != 0 || !IsCurrentOwner(owner))
             {
                 card.MarkResolved();
@@ -10773,6 +10774,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
 
                 interactionCards.Remove(pair.Key);
+                pair.Value.ThreadId = threadId;
                 interactionCards[destination] = pair.Value;
                 adoptedInteractionCards.Add(destination);
             }
@@ -11320,12 +11322,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         // misleading "Accepted" line for a decision the worker never received.
         await OnUiAsync(() =>
         {
+            string resultThreadId = card.ThreadId;
             RemovePendingInteraction(key, card);
             if (IsCurrentOwner(owner)
-                && selectedThreadAtStart == Interlocked.Read(ref selectedThreadGeneration)
-                && (string.IsNullOrWhiteSpace(key.ThreadId)
-                    ? string.IsNullOrWhiteSpace(interactionThreadIdAtStart)
-                    : IsQuestionConversationSelected(key.Owner, key.ThreadId)))
+                && (string.IsNullOrWhiteSpace(resultThreadId)
+                    ? selectedThreadAtStart == Interlocked.Read(ref selectedThreadGeneration)
+                        && string.IsNullOrWhiteSpace(interactionThreadIdAtStart)
+                        && IsQuestionConversationSelected(key.Owner, resultThreadId, allowUnassignedServerRequest: true)
+                    : IsQuestionConversationSelected(key.Owner, resultThreadId)))
             {
                 AppendDecisionResultItem(summary);
             }

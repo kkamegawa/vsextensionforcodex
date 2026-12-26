@@ -2343,6 +2343,42 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_ApprovalResultUsesAdoptedConversationWhenResolveCompletes()
+    {
+        var resolveStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolveResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+#pragma warning disable VSTHRD003 // The test controls the response task to exercise an adoption race.
+            ResolveApprovalHandler = (_, _) =>
+            {
+                resolveStarted.SetResult();
+                return resolveResponse.Task;
+            },
+#pragma warning restore VSTHRD003
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "adopted-approval-result-owner"));
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeApprovalRequest("adopted-approval-result"), vm.Status)])!;
+
+        ApprovalViewModel approval = vm.ActiveApproval!;
+        Task submission = RunCommandAsync(approval.AcceptCommand);
+        await resolveStarted.Task;
+
+        var thread = new ThreadSummary { Id = "adopted-approval-result-thread" };
+        vm.Threads.Add(thread);
+        vm.SelectedThread = thread;
+        resolveResponse.SetResult();
+        await submission;
+
+        Assert.IsTrue(approval.IsResolved);
+        Assert.IsTrue(vm.Items.Any(item => item.Role == "Decision" && item.Text.StartsWith("Accepted", StringComparison.Ordinal)),
+            "The approval result is shown in the conversation that adopted the card while its resolve RPC was pending.");
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_ThreadAwareResolutionRemovesCardsAdoptedFromUnassignedQueue()
     {
         var bridge = new FakeWorkerBridge();
@@ -15353,10 +15389,13 @@ public sealed partial class ViewModelTests
 
         public List<ResolveApprovalRequest> ResolveApprovalRequests { get; } = [];
 
+        public Func<ResolveApprovalRequest, CancellationToken, Task>? ResolveApprovalHandler { get; set; }
+
         public Task ResolveApprovalAsync(ResolveApprovalRequest request, CancellationToken cancellationToken)
         {
             ResolveApprovalRequests.Add(request);
-            return ResolveApprovalException is not null ? Task.FromException(ResolveApprovalException) : Task.CompletedTask;
+            return ResolveApprovalHandler?.Invoke(request, cancellationToken)
+                ?? (ResolveApprovalException is not null ? Task.FromException(ResolveApprovalException) : Task.CompletedTask);
         }
 
         public Task ResolveUserInputAsync(ResolveUserInputRequest request, CancellationToken cancellationToken)
