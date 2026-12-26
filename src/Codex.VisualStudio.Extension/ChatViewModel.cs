@@ -3822,7 +3822,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private async Task<CreatedThreadApprovalContext?> CreateThreadAsync(
         ApprovalModeOption? confirmedCustom = null,
-        ThreadApprovalConfirmationFence? expectedConfirmation = null)
+        ThreadApprovalConfirmationFence? expectedConfirmation = null,
+        Action<string>? onThreadCreated = null)
     {
         // New conversations omit the provider so the app-server uses its effective Codex configuration.
         OwnerSnapshot owner = CaptureOwnerSnapshot();
@@ -3869,6 +3870,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
             return null;
         }
+
+        // Preserve the exact server-created id even if adoption fails because selection changed.
+        onThreadCreated?.Invoke(thread.Id);
 
         await OnUiAsync(() =>
         {
@@ -6131,7 +6135,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         CreatedThreadApprovalContext? created = null;
         if (expectedThreadId is null && SelectedThread is null)
         {
-            created = await CreateThreadAsync().ConfigureAwait(false);
+            created = await CreateThreadAsync(onThreadCreated: onThreadCreated).ConfigureAwait(false);
             if (created is null)
             {
                 if (IsCurrentOwner(owner))
@@ -6146,7 +6150,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 // Creating the requested new conversation intentionally changes selection once.
                 expectedSelectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
             }
-            onThreadCreated?.Invoke(created.ThreadId);
         }
 
         string? targetThreadId = expectedThreadId ?? created?.ThreadId ?? SelectedThread?.Id;
@@ -10243,9 +10246,15 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             else if (value.Kind == ConversationEventKind.TurnStarted)
             {
                 ObserveStartedTurn(eventOwner, value);
-                if (!string.IsNullOrWhiteSpace(value.ThreadId))
+                string? startedThreadId = !string.IsNullOrWhiteSpace(value.ThreadId)
+                    ? value.ThreadId
+                    : !string.IsNullOrWhiteSpace(value.TurnId)
+                        && string.Equals(Status.TurnId, value.TurnId, StringComparison.Ordinal)
+                        ? Status.ThreadId
+                        : null;
+                if (!string.IsNullOrWhiteSpace(startedThreadId))
                 {
-                    RemoveSyntheticQuestionOffers(eventOwner, value.ThreadId);
+                    RemoveSyntheticQuestionOffers(eventOwner, startedThreadId);
                 }
             }
 
@@ -10668,6 +10677,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             int previousIndex = -1;
             if (questionInteractions.TryGetValue(key, out InteractionCardViewModel? previous))
             {
+                if (previous.UserInput?.IsResolved == true)
+                {
+                    // A Submit/Cancel already owns this request's in-flight response. A duplicate
+                    // notification must not install a second answerable card under the same key.
+                    card.MarkResolved();
+                    return;
+                }
+
                 previousIndex = PendingInteractions.IndexOf(previous);
                 if (previousIndex >= 0)
                 {
@@ -11903,14 +11920,20 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         bool definitelyRejected = false;
-        bool delivered = await RunTrackedMutationAsync("Choice response", currentOwner, () => bridge.ResolveUserInputAsync(
-            StampOwner(new ResolveUserInputRequest
-            {
-                RequestId = requestId,
-                Action = action,
-                Answers = answers.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal),
-            }, currentOwner),
-            lifetime.Token),
+        bool dispatchInvoked = false;
+        bool delivered = await RunTrackedMutationAsync("Choice response", currentOwner, () =>
+        {
+            Task response = bridge.ResolveUserInputAsync(
+                StampOwner(new ResolveUserInputRequest
+                {
+                    RequestId = requestId,
+                    Action = action,
+                    Answers = answers.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal),
+                }, currentOwner),
+                lifetime.Token);
+            dispatchInvoked = true;
+            return response;
+        },
             isDefiniteFailure: ex => ex is WorkerRpcUnavailableException
                 || ex is StreamJsonRpc.RemoteInvocationException
             {
@@ -11921,7 +11944,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             await OnUiAsync(() =>
             {
-                if (definitelyRejected)
+                if (definitelyRejected || !dispatchInvoked)
                 {
                     RestoreQuestionInteraction(key, expectedUserInput);
                 }

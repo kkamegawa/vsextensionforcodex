@@ -2003,6 +2003,38 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_DuplicateQuestionNotificationDoesNotReplaceAnInFlightAnswer()
+    {
+        var resolveCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+#pragma warning disable VSTHRD003 // The test controls the in-flight server response to exercise duplicate delivery.
+            ResolveUserInputHandler = (_, _) => resolveCompletion.Task,
+#pragma warning restore VSTHRD003
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        var thread = new ThreadSummary { Id = "question-duplicate-thread" };
+        vm.SelectedThread = thread;
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        UserInputRequest request = MakeUserInputRequest("question-duplicate", thread.Id);
+        await (Task)requested.Invoke(vm, [Notification(request, vm.Status)])!;
+        UserInputViewModel question = vm.ActiveUserInput!;
+        question.Questions[0].Options[0].IsSelected = true;
+
+        Task submission = RunCommandAsync(question.SubmitCommand);
+        await WaitForAsync(() => bridge.ResolveUserInputRequests.Count == 1);
+        await (Task)requested.Invoke(vm, [Notification(request, vm.Status)])!;
+
+        Assert.AreEqual(1, vm.PendingInteractions.Count(card => card.UserInput is not null));
+        Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, question)));
+        resolveCompletion.SetResult();
+        await submission;
+        Assert.AreEqual(1, bridge.ResolveUserInputRequests.Count);
+        Assert.AreEqual(0, vm.PendingInteractions.Count(card => card.UserInput is not null));
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_ReplayedQuestionRequestRetainsConversationOrder()
     {
         var bridge = new FakeWorkerBridge();
@@ -9247,7 +9279,7 @@ public sealed partial class ViewModelTests
         UserInputViewModel question = vm.ActiveUserInput!;
         question.Questions[0].Options[0].IsSelected = true;
         await RunCommandAsync(question.SubmitCommand);
-        Assert.AreEqual(2, bridge.StartTurnCallCount);
+        Assert.AreEqual(2, bridge.StartTurnCallCount, "Answering a completed Plan turn starts an interruptible follow-up turn.");
         Assert.IsTrue(vm.PlanModeEnabled, "Answering a prose choice must preserve the source thread mode.");
         Assert.AreEqual("plan", bridge.LastStartTurnRequest?.CollaborationMode?.Mode);
         await bridge.PublishStateAsync(new WorkerStatus
@@ -9327,23 +9359,13 @@ public sealed partial class ViewModelTests
     public async Task ChatViewModel_ThreadlessSyntheticQuestionRebindsAfterThreadCreation()
     {
         const string createdThreadId = "threadless-question-answer";
-        var bridge = new FakeWorkerBridge
-        {
-            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = createdThreadId }),
-        };
+        var bridge = new FakeWorkerBridge();
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
-        int startAttempt = 0;
-        bridge.StartTurnHandler = (_, _) =>
+        bridge.StartThreadHandler = (_, _) =>
         {
-            if (Interlocked.Increment(ref startAttempt) == 1)
-            {
-                vm.SelectedThread = new ThreadSummary { Id = "unrelated-thread" };
-                return Task.FromException<string>(new StreamJsonRpc.RemoteInvocationException(
-                    "The new turn was rejected before dispatch.", WorkerErrorCodes.PreDispatchRejected, errorData: null!));
-            }
-
-            return Task.FromResult("threadless-followup-turn");
+            vm.SelectedThread = new ThreadSummary { Id = "unrelated-thread" };
+            return Task.FromResult(new ThreadSummary { Id = createdThreadId });
         };
         UserInputViewModel? question = null;
         object owner = CaptureOwnerSnapshot(vm);
@@ -9382,6 +9404,7 @@ public sealed partial class ViewModelTests
         Assert.IsNull(vm.ActiveUserInput, "The threadless card must not move to the unrelated conversation selected during dispatch.");
         Assert.AreEqual(createdThreadId, question.ThreadId);
         Assert.IsFalse(question.IsResolved);
+        Assert.AreEqual(0, bridge.StartTurnCallCount, "The stale thread creation is rejected before any answer turn is dispatched.");
 
         vm.SelectedThread = vm.Threads.Single(thread => thread.Id == createdThreadId);
         Assert.AreSame(question, vm.ActiveUserInput,
@@ -9389,7 +9412,7 @@ public sealed partial class ViewModelTests
         await RunCommandAsync(vm.JoinThreadCommand);
         await RunCommandAsync(question.SubmitCommand);
 
-        Assert.AreEqual(2, bridge.StartTurnCallCount);
+        Assert.AreEqual(1, bridge.StartTurnCallCount, "Only the retry in the actually created thread starts a turn.");
         Assert.AreEqual(createdThreadId, bridge.LastStartTurnRequest?.ThreadId);
         Assert.AreEqual("yes", bridge.LastStartTurnRequest?.Text);
         Assert.IsNull(vm.ActiveUserInput);
@@ -9510,6 +9533,50 @@ public sealed partial class ViewModelTests
         });
 
         Assert.IsNull(vm.ActiveUserInput, "A new turn in the offer's source conversation expires it.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ImplementationOfferExpiresWhenTurnStartedOmitsThreadId()
+    {
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
+        await CompletePlanTurnAsync(vm, "- Step");
+        Assert.IsNotNull(vm.ActiveUserInput);
+        UserInputViewModel offer = vm.ActiveUserInput!;
+
+        vm.SelectedThread = new ThreadSummary { Id = "unrelated-thread" };
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Busy,
+            ThreadId = "unrelated-thread",
+            TurnId = "different-turn",
+        });
+
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnStarted,
+            TurnId = "turn-without-thread-id",
+        });
+        Assert.IsNull(vm.ActiveUserInput);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-1" };
+        Assert.AreSame(offer, vm.ActiveUserInput,
+            "A threadless event must not expire an offer for a different status thread and turn.");
+
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Busy,
+            ThreadId = "thread-1",
+            TurnId = "turn-without-thread-id",
+        });
+        Assert.AreSame(offer, vm.ActiveUserInput,
+            "A matching status snapshot alone must not resolve the offer before its TurnStarted event arrives.");
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnStarted,
+            TurnId = "turn-without-thread-id",
+        });
+
+        Assert.IsNull(vm.ActiveUserInput, "A threadless TurnStarted event expires the offer when status confirms its exact thread and turn.");
     }
 
     [TestMethod]
@@ -13826,6 +13893,8 @@ public sealed partial class ViewModelTests
 
         public Exception? ResolveUserInputException { get; set; }
 
+        public Func<ResolveUserInputRequest, CancellationToken, Task>? ResolveUserInputHandler { get; set; }
+
         public List<ResolveUserInputRequest> ResolveUserInputRequests { get; } = [];
 
         public Exception? StartTurnException { get; set; }
@@ -14474,7 +14543,8 @@ public sealed partial class ViewModelTests
         public Task ResolveUserInputAsync(ResolveUserInputRequest request, CancellationToken cancellationToken)
         {
             ResolveUserInputRequests.Add(request);
-            return ResolveUserInputException is not null ? Task.FromException(ResolveUserInputException) : Task.CompletedTask;
+            return ResolveUserInputHandler?.Invoke(request, cancellationToken)
+                ?? (ResolveUserInputException is not null ? Task.FromException(ResolveUserInputException) : Task.CompletedTask);
         }
 
         public Task ResolvePermissionSelectionAsync(ResolvePermissionSelectionRequest request, CancellationToken cancellationToken)
