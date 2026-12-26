@@ -371,6 +371,11 @@ public sealed class WorkerNotification<T>
 
     [DataMember]
     public long ConnectionGeneration { get; set; }
+
+    // A resolved interaction also carries its originating conversation so duplicate request ids
+    // from different threads can be retired without guessing from the active UI selection.
+    [DataMember]
+    public string? ThreadId { get; set; }
 }
 
 public sealed class StartThreadRequest : OwnerScopedRequest

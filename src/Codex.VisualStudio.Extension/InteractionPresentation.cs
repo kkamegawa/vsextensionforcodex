@@ -257,6 +257,14 @@ public sealed class PermissionSelectionViewModel : ObservableObject
 
     public void MarkResolved() => IsResolved = true;
 
+    internal void RestorePendingAfterRejectedResolve()
+    {
+        if (IsResolved)
+        {
+            IsResolved = false;
+        }
+    }
+
     private async Task ResolveAsync(bool decline)
     {
         if (!CanResolve)
@@ -420,6 +428,14 @@ public sealed class McpElicitationViewModel : ObservableObject
     }
 
     public void MarkResolved() => IsResolved = true;
+
+    internal void RestorePendingAfterRejectedResolve()
+    {
+        if (IsResolved)
+        {
+            IsResolved = false;
+        }
+    }
 
     private async Task ResolveAsync(McpElicitationAction action)
     {

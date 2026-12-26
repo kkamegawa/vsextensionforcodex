@@ -24,6 +24,13 @@ public sealed class PermissionRequest
     public IReadOnlyList<PermissionGrantOption> RequestedPermissions { get; set; } = Array.Empty<PermissionGrantOption>();
 }
 
+public sealed class InteractionResolution
+{
+    public string RequestId { get; set; } = string.Empty;
+
+    public string? ThreadId { get; set; }
+}
+
 public sealed class PermissionGrantOption
 {
     public string PermissionId { get; set; } = string.Empty;

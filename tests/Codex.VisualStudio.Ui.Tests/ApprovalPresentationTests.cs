@@ -15,6 +15,7 @@ public sealed partial class ViewModelTests
             "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         MethodInfo resolved = typeof(ChatViewModel).GetMethod(
             "OnApprovalResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        vm.SelectedThread = new ThreadSummary { Id = "thread" };
 
         static ApprovalRequest Request(string id, string thread, string turn, string item) => new()
         {
@@ -42,7 +43,7 @@ public sealed partial class ViewModelTests
         }
 
         Assert.IsTrue(vm.PendingInteractions.Select(card => card.RequestId)
-            .SequenceEqual(["a1", "a2", "a3", "b1", "c1", "d1"]));
+            .SequenceEqual(["a1", "a2", "a3", "b1", "c1"]));
         InteractionCardViewModel first = vm.PendingInteractions[0];
         InteractionCardViewModel second = vm.PendingInteractions[1];
         InteractionCardViewModel third = vm.PendingInteractions[2];
@@ -68,7 +69,9 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(third.IsGroupExpanded);
         Assert.AreEqual("Approval 2 of 2", third.GroupSelectionLabel);
         await (Task)resolved.Invoke(vm, [Notification("a2")])!;
-        Assert.AreEqual(5, vm.PendingInteractions.Count);
+        Assert.AreEqual(4, vm.PendingInteractions.Count);
+        vm.SelectedThread = new ThreadSummary { Id = "other-thread" };
+        Assert.AreEqual("d1", vm.PendingInteractions.Single().RequestId);
     }
 
     [TestMethod]
@@ -77,6 +80,7 @@ public sealed partial class ViewModelTests
         var vm = new ChatViewModel();
         MethodInfo requested = typeof(ChatViewModel).GetMethod(
             "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        vm.SelectedThread = new ThreadSummary { Id = "thread" };
         await (Task)requested.Invoke(vm, [Notification(new ApprovalRequest
         {
             RequestId = "pending",

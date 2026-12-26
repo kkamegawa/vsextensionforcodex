@@ -58,12 +58,26 @@ public sealed class WorkerBridgeTests
     public async Task NewInteractionNotifications_AreForwardedToExtensionSubscribers()
     {
         var bridge = new WorkerBridge();
+        string? approvalResolvedThread = null;
+        string? userInputResolvedThread = null;
         PermissionRequest? permission = null;
         string? permissionResolved = null;
+        string? permissionResolvedThread = null;
         McpElicitationRequest? elicitation = null;
         string? elicitationResolved = null;
+        string? elicitationResolvedThread = null;
         UnsupportedInteractionNotice? unsupported = null;
         InteractionAuthStatus? authStatus = null;
+        bridge.ApprovalResolved += notification =>
+        {
+            approvalResolvedThread = notification.ThreadId;
+            return Task.CompletedTask;
+        };
+        bridge.UserInputResolved += notification =>
+        {
+            userInputResolvedThread = notification.ThreadId;
+            return Task.CompletedTask;
+        };
         bridge.PermissionRequested += notification =>
         {
             permission = notification.Value;
@@ -72,6 +86,7 @@ public sealed class WorkerBridgeTests
         bridge.PermissionResolved += notification =>
         {
             permissionResolved = notification.Value;
+            permissionResolvedThread = notification.ThreadId;
             return Task.CompletedTask;
         };
         bridge.McpElicitationRequested += notification =>
@@ -82,6 +97,7 @@ public sealed class WorkerBridgeTests
         bridge.McpElicitationResolved += notification =>
         {
             elicitationResolved = notification.Value;
+            elicitationResolvedThread = notification.ThreadId;
             return Task.CompletedTask;
         };
         bridge.UnsupportedInteractionReceived += notification =>
@@ -99,17 +115,31 @@ public sealed class WorkerBridgeTests
         var elicitationValue = new McpElicitationRequest { RequestId = "elicitation-1" };
         var unsupportedValue = new UnsupportedInteractionNotice { Kind = UnsupportedInteractionKind.SecretInput };
         var authValue = new InteractionAuthStatus { IsLocal = true, IsSupported = true };
+        WorkerNotification<string> approvalResolution = Notification("approval-1");
+        approvalResolution.ThreadId = "thread-approval";
+        WorkerNotification<string> userInputResolution = Notification("user-input-1");
+        userInputResolution.ThreadId = "thread-user-input";
+        WorkerNotification<string> permissionResolution = Notification("permission-1");
+        permissionResolution.ThreadId = "thread-permission";
+        WorkerNotification<string> elicitationResolution = Notification("elicitation-1");
+        elicitationResolution.ThreadId = "thread-mcp";
+        await bridge.OnApprovalResolvedAsync(approvalResolution, CancellationToken.None);
+        await bridge.OnUserInputResolvedAsync(userInputResolution, CancellationToken.None);
         await bridge.OnPermissionRequestedAsync(Notification(permissionValue), CancellationToken.None);
-        await bridge.OnPermissionResolvedAsync(Notification("permission-1"), CancellationToken.None);
+        await bridge.OnPermissionResolvedAsync(permissionResolution, CancellationToken.None);
         await bridge.OnMcpElicitationRequestedAsync(Notification(elicitationValue), CancellationToken.None);
-        await bridge.OnMcpElicitationResolvedAsync(Notification("elicitation-1"), CancellationToken.None);
+        await bridge.OnMcpElicitationResolvedAsync(elicitationResolution, CancellationToken.None);
         await bridge.OnUnsupportedInteractionAsync(Notification(unsupportedValue), CancellationToken.None);
         await bridge.OnInteractionAuthStatusChangedAsync(Notification(authValue), CancellationToken.None);
 
         Assert.AreSame(permissionValue, permission);
         Assert.AreEqual("permission-1", permissionResolved);
+        Assert.AreEqual("thread-approval", approvalResolvedThread);
+        Assert.AreEqual("thread-user-input", userInputResolvedThread);
+        Assert.AreEqual("thread-permission", permissionResolvedThread);
         Assert.AreSame(elicitationValue, elicitation);
         Assert.AreEqual("elicitation-1", elicitationResolved);
+        Assert.AreEqual("thread-mcp", elicitationResolvedThread);
         Assert.AreSame(unsupportedValue, unsupported);
         Assert.AreSame(authValue, authStatus);
     }

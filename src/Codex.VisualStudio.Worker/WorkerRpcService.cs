@@ -2399,6 +2399,13 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
 
     private WorkerNotification<T> Stamp<T>(T value) => Stamp(value, SnapshotTarget());
 
+    private WorkerNotification<string> Stamp(InteractionResolution resolution)
+    {
+        WorkerNotification<string> notification = Stamp(resolution.RequestId);
+        notification.ThreadId = resolution.ThreadId;
+        return notification;
+    }
+
     private bool IsCurrentEmission()
     {
         ConnectionTargetSnapshot snapshot = SnapshotTarget();
@@ -2581,7 +2588,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    private async Task PublishApprovalResolvedAsync(string requestId, CancellationToken cancellationToken)
+    private async Task PublishApprovalResolvedAsync(InteractionResolution resolution, CancellationToken cancellationToken)
     {
         if (!IsCurrentEmission())
         {
@@ -2591,7 +2598,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         await SetStatusAfterInteractionResolvedAsync(cancellationToken).ConfigureAwait(false);
         if (clientRpc is not null)
         {
-            await clientRpc.NotifyWithParameterObjectAsync("observer/approvalResolved", new { notification = Stamp(requestId) }).ConfigureAwait(false);
+            await clientRpc.NotifyWithParameterObjectAsync("observer/approvalResolved", new { notification = Stamp(resolution) }).ConfigureAwait(false);
         }
     }
 
@@ -2609,7 +2616,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    private async Task PublishUserInputResolvedAsync(string requestId, CancellationToken cancellationToken)
+    private async Task PublishUserInputResolvedAsync(InteractionResolution resolution, CancellationToken cancellationToken)
     {
         if (!IsCurrentEmission())
         {
@@ -2619,7 +2626,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         await SetStatusAfterInteractionResolvedAsync(cancellationToken).ConfigureAwait(false);
         if (clientRpc is not null)
         {
-            await clientRpc.NotifyWithParameterObjectAsync("observer/userInputResolved", new { notification = Stamp(requestId) }).ConfigureAwait(false);
+            await clientRpc.NotifyWithParameterObjectAsync("observer/userInputResolved", new { notification = Stamp(resolution) }).ConfigureAwait(false);
         }
     }
 
@@ -2644,7 +2651,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    private async Task PublishPermissionResolvedAsync(string requestId, CancellationToken cancellationToken)
+    private async Task PublishPermissionResolvedAsync(InteractionResolution resolution, CancellationToken cancellationToken)
     {
         if (!IsCurrentEmission())
         {
@@ -2654,7 +2661,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         await SetStatusAfterInteractionResolvedAsync(cancellationToken).ConfigureAwait(false);
         if (clientRpc is not null)
         {
-            await clientRpc.NotifyWithParameterObjectAsync("observer/permissionResolved", new { notification = Stamp(requestId) }).ConfigureAwait(false);
+            await clientRpc.NotifyWithParameterObjectAsync("observer/permissionResolved", new { notification = Stamp(resolution) }).ConfigureAwait(false);
         }
     }
 
@@ -2676,7 +2683,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    private async Task PublishMcpElicitationResolvedAsync(string requestId, CancellationToken cancellationToken)
+    private async Task PublishMcpElicitationResolvedAsync(InteractionResolution resolution, CancellationToken cancellationToken)
     {
         if (!IsCurrentEmission())
         {
@@ -2686,7 +2693,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         await SetStatusAfterInteractionResolvedAsync(cancellationToken).ConfigureAwait(false);
         if (clientRpc is not null)
         {
-            await clientRpc.NotifyWithParameterObjectAsync("observer/mcpElicitationResolved", new { notification = Stamp(requestId) }).ConfigureAwait(false);
+            await clientRpc.NotifyWithParameterObjectAsync("observer/mcpElicitationResolved", new { notification = Stamp(resolution) }).ConfigureAwait(false);
         }
     }
 
