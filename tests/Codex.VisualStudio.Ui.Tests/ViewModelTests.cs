@@ -2379,6 +2379,94 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_ReplayedRequestsCannotReplaceCardsWhileResolveIsPending()
+    {
+        var approvalStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var approvalResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var permissionStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var permissionResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var elicitationStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var elicitationResponse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+#pragma warning disable VSTHRD003 // The test controls response tasks to exercise duplicate notification races.
+            ResolveApprovalHandler = (_, _) =>
+            {
+                approvalStarted.SetResult();
+                return approvalResponse.Task;
+            },
+            ResolvePermissionSelectionHandler = (_, _) =>
+            {
+                permissionStarted.SetResult();
+                return permissionResponse.Task;
+            },
+            ResolveMcpElicitationHandler = (_, _) =>
+            {
+                elicitationStarted.SetResult();
+                return elicitationResponse.Task;
+            },
+#pragma warning restore VSTHRD003
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "duplicate-inflight-interaction-owner"));
+        var thread = new ThreadSummary { Id = "duplicate-inflight-interaction-thread" };
+        vm.Threads.Add(thread);
+        vm.SelectedThread = thread;
+
+        MethodInfo approvalRequested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo permissionRequested = typeof(ChatViewModel).GetMethod(
+            "OnPermissionRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo elicitationRequested = typeof(ChatViewModel).GetMethod(
+            "OnMcpElicitationRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        ApprovalRequest approvalRequest = MakeApprovalRequest("duplicate-inflight-approval");
+        approvalRequest.ThreadId = thread.Id;
+        var permissionRequest = new PermissionRequest
+        {
+            RequestId = "duplicate-inflight-permission",
+            ThreadId = thread.Id,
+            RequestedPermissions = [new PermissionGrantOption { PermissionId = "read", Label = "Read" }],
+        };
+        var elicitationRequest = new McpElicitationRequest
+        {
+            RequestId = "duplicate-inflight-mcp",
+            ThreadId = thread.Id,
+            ServerName = "forms",
+            Kind = McpElicitationKind.Form,
+            Message = "Provide values",
+            Fields = [new McpElicitationField { Name = "value", Title = "Value", Type = McpElicitationFieldType.Text }],
+        };
+        await (Task)approvalRequested.Invoke(vm, [Notification(approvalRequest, vm.Status)])!;
+        await (Task)permissionRequested.Invoke(vm, [Notification(permissionRequest, vm.Status)])!;
+        await (Task)elicitationRequested.Invoke(vm, [Notification(elicitationRequest, vm.Status)])!;
+
+        InteractionCardViewModel[] originalCards = vm.PendingInteractions.ToArray();
+        Task approvalSubmission = RunCommandAsync(originalCards.Single(card => card.Approval is not null).Approval!.AcceptCommand);
+        Task permissionSubmission = RunCommandAsync(originalCards.Single(card => card.Permission is not null).Permission!.SubmitCommand);
+        Task elicitationSubmission = RunCommandAsync(originalCards.Single(card => card.Elicitation is not null).Elicitation!.DeclineCommand);
+        await Task.WhenAll(approvalStarted.Task, permissionStarted.Task, elicitationStarted.Task);
+
+        await (Task)approvalRequested.Invoke(vm, [Notification(approvalRequest, vm.Status)])!;
+        await (Task)permissionRequested.Invoke(vm, [Notification(permissionRequest, vm.Status)])!;
+        await (Task)elicitationRequested.Invoke(vm, [Notification(elicitationRequest, vm.Status)])!;
+
+        CollectionAssert.AreEquivalent(originalCards, vm.PendingInteractions.ToArray(),
+            "A replayed request cannot replace an in-flight Approval, Permission, or MCP card with a second answerable card.");
+        Assert.IsTrue(originalCards.Single(card => card.Approval is not null).Approval!.IsResolved);
+        Assert.IsTrue(originalCards.Single(card => card.Permission is not null).Permission!.IsResolved);
+        Assert.IsTrue(originalCards.Single(card => card.Elicitation is not null).Elicitation!.IsResolved);
+
+        approvalResponse.SetResult();
+        permissionResponse.SetResult();
+        elicitationResponse.SetResult();
+        await Task.WhenAll(approvalSubmission, permissionSubmission, elicitationSubmission);
+
+        Assert.AreEqual(0, vm.PendingInteractions.Count,
+            "Successful completion removes the original in-flight cards after duplicate notifications are ignored.");
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_ThreadAwareResolutionRemovesCardsAdoptedFromUnassignedQueue()
     {
         var bridge = new FakeWorkerBridge();
@@ -15391,6 +15479,10 @@ public sealed partial class ViewModelTests
 
         public Func<ResolveApprovalRequest, CancellationToken, Task>? ResolveApprovalHandler { get; set; }
 
+        public Func<ResolvePermissionSelectionRequest, CancellationToken, Task>? ResolvePermissionSelectionHandler { get; set; }
+
+        public Func<ResolveMcpElicitationRequest, CancellationToken, Task>? ResolveMcpElicitationHandler { get; set; }
+
         public Task ResolveApprovalAsync(ResolveApprovalRequest request, CancellationToken cancellationToken)
         {
             ResolveApprovalRequests.Add(request);
@@ -15408,13 +15500,13 @@ public sealed partial class ViewModelTests
         public Task ResolvePermissionSelectionAsync(ResolvePermissionSelectionRequest request, CancellationToken cancellationToken)
         {
             ResolvePermissionSelectionRequests.Add(request);
-            return Task.CompletedTask;
+            return ResolvePermissionSelectionHandler?.Invoke(request, cancellationToken) ?? Task.CompletedTask;
         }
 
         public Task ResolveMcpElicitationAsync(ResolveMcpElicitationRequest request, CancellationToken cancellationToken)
         {
             ResolveMcpElicitationRequests.Add(request);
-            return Task.CompletedTask;
+            return ResolveMcpElicitationHandler?.Invoke(request, cancellationToken) ?? Task.CompletedTask;
         }
 
         public List<ResolvePermissionSelectionRequest> ResolvePermissionSelectionRequests { get; } = [];

@@ -10684,6 +10684,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
             if (interactionCards.TryGetValue(key, out InteractionCardViewModel? previous))
             {
+                if (previous.Approval?.IsResolved == true
+                    || previous.Permission?.IsResolved == true
+                    || previous.Elicitation?.IsResolved == true)
+                {
+                    // A local resolve is already in flight (or its delivery is uncertain).
+                    // Replayed request notifications must not install a second answerable card.
+                    card.MarkResolved();
+                    return;
+                }
+
                 card.QuestionOrder = previous.QuestionOrder;
                 previous.MarkResolved();
             }
