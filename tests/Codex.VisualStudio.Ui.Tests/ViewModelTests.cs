@@ -8861,6 +8861,115 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_NewThreadSelectionRemovesPlanOfferAndPreservesOtherQuestions()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "thread-new" }),
+        };
+        using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
+        await CompletePlanTurnAsync(vm, "- Step");
+
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("unrelated-question"), vm.Status)])!;
+        UserInputViewModel unrelatedQuestion = vm.PendingInteractions
+            .Single(card => card.UserInput?.RequestId == "unrelated-question").UserInput!;
+
+        Assert.IsTrue(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true));
+        await RunCommandAsync(vm.NewThreadCommand);
+
+        Assert.AreEqual("thread-new", vm.SelectedThread?.Id);
+        Assert.IsFalse(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true),
+            "A plan implementation offer belongs to the source conversation and should not survive creating a new conversation.");
+        Assert.AreSame(unrelatedQuestion, vm.ActiveUserInput);
+        Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, unrelatedQuestion)),
+            "Selecting another conversation must preserve independent server questions.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_NewReviewThreadSelectionRemovesPlanOfferAndPreservesOtherQuestions()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            StartReviewHandler = (_, _) => Task.FromResult(new StartReviewResult
+            {
+                ReviewThreadId = "thread-review",
+                TurnId = "turn-review",
+                CreatedThread = new ThreadSummary { Id = "thread-review" },
+            }),
+        };
+        using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
+        await CompletePlanTurnAsync(vm, "- Step");
+
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("unrelated-review-question"), vm.Status)])!;
+        UserInputViewModel unrelatedQuestion = vm.PendingInteractions
+            .Single(card => card.UserInput?.RequestId == "unrelated-review-question").UserInput!;
+
+        vm.ComposerText = "/review --new-thread";
+        await InvokeComposerSendAsync(vm);
+        await WaitForAsync(() => vm.SelectedThread?.Id == "thread-review");
+
+        Assert.IsFalse(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true),
+            "Adopting the review conversation should remove the source conversation's plan offer.");
+        Assert.AreSame(unrelatedQuestion, vm.ActiveUserInput);
+        Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, unrelatedQuestion)),
+            "Adopting a review conversation must preserve independent server questions.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_StalePlanOfferCannotSubmitAfterSwitchingAwayAndBack()
+    {
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
+        await CompletePlanTurnAsync(vm, "- Step");
+        UserInputViewModel staleOffer = vm.ActiveUserInput!;
+        ThreadSummary originalThread = vm.SelectedThread!;
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-other" };
+        Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, staleOffer)),
+            "Changing conversations clears the plan offer immediately.");
+        vm.SelectedThread = originalThread;
+
+        staleOffer.Questions[0].Options[0].IsSelected = true;
+        await RunCommandAsync(staleOffer.SubmitCommand);
+
+        Assert.AreEqual(1, bridge.StartTurnCallCount, "A retained card from a previous selection must never start a turn.");
+        Assert.AreEqual("plan the change", bridge.LastStartTurnRequest?.Text);
+        Assert.IsTrue(vm.PlanModeEnabled, "Submitting a stale card must not change the newly selected thread's Plan mode.");
+        Assert.IsFalse(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true));
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_PlanSubmitRejectsSelectionRoundTripDuringResolution()
+    {
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
+        await CompletePlanTurnAsync(vm, "- Step");
+        UserInputViewModel offer = vm.ActiveUserInput!;
+        ThreadSummary original = vm.SelectedThread!;
+        bool switched = false;
+        vm.PendingInteractions.CollectionChanged += (_, args) =>
+        {
+            if (!switched && args.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Remove)
+            {
+                switched = true;
+                vm.SelectedThread = new ThreadSummary { Id = "thread-other" };
+                vm.SelectedThread = original;
+            }
+        };
+
+        offer.Questions[0].Options[0].IsSelected = true;
+        await RunCommandAsync(offer.SubmitCommand);
+
+        Assert.IsTrue(switched);
+        Assert.AreEqual(1, bridge.StartTurnCallCount);
+        Assert.IsTrue(vm.PlanModeEnabled);
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_PlanImplementationAndStructuredQuestionKeepCurrentTurnInterruptible()
     {
         var bridge = new FakeWorkerBridge();
