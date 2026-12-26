@@ -157,7 +157,7 @@ public sealed partial class ChatViewModel
         threadId = string.IsNullOrWhiteSpace(threadId)
             ? SelectedThread?.Id ?? Status.ThreadId
             : threadId;
-        RemoveSyntheticUserInputForAgentMessage(threadId, turnId, itemId);
+        RemoveSyntheticUserInputForAgentMessage(owner, threadId, turnId, itemId);
 
         var scope = new AgentMessageDisplayScope(owner.StatePartitionFingerprint ?? string.Empty, owner.OwnerGeneration);
         PruneRestrictedAgentDisplayDecisionsToScope(scope);
@@ -265,29 +265,6 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private void RemoveSyntheticUserInputForAgentMessage(string? threadId, string? turnId, string? itemId)
-    {
-        string[] requestIds = PendingInteractions
-            .Where(card => card.UserInput is
-                {
-                    IsSynthetic: true,
-                    SourceAgentMessageThreadId: var sourceThreadId,
-                    SourceAgentMessageTurnId: var sourceTurnId,
-                    SourceAgentMessageItemId: var sourceItemId,
-                }
-                && (string.IsNullOrWhiteSpace(threadId)
-                    || string.Equals(sourceThreadId, threadId, StringComparison.Ordinal))
-                && (string.IsNullOrWhiteSpace(turnId)
-                    || string.Equals(sourceTurnId, turnId, StringComparison.Ordinal))
-                && (string.IsNullOrWhiteSpace(itemId)
-                    || string.Equals(sourceItemId, itemId, StringComparison.Ordinal)))
-            .Select(static card => card.RequestId)
-            .ToArray();
-        foreach (string requestId in requestIds)
-        {
-            RemoveUserInput(requestId);
-        }
-    }
 
     private void MarkAgentDisplayDecisionScopeOverflow(AgentMessageDisplayScope scope)
     {
@@ -328,14 +305,7 @@ public sealed partial class ChatViewModel
             agentRawText.Clear();
             pendingAgentRawKeys.Clear();
             lastAgentRawKey = null;
-            string[] syntheticInputIds = PendingInteractions
-                .Where(static card => card.UserInput?.IsSynthetic == true)
-                .Select(static card => card.RequestId)
-                .ToArray();
-            foreach (string requestId in syntheticInputIds)
-            {
-                RemoveUserInput(requestId);
-            }
+            RemoveSyntheticUserInputsForOwner(CaptureOwnerSnapshot());
         }
     }
 

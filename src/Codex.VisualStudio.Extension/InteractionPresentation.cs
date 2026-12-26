@@ -84,6 +84,8 @@ public sealed class InteractionCardViewModel : ObservableObject
 
     public string RequestId { get; }
 
+    internal long QuestionOrder { get; set; }
+
     [DataMember]
     public ApprovalViewModel? Approval { get; }
 

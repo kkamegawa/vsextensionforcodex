@@ -39,6 +39,7 @@ public sealed partial class ViewModelTests
     private static readonly string[] ExpectedReorderedModels = ["gpt-5", "gpt-5-codex", "gpt-5-mini"];
     private static readonly string[] ExpectedStatusHeaderColumnWidths = ["Auto", "*"];
     private static readonly string[] IndependentQuestionIds = ["ui-1", "ui-2"];
+    private static readonly string[] ReplayedQuestionOrder = ["question-first", "question-second"];
     private static readonly string[] IndependentApprovalIds = ["req-1", "req-2", "req-3"];
     private static readonly string[] ExpectedCreativeOptionIds = ["creative-id"];
     private static readonly string[] ExpectedModeChoiceIds = ["mode-id"];
@@ -1045,7 +1046,7 @@ public sealed partial class ViewModelTests
         {
             ["choice"] = new() { Kind = UserInputAnswerKind.SelectedOptions, OptionIds = ["old-owner-id"] },
         };
-        await (Task)resolve.Invoke(vm, [new UserInputRequest(), "synthetic-old", answers, UserInputAction.Submit, oldOwner])!;
+        await (Task)resolve.Invoke(vm, [new UserInputRequest(), "synthetic-old", answers, UserInputAction.Submit, oldOwner, null])!;
 
         Assert.IsNull(bridge.LastStartTurnRequest);
         Assert.IsFalse(vm.HasActiveUserInput);
@@ -1895,6 +1896,132 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(vm.HasActiveUserInput);
         await (Task)resolved.Invoke(vm, [Notification("ui-2")])!;
         Assert.IsFalse(vm.HasActiveUserInput);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_QuestionCardsAreScopedByThreadAndKeepTheirAnswers()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        var threadA = new ThreadSummary { Id = "thread-question-a" };
+        vm.SelectedThread = threadA;
+
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("question-a", threadA.Id), vm.Status)])!;
+        UserInputViewModel questionA = vm.ActiveUserInput!;
+        questionA.Questions[0].Options[0].IsSelected = true;
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-question-b" };
+        Assert.IsNull(vm.ActiveUserInput);
+        Assert.AreEqual(0, vm.PendingInteractions.Count(card => card.UserInput is not null));
+
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("question-b", "thread-question-b"), vm.Status)])!;
+        UserInputViewModel questionB = vm.ActiveUserInput!;
+        questionB.Questions[0].Options[0].IsSelected = true;
+        Assert.AreEqual("question-b", questionB.RequestId);
+
+        await RunCommandAsync(questionA.SubmitCommand);
+        Assert.AreEqual(0, bridge.ResolveUserInputRequests.Count,
+            "A hidden card cannot send its answer while another conversation is selected.");
+        Assert.IsFalse(questionA.IsResolved);
+
+        vm.SelectedThread = threadA;
+        Assert.AreSame(questionA, vm.ActiveUserInput);
+        Assert.IsTrue(questionA.Questions[0].Options[0].IsSelected,
+            "Switching conversations preserves the user's in-progress answer.");
+        await RunCommandAsync(questionA.SubmitCommand);
+
+        Assert.AreEqual(1, bridge.ResolveUserInputRequests.Count);
+        Assert.AreEqual("question-a", bridge.ResolveUserInputRequests[0].RequestId);
+        Assert.IsTrue(questionA.IsResolved);
+        Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, questionB)));
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-question-b" };
+        Assert.AreSame(questionB, vm.ActiveUserInput);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ServerQuestionCardExpiresWhenItsConnectionIsReplaced()
+    {
+        const string fingerprint = "question-connection-owner";
+        const long ownerGeneration = 1;
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        WorkerStatus firstOwner = OwnerStatus(fingerprint, ownerGeneration, 1);
+        firstOwner.ThreadId = "question-connection-thread";
+        await bridge.PublishStateAsync(firstOwner);
+        var thread = new ThreadSummary { Id = firstOwner.ThreadId };
+        vm.Threads.Add(thread);
+        vm.SelectedThread = thread;
+
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("request-old-connection", thread.Id), firstOwner)])!;
+        UserInputViewModel oldQuestion = vm.ActiveUserInput!;
+        Assert.AreEqual(1L, oldQuestion.ConnectionGeneration);
+
+        WorkerStatus replacementOwner = OwnerStatus(fingerprint, ownerGeneration, 2);
+        replacementOwner.ThreadId = thread.Id;
+        await bridge.PublishStateAsync(replacementOwner);
+        vm.SelectedThread = thread;
+
+        Assert.IsNull(vm.ActiveUserInput, "A server request from a disconnected app-server cannot be submitted on the replacement connection.");
+        Assert.IsTrue(oldQuestion.IsResolved);
+        await RunCommandAsync(oldQuestion.SubmitCommand);
+        Assert.AreEqual(0, bridge.ResolveUserInputRequests.Count);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_QuestionCardsFollowStatusThreadWithoutSelectedThreadRow()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        WorkerStatus owner = OwnerStatus("question-status-thread-owner", 1, 1);
+        owner.ThreadId = "question-status-thread";
+        await bridge.PublishStateAsync(owner);
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("status-thread-question"), owner)])!;
+
+        UserInputViewModel question = vm.ActiveUserInput
+            ?? throw new AssertFailedException("The active status thread should own the server question while its history row is loading.");
+        Assert.AreEqual("question-status-thread", question.ThreadId);
+        Assert.IsNull(vm.SelectedThread);
+
+        var answers = new Dictionary<string, UserInputAnswer>(StringComparer.Ordinal)
+        {
+            ["q1"] = new() { Kind = UserInputAnswerKind.FreeText, Text = "Ready" },
+        };
+        await (Task)typeof(ChatViewModel).GetMethod(
+            "ResolveUserInputAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(vm, [question.RequestId, answers, UserInputAction.Submit, CaptureOwnerSnapshot(vm), question.ThreadId, question])!;
+
+        Assert.AreEqual(1, bridge.ResolveUserInputRequests.Count);
+        Assert.IsTrue(vm.Items.Any(item => item.Role == "Decision" && item.Text == "Response submitted"));
+        Assert.IsNull(vm.ActiveUserInput);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ReplayedQuestionRequestRetainsConversationOrder()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        var sourceThread = new ThreadSummary { Id = "question-order-thread" };
+        vm.SelectedThread = sourceThread;
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("question-first", sourceThread.Id), vm.Status)])!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("question-second", sourceThread.Id), vm.Status)])!;
+
+        vm.SelectedThread = new ThreadSummary { Id = "question-order-other-thread" };
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("question-other", "question-order-other-thread"), vm.Status)])!;
+        vm.SelectedThread = sourceThread;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("question-first", sourceThread.Id), vm.Status)])!;
+
+        CollectionAssert.AreEqual(
+            ReplayedQuestionOrder,
+            vm.PendingInteractions.Where(card => card.UserInput is not null).Select(card => card.RequestId).ToArray());
     }
 
     [TestMethod]
@@ -3310,9 +3437,10 @@ public sealed partial class ViewModelTests
         AvailableDecisions = AcceptDeclineCancel,
     };
 
-    private static UserInputRequest MakeUserInputRequest(string requestId) => new()
+    private static UserInputRequest MakeUserInputRequest(string requestId, string? threadId = null) => new()
     {
         RequestId = requestId,
+        ThreadId = threadId ?? string.Empty,
         Questions =
         [
             new UserInputQuestion
@@ -4207,6 +4335,37 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_UserInputDefiniteNotDispatchedFailureRestoresQuestionCard()
+    {
+        Exception[] definiteFailures =
+        {
+            new StreamJsonRpc.RemoteInvocationException(
+                "Rejected before dispatch.", WorkerErrorCodes.PreDispatchRejected, errorData: null!),
+            new WorkerRpcUnavailableException(),
+        };
+        foreach (Exception failure in definiteFailures)
+        {
+            var bridge = new FakeWorkerBridge { ResolveUserInputException = failure };
+            using var vm = new ChatViewModel(bridge, autoConnect: false);
+            MethodInfo requested = typeof(ChatViewModel).GetMethod(
+                "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("req-pre-dispatch"))])!;
+            UserInputViewModel question = vm.ActiveUserInput!;
+            var answers = new Dictionary<string, UserInputAnswer>(StringComparer.Ordinal)
+            {
+                ["q1"] = new() { Kind = UserInputAnswerKind.FreeText, Text = "Yes" },
+            };
+
+            await (Task)typeof(ChatViewModel).GetMethod(
+                "ResolveUserInputAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .Invoke(vm, ["req-pre-dispatch", answers, UserInputAction.Submit, CaptureOwnerSnapshot(vm), question.ThreadId, question])!;
+
+            Assert.AreSame(question, vm.ActiveUserInput, "A definite pre-dispatch failure keeps the answer available for retry.");
+            Assert.IsFalse(question.IsResolved);
+        }
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_ApprovalRpcSuccess_AppendsTranscriptLineAfterResolve()
     {
         var bridge = new FakeWorkerBridge();
@@ -4235,19 +4394,24 @@ public sealed partial class ViewModelTests
     {
         var bridge = new FakeWorkerBridge { ResolveUserInputException = new InvalidOperationException("disconnected") };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("req-1"))])!;
+        UserInputViewModel question = vm.ActiveUserInput!;
+
         var answers = new Dictionary<string, UserInputAnswer>(StringComparer.Ordinal)
         {
             ["q1"] = new() { Kind = UserInputAnswerKind.FreeText, Text = "Yes" },
         };
-
-        MethodInfo resolve = typeof(ChatViewModel).GetMethod(
-            "ResolveUserInputAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-
-        await (Task)resolve.Invoke(vm, ["req-1", answers, UserInputAction.Submit, CaptureOwnerSnapshot(vm)])!;
+        await (Task)typeof(ChatViewModel).GetMethod(
+            "ResolveUserInputAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(vm, ["req-1", answers, UserInputAction.Submit, CaptureOwnerSnapshot(vm), question.ThreadId, question])!;
 
         Assert.IsFalse(vm.Items.Any(item => item.Role == "Decision"));
         Assert.IsTrue(vm.Items.Any(item => item.IsDeliveryUnknown));
         StringAssert.Contains(vm.RecoveryStatusText, "outcome is unknown");
+        Assert.IsNull(vm.ActiveUserInput, "An unknown resolve must not leave a resubmittable server request card.");
+        Assert.IsTrue(question.IsResolved);
     }
 
     [TestMethod]
@@ -4255,14 +4419,18 @@ public sealed partial class ViewModelTests
     {
         var bridge = new FakeWorkerBridge();
         using var vm = new ChatViewModel(bridge, autoConnect: false);
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("req-1"))])!;
+        UserInputViewModel question = vm.ActiveUserInput!;
+
         var answers = new Dictionary<string, UserInputAnswer>(StringComparer.Ordinal)
         {
             ["q1"] = new() { Kind = UserInputAnswerKind.FreeText, Text = "Yes" },
         };
-
-        MethodInfo resolve = typeof(ChatViewModel).GetMethod(
-            "ResolveUserInputAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        await (Task)resolve.Invoke(vm, ["req-1", answers, UserInputAction.Submit, CaptureOwnerSnapshot(vm)])!;
+        await (Task)typeof(ChatViewModel).GetMethod(
+            "ResolveUserInputAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(vm, ["req-1", answers, UserInputAction.Submit, CaptureOwnerSnapshot(vm), question.ThreadId, question])!;
 
         ChatItemViewModel result = vm.Items.Single(item => item.Role == "Decision");
         Assert.AreEqual("Response submitted", result.Text);
@@ -5318,7 +5486,13 @@ public sealed partial class ViewModelTests
             TurnId = turnId,
         });
 
-        Assert.AreEqual(firstPrompt.RequestId, vm.ActiveUserInput?.RequestId, "A replayed completion after reconnect must not synthesize another prompt.");
+        // A reconnect can clear the selected thread while the history list is rebuilding. The
+        // conversation-owned prompt remains pending and reappears when that thread is selected.
+        vm.SelectedThread = thread;
+        await WaitForAsync(() => vm.ActiveUserInput?.RequestId == firstPrompt.RequestId);
+
+        Assert.AreEqual(firstPrompt.RequestId, vm.ActiveUserInput?.RequestId,
+            "A replayed completion after reconnect must not replace the source conversation's prompt.");
         Assert.AreEqual(1, vm.PendingInteractions.Count(card => card.UserInput is not null));
     }
 
@@ -8861,7 +9035,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_NewThreadSelectionRemovesPlanOfferAndPreservesOtherQuestions()
+    public async Task ChatViewModel_NewThreadSelectionScopesQuestionsAndRestoresSourceCards()
     {
         var bridge = new FakeWorkerBridge
         {
@@ -8872,23 +9046,33 @@ public sealed partial class ViewModelTests
 
         MethodInfo requested = typeof(ChatViewModel).GetMethod(
             "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("unrelated-question"), vm.Status)])!;
-        UserInputViewModel unrelatedQuestion = vm.PendingInteractions
-            .Single(card => card.UserInput?.RequestId == "unrelated-question").UserInput!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("source-question", "thread-1"), vm.Status)])!;
+        UserInputViewModel sourceQuestion = vm.PendingInteractions
+            .Single(card => card.UserInput?.RequestId is "source-question" or "review-source-question").UserInput!;
+        UserInputViewModel planOffer = vm.PendingInteractions.Single(card => card.UserInput?.IsSynthetic == true).UserInput!;
+        ThreadSummary sourceThread = vm.SelectedThread!;
 
-        Assert.IsTrue(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true));
         await RunCommandAsync(vm.NewThreadCommand);
 
         Assert.AreEqual("thread-new", vm.SelectedThread?.Id);
-        Assert.IsFalse(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true),
-            "A plan implementation offer belongs to the source conversation and should not survive creating a new conversation.");
-        Assert.AreSame(unrelatedQuestion, vm.ActiveUserInput);
-        Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, unrelatedQuestion)),
-            "Selecting another conversation must preserve independent server questions.");
+        Assert.IsNull(vm.ActiveUserInput);
+        Assert.AreEqual(0, vm.PendingInteractions.Count(card => card.UserInput is not null),
+            "Questions from another conversation must not remain visible in the new thread.");
+
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("new-thread-question", "thread-new"), vm.Status)])!;
+        UserInputViewModel newThreadQuestion = vm.ActiveUserInput!;
+        Assert.AreEqual("new-thread-question", newThreadQuestion.RequestId);
+
+        vm.SelectedThread = sourceThread;
+
+        Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, planOffer)));
+        Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, sourceQuestion)));
+        Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, newThreadQuestion)));
+        Assert.AreSame(planOffer, vm.ActiveUserInput, "Returning to the source conversation restores its pending Plan offer.");
     }
 
     [TestMethod]
-    public async Task ChatViewModel_NewReviewThreadSelectionRemovesPlanOfferAndPreservesOtherQuestions()
+    public async Task ChatViewModel_NewReviewThreadSelectionScopesQuestionsAndRestoresSourceCards()
     {
         var bridge = new FakeWorkerBridge
         {
@@ -8904,71 +9088,53 @@ public sealed partial class ViewModelTests
 
         MethodInfo requested = typeof(ChatViewModel).GetMethod(
             "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("unrelated-review-question"), vm.Status)])!;
-        UserInputViewModel unrelatedQuestion = vm.PendingInteractions
-            .Single(card => card.UserInput?.RequestId == "unrelated-review-question").UserInput!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("review-source-question", "thread-1"), vm.Status)])!;
+        UserInputViewModel sourceQuestion = vm.PendingInteractions
+            .Single(card => card.UserInput?.RequestId is "source-question" or "review-source-question").UserInput!;
+        UserInputViewModel planOffer = vm.PendingInteractions.Single(card => card.UserInput?.IsSynthetic == true).UserInput!;
+        ThreadSummary sourceThread = vm.SelectedThread!;
 
         vm.ComposerText = "/review --new-thread";
         await InvokeComposerSendAsync(vm);
         await WaitForAsync(() => vm.SelectedThread?.Id == "thread-review");
 
-        Assert.IsFalse(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true),
-            "Adopting the review conversation should remove the source conversation's plan offer.");
-        Assert.AreSame(unrelatedQuestion, vm.ActiveUserInput);
-        Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, unrelatedQuestion)),
-            "Adopting a review conversation must preserve independent server questions.");
+        Assert.IsNull(vm.ActiveUserInput);
+        Assert.AreEqual(0, vm.PendingInteractions.Count(card => card.UserInput is not null));
+
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("review-thread-question", "thread-review"), vm.Status)])!;
+        UserInputViewModel reviewQuestion = vm.ActiveUserInput!;
+        vm.SelectedThread = sourceThread;
+
+        Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, planOffer)),
+            "A new source turn expires its old Plan offer.");
+        Assert.IsTrue(planOffer.IsResolved);
+        Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, sourceQuestion)));
+        Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, reviewQuestion)));
     }
 
     [TestMethod]
-    public async Task ChatViewModel_StalePlanOfferCannotSubmitAfterSwitchingAwayAndBack()
-    {
-        var bridge = new FakeWorkerBridge();
-        using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
-        await CompletePlanTurnAsync(vm, "- Step");
-        UserInputViewModel staleOffer = vm.ActiveUserInput!;
-        ThreadSummary originalThread = vm.SelectedThread!;
-
-        vm.SelectedThread = new ThreadSummary { Id = "thread-other" };
-        Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, staleOffer)),
-            "Changing conversations clears the plan offer immediately.");
-        vm.SelectedThread = originalThread;
-
-        staleOffer.Questions[0].Options[0].IsSelected = true;
-        await RunCommandAsync(staleOffer.SubmitCommand);
-
-        Assert.AreEqual(1, bridge.StartTurnCallCount, "A retained card from a previous selection must never start a turn.");
-        Assert.AreEqual("plan the change", bridge.LastStartTurnRequest?.Text);
-        Assert.IsTrue(vm.PlanModeEnabled, "Submitting a stale card must not change the newly selected thread's Plan mode.");
-        Assert.IsFalse(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true));
-    }
-
-    [TestMethod]
-    public async Task ChatViewModel_PlanSubmitRejectsSelectionRoundTripDuringResolution()
+    public async Task ChatViewModel_PlanOfferIsHiddenAndRestoredWithItsConversation()
     {
         var bridge = new FakeWorkerBridge();
         using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
         await CompletePlanTurnAsync(vm, "- Step");
         UserInputViewModel offer = vm.ActiveUserInput!;
-        ThreadSummary original = vm.SelectedThread!;
-        bool switched = false;
-        vm.PendingInteractions.CollectionChanged += (_, args) =>
-        {
-            if (!switched && args.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Remove)
-            {
-                switched = true;
-                vm.SelectedThread = new ThreadSummary { Id = "thread-other" };
-                vm.SelectedThread = original;
-            }
-        };
+        ThreadSummary sourceThread = vm.SelectedThread!;
 
+        vm.SelectedThread = new ThreadSummary { Id = "thread-other" };
+        Assert.IsNull(vm.ActiveUserInput);
+        Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, offer)));
         offer.Questions[0].Options[0].IsSelected = true;
         await RunCommandAsync(offer.SubmitCommand);
+        Assert.AreEqual(1, bridge.StartTurnCallCount, "A hidden question cannot resolve while another conversation is selected.");
+        Assert.IsFalse(offer.IsResolved);
 
-        Assert.IsTrue(switched);
-        Assert.AreEqual(1, bridge.StartTurnCallCount);
-        Assert.IsTrue(vm.PlanModeEnabled);
+        vm.SelectedThread = sourceThread;
+        Assert.AreSame(offer, vm.ActiveUserInput);
+        Assert.IsFalse(offer.IsResolved);
+        Assert.AreEqual(1, bridge.StartTurnCallCount,
+            "Switching back restores the pending offer without sending it automatically.");
     }
-
     [TestMethod]
     public async Task ChatViewModel_PlanImplementationAndStructuredQuestionKeepCurrentTurnInterruptible()
     {
@@ -9033,13 +9199,14 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task ChatViewModel_SyntheticQuestionAnswerStartsAnInterruptibleFollowUpTurn()
     {
-        var bridge = new FakeWorkerBridge();
+        var bridge = new FakeWorkerBridge { ExperimentalApi = true };
         int turnNumber = 0;
         bridge.StartTurnHandler = (_, _) => Task.FromResult($"synthetic-turn-{Interlocked.Increment(ref turnNumber)}");
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: ExperimentalSettingsStore());
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "thread-synthetic" });
         vm.SelectedThread = new ThreadSummary { Id = "thread-synthetic" };
         await RunCommandAsync(vm.JoinThreadCommand);
+        vm.PlanModeEnabled = true;
         await SendMessageAsync(vm, "start implementation", clearComposer: false);
         await bridge.PublishStateAsync(new WorkerStatus
         {
@@ -9081,6 +9248,8 @@ public sealed partial class ViewModelTests
         question.Questions[0].Options[0].IsSelected = true;
         await RunCommandAsync(question.SubmitCommand);
         Assert.AreEqual(2, bridge.StartTurnCallCount);
+        Assert.IsTrue(vm.PlanModeEnabled, "Answering a prose choice must preserve the source thread mode.");
+        Assert.AreEqual("plan", bridge.LastStartTurnRequest?.CollaborationMode?.Mode);
         await bridge.PublishStateAsync(new WorkerStatus
         {
             State = WorkerConnectionState.Busy,
@@ -9089,6 +9258,141 @@ public sealed partial class ViewModelTests
         });
 
         Assert.IsTrue(vm.InterruptCommand.CanExecute, "The answer starts a new locally acknowledged turn that can be interrupted.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_SyntheticQuestionAnswerSteersItsActiveConversationTurn()
+    {
+        var bridge = new FakeWorkerBridge { ExperimentalApi = true };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: ExperimentalSettingsStore());
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "thread-synthetic-active" });
+        vm.SelectedThread = new ThreadSummary { Id = "thread-synthetic-active" };
+        await RunCommandAsync(vm.JoinThreadCommand);
+        vm.PlanModeEnabled = true;
+        await SendMessageAsync(vm, "start implementation", clearComposer: false);
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Busy,
+            ThreadId = "thread-synthetic-active",
+            TurnId = "synthetic-active-turn",
+        });
+        const string prompt = "Do you want me to continue?\n1. Yes\n2. No";
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.AgentMessageDelta,
+            ThreadId = "thread-synthetic-active",
+            TurnId = "synthetic-active-turn",
+            ItemId = "agent-active-question",
+            IsAgentMessage = true,
+            Text = prompt,
+        });
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ThreadId = "thread-synthetic-active",
+            TurnId = "synthetic-active-turn",
+            ItemId = "agent-active-question",
+            IsAgentMessage = true,
+            AgentMessageDisplayDecision = new AgentMessageDisplayDecision { Mode = AgentMessageDisplayMode.Show },
+            Text = prompt,
+        });
+        // The app-server can report turn completion before its Ready status update arrives.
+        // The card should still follow the current conversation turn semantics during that window.
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnCompleted,
+            ThreadId = "thread-synthetic-active",
+            TurnId = "synthetic-active-turn",
+        });
+
+        UserInputViewModel question = vm.ActiveUserInput
+            ?? throw new AssertFailedException("The active turn's prose choice should produce a question card.");
+        question.Questions[0].Options[0].IsSelected = true;
+        bridge.SteerTurnException = new StreamJsonRpc.RemoteInvocationException(
+            "The message was rejected before dispatch.", WorkerErrorCodes.PreDispatchRejected, errorData: null!);
+        await RunCommandAsync(question.SubmitCommand);
+        Assert.AreSame(question, vm.ActiveUserInput, "A definite steer rejection restores the conversation's question card.");
+        Assert.IsFalse(question.IsResolved);
+
+        bridge.SteerTurnException = null;
+        await RunCommandAsync(question.SubmitCommand);
+
+        Assert.AreEqual(1, bridge.StartTurnCallCount, "Answering a prose question during a turn should not start a second turn.");
+        Assert.IsNotNull(bridge.LastSteerTurnRequest);
+        Assert.AreEqual("synthetic-active-turn", bridge.LastSteerTurnRequest!.ExpectedTurnId);
+        Assert.IsTrue(vm.PlanModeEnabled, "Steering a prose answer preserves the thread's Plan mode.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ThreadlessSyntheticQuestionRebindsAfterThreadCreation()
+    {
+        const string createdThreadId = "threadless-question-answer";
+        var bridge = new FakeWorkerBridge
+        {
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = createdThreadId }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        int startAttempt = 0;
+        bridge.StartTurnHandler = (_, _) =>
+        {
+            if (Interlocked.Increment(ref startAttempt) == 1)
+            {
+                vm.SelectedThread = new ThreadSummary { Id = "unrelated-thread" };
+                return Task.FromException<string>(new StreamJsonRpc.RemoteInvocationException(
+                    "The new turn was rejected before dispatch.", WorkerErrorCodes.PreDispatchRejected, errorData: null!));
+            }
+
+            return Task.FromResult("threadless-followup-turn");
+        };
+        UserInputViewModel? question = null;
+        object owner = CaptureOwnerSnapshot(vm);
+        var request = new UserInputRequest
+        {
+            RequestId = "threadless-prose-question",
+            IsBlocking = true,
+            Questions =
+            [
+                new UserInputQuestion
+                {
+                    Id = "choice",
+                    Header = "Continue?",
+                    Options = [new UserInputOption { OptionId = "yes", Label = "Yes" }],
+                },
+            ],
+        };
+        MethodInfo resolve = typeof(ChatViewModel).GetMethod(
+            "ResolveSyntheticUserInputAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        question = new UserInputViewModel(
+            request,
+            (requestId, answers, action) => (Task)resolve.Invoke(vm,
+                [request, requestId, answers, action, owner, question])!,
+            new SafeMarkdownService(),
+            string.Empty)
+        {
+            IsSynthetic = true,
+        };
+        typeof(ChatViewModel).GetMethod("EnqueueUserInput", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(vm, [owner, question]);
+        question.Questions[0].Options[0].IsSelected = true;
+
+        await RunCommandAsync(question.SubmitCommand);
+
+        Assert.AreEqual("unrelated-thread", vm.SelectedThread?.Id);
+        Assert.IsNull(vm.ActiveUserInput, "The threadless card must not move to the unrelated conversation selected during dispatch.");
+        Assert.AreEqual(createdThreadId, question.ThreadId);
+        Assert.IsFalse(question.IsResolved);
+
+        vm.SelectedThread = vm.Threads.Single(thread => thread.Id == createdThreadId);
+        Assert.AreSame(question, vm.ActiveUserInput,
+            "A definite failure after creating the answer's thread keeps the card available on that new thread.");
+        await RunCommandAsync(vm.JoinThreadCommand);
+        await RunCommandAsync(question.SubmitCommand);
+
+        Assert.AreEqual(2, bridge.StartTurnCallCount);
+        Assert.AreEqual(createdThreadId, bridge.LastStartTurnRequest?.ThreadId);
+        Assert.AreEqual("yes", bridge.LastStartTurnRequest?.Text);
+        Assert.IsNull(vm.ActiveUserInput);
     }
 
     [TestMethod]
@@ -9168,16 +9472,44 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_ImplementationOfferExpiresWhenTheConversationChanges()
+    public async Task ChatViewModel_ImplementationOfferIsRemovedWhenStartOutcomeIsUnknown()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = await CreatePlanThreadAsync(bridge);
+        await CompletePlanTurnAsync(vm, "- Step");
+        UserInputViewModel offer = vm.ActiveUserInput!;
+        bridge.StartTurnException = new OperationCanceledException("The connection was cancelled after dispatch began.");
+        offer.Questions[0].Options[0].IsSelected = true;
+
+        await RunCommandAsync(offer.SubmitCommand);
+
+        Assert.IsNull(vm.ActiveUserInput, "An uncertain implementation request cannot be submitted twice.");
+        Assert.IsTrue(offer.IsResolved);
+        Assert.IsTrue(vm.Items.Any(item => item.IsDeliveryUnknown));
+        Assert.IsTrue(vm.HasPermissionRecoveryHold);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ImplementationOfferIsConversationScopedAndExpiresOnNextSourceTurn()
     {
         var bridge = new FakeWorkerBridge();
         using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
         await CompletePlanTurnAsync(vm, "- Step");
-        Assert.IsNotNull(vm.ActiveUserInput);
+        UserInputViewModel offer = vm.ActiveUserInput!;
 
         vm.SelectedThread = new ThreadSummary { Id = "thread-2" };
-
         Assert.IsNull(vm.ActiveUserInput);
+        vm.SelectedThread = new ThreadSummary { Id = "thread-1" };
+        Assert.AreSame(offer, vm.ActiveUserInput, "Changing the selected conversation only hides the offer.");
+
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnStarted,
+            ThreadId = "thread-1",
+            TurnId = "next-source-turn",
+        });
+
+        Assert.IsNull(vm.ActiveUserInput, "A new turn in the offer's source conversation expires it.");
     }
 
     [TestMethod]
@@ -10651,7 +10983,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_StartTurnPreDispatchRejectionAndCancellationAreNotMarkedUnknown()
+    public async Task ChatViewModel_StartTurnPreDispatchRejectionIsDefiniteButCancellationIsUnknown()
     {
         var bridge = new FakeWorkerBridge
         {
@@ -10668,10 +11000,11 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(vm.Items.Any(static item => item.IsDeliveryUnknown));
         Assert.IsFalse(vm.Items.Any(static item => item.Role == "You"));
 
-        bridge.StartTurnException = new OperationCanceledException("The operation was cancelled before dispatch.");
-        await SendMessageAsync(vm, "cancelled before dispatch", clearComposer: true);
-        Assert.IsFalse(vm.Items.Any(static item => item.IsDeliveryUnknown));
-        Assert.IsFalse(vm.Items.Any(static item => item.Role == "You"));
+        bridge.StartTurnException = new OperationCanceledException("The operation was cancelled after dispatch began.");
+        await SendMessageAsync(vm, "cancelled after dispatch", clearComposer: true);
+        Assert.IsTrue(vm.Items.Any(static item => item.IsDeliveryUnknown), "A post-dispatch cancellation has an unknown delivery outcome.");
+        Assert.IsTrue(vm.Items.Any(static item => item.Role == "You"));
+        Assert.IsTrue(vm.HasPermissionRecoveryHold);
     }
 
     [TestMethod]
@@ -13309,6 +13642,8 @@ public sealed partial class ViewModelTests
 
         public SteerTurnRequest? LastSteerTurnRequest { get; private set; }
 
+        public Exception? SteerTurnException { get; set; }
+
         public int ReviewCallCount { get; private set; }
 
         public int RateLimitCallCount { get; private set; }
@@ -13490,6 +13825,8 @@ public sealed partial class ViewModelTests
         public Exception? ResolveApprovalException { get; set; }
 
         public Exception? ResolveUserInputException { get; set; }
+
+        public List<ResolveUserInputRequest> ResolveUserInputRequests { get; } = [];
 
         public Exception? StartTurnException { get; set; }
 
@@ -14002,7 +14339,9 @@ public sealed partial class ViewModelTests
         public Task<string> SteerTurnAsync(SteerTurnRequest request, CancellationToken cancellationToken)
         {
             LastSteerTurnRequest = request;
-            return Task.FromResult(request.ExpectedTurnId);
+            return SteerTurnException is null
+                ? Task.FromResult(request.ExpectedTurnId)
+                : Task.FromException<string>(SteerTurnException);
         }
 
         public InterruptTurnRequest? LastInterruptTurnRequest { get; private set; }
@@ -14133,7 +14472,10 @@ public sealed partial class ViewModelTests
             => ResolveApprovalException is not null ? Task.FromException(ResolveApprovalException) : Task.CompletedTask;
 
         public Task ResolveUserInputAsync(ResolveUserInputRequest request, CancellationToken cancellationToken)
-            => ResolveUserInputException is not null ? Task.FromException(ResolveUserInputException) : Task.CompletedTask;
+        {
+            ResolveUserInputRequests.Add(request);
+            return ResolveUserInputException is not null ? Task.FromException(ResolveUserInputException) : Task.CompletedTask;
+        }
 
         public Task ResolvePermissionSelectionAsync(ResolvePermissionSelectionRequest request, CancellationToken cancellationToken)
             => Task.CompletedTask;
