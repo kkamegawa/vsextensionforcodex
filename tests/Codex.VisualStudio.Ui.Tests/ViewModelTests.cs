@@ -2204,6 +2204,13 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(elicitationB.IsResolved,
             "An MCP resolution for one conversation cannot remove a same-id card from another.");
 
+        await (Task)permissionResolved.Invoke(vm, [Notification("shared-request-id", vm.Status)])!;
+        await (Task)elicitationResolved.Invoke(vm, [Notification("shared-request-id", vm.Status)])!;
+        Assert.IsFalse(permissionB.IsResolved,
+            "A threadless delayed permission echo cannot remove the only remaining same-id card after another thread answered locally.");
+        Assert.IsFalse(elicitationB.IsResolved,
+            "A threadless delayed MCP echo cannot remove the only remaining same-id card after another thread answered locally.");
+
         vm.SelectedThread = threadA;
         Assert.IsTrue(cardsA.Where(card => card.Permission is null && card.Elicitation is null)
             .SequenceEqual(vm.PendingInteractions));
@@ -2245,7 +2252,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_UnassignedQuestionCardsRemainActionableAfterConversationSelection()
+    public async Task ChatViewModel_QuestionCardsWithoutContextAreAdoptedThenScopedToConversation()
     {
         var bridge = new FakeWorkerBridge();
         using var vm = new ChatViewModel(bridge, autoConnect: false);
@@ -2289,16 +2296,39 @@ public sealed partial class ViewModelTests
         InteractionCardViewModel mcpCard = vm.PendingInteractions.Single(card => card.Elicitation is not null);
         InteractionCardViewModel noticeCard = vm.PendingInteractions.Single(card => card.CanDismiss);
 
-        var createdThread = new ThreadSummary { Id = "created-after-unassigned-interactions" };
+        var createdThread = new ThreadSummary { Id = "conversation-adopting-threadless-interactions" };
         vm.Threads.Add(createdThread);
+        vm.SelectedThread = createdThread;
+        Assert.AreEqual(5, vm.PendingInteractions.Count,
+            "Requests received before a conversation exists are adopted by the first selected conversation.");
+        Assert.AreEqual(createdThread.Id, questionCard.UserInput?.ThreadId);
+
+        var otherThread = new ThreadSummary { Id = "other-threadless-interactions" };
+        vm.Threads.Add(otherThread);
+        vm.SelectedThread = otherThread;
+        Assert.AreEqual(0, vm.PendingInteractions.Count,
+            "Adopted requests are hidden after switching away from their owning conversation.");
+        questionCard.UserInput!.Questions[0].Options[0].IsSelected = true;
+        await RunCommandAsync(approvalCard.Approval!.AcceptCommand);
+        await RunCommandAsync(questionCard.UserInput.SubmitCommand);
+        await RunCommandAsync(permissionCard.Permission!.SubmitCommand);
+        await RunCommandAsync(mcpCard.Elicitation!.DeclineCommand);
+        await RunCommandAsync(noticeCard.DismissCommand);
+        Assert.AreEqual(0, bridge.ResolveApprovalRequests.Count,
+            "An adopted approval cannot submit while its conversation is hidden.");
+        Assert.AreEqual(0, bridge.ResolveUserInputRequests.Count,
+            "An adopted question cannot submit while its conversation is hidden.");
+        Assert.AreEqual(0, bridge.ResolvePermissionSelectionRequests.Count,
+            "An adopted permission cannot submit while its conversation is hidden.");
+        Assert.AreEqual(0, bridge.ResolveMcpElicitationRequests.Count,
+            "An adopted MCP request cannot submit while its conversation is hidden.");
         vm.SelectedThread = createdThread;
 
         CollectionAssert.AreEquivalent(
             new[] { approvalCard, questionCard, permissionCard, mcpCard, noticeCard },
             vm.PendingInteractions.ToArray(),
-            "Requests without a source thread remain visible after the user selects a conversation.");
+            "Adopted requests remain available in their owning conversation.");
 
-        questionCard.UserInput!.Questions[0].Options[0].IsSelected = true;
         await RunCommandAsync(approvalCard.Approval!.AcceptCommand);
         await RunCommandAsync(questionCard.UserInput.SubmitCommand);
         await RunCommandAsync(permissionCard.Permission!.SubmitCommand);
@@ -2310,6 +2340,117 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(1, bridge.ResolvePermissionSelectionRequests.Count);
         Assert.AreEqual(1, bridge.ResolveMcpElicitationRequests.Count);
         Assert.AreEqual(0, vm.PendingInteractions.Count);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ThreadAwareResolutionRemovesCardsAdoptedFromUnassignedQueue()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "adopted-resolution-owner"));
+        MethodInfo approvalRequested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo approvalResolved = typeof(ChatViewModel).GetMethod(
+            "OnApprovalResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo userInputRequested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo userInputResolved = typeof(ChatViewModel).GetMethod(
+            "OnUserInputResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo permissionRequested = typeof(ChatViewModel).GetMethod(
+            "OnPermissionRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo permissionResolved = typeof(ChatViewModel).GetMethod(
+            "OnPermissionResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo elicitationRequested = typeof(ChatViewModel).GetMethod(
+            "OnMcpElicitationRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo elicitationResolved = typeof(ChatViewModel).GetMethod(
+            "OnMcpElicitationResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        await (Task)approvalRequested.Invoke(vm, [Notification(MakeApprovalRequest("adopted-approval"), vm.Status)])!;
+        await (Task)userInputRequested.Invoke(vm, [Notification(
+            MakeUserInputRequest("adopted-question", null), vm.Status)])!;
+        await (Task)permissionRequested.Invoke(vm, [Notification(new PermissionRequest
+        {
+            RequestId = "adopted-permission",
+            RequestedPermissions = [new PermissionGrantOption { PermissionId = "read", Label = "Read" }],
+        }, vm.Status)])!;
+        await (Task)elicitationRequested.Invoke(vm, [Notification(new McpElicitationRequest
+        {
+            RequestId = "adopted-mcp",
+            ServerName = "forms",
+            Kind = McpElicitationKind.Form,
+            Message = "Provide values",
+            Fields = [new McpElicitationField { Name = "value", Title = "Value", Type = McpElicitationFieldType.Text }],
+        }, vm.Status)])!;
+
+        var adoptedThread = new ThreadSummary { Id = "adopted-conversation" };
+        vm.Threads.Add(adoptedThread);
+        vm.SelectedThread = adoptedThread;
+        ApprovalViewModel approval = vm.PendingInteractions.Single(card => card.RequestId == "adopted-approval").Approval!;
+        UserInputViewModel question = vm.PendingInteractions.Single(card => card.RequestId == "adopted-question").UserInput!;
+        PermissionSelectionViewModel permission = vm.PendingInteractions.Single(card => card.RequestId == "adopted-permission").Permission!;
+        McpElicitationViewModel elicitation = vm.PendingInteractions.Single(card => card.RequestId == "adopted-mcp").Elicitation!;
+
+        var approvalResolution = Notification("adopted-approval", vm.Status);
+        approvalResolution.ThreadId = "reported-source-thread";
+        await (Task)approvalResolved.Invoke(vm, [approvalResolution])!;
+        var questionResolution = Notification("adopted-question", vm.Status);
+        questionResolution.ThreadId = "reported-source-thread";
+        await (Task)userInputResolved.Invoke(vm, [questionResolution])!;
+        var permissionResolution = Notification("adopted-permission", vm.Status);
+        permissionResolution.ThreadId = "reported-source-thread";
+        await (Task)permissionResolved.Invoke(vm, [permissionResolution])!;
+        var elicitationResolution = Notification("adopted-mcp", vm.Status);
+        elicitationResolution.ThreadId = "reported-source-thread";
+        await (Task)elicitationResolved.Invoke(vm, [elicitationResolution])!;
+
+        Assert.IsTrue(approval.IsResolved);
+        Assert.IsTrue(question.IsResolved);
+        Assert.IsTrue(permission.IsResolved);
+        Assert.IsTrue(elicitation.IsResolved);
+        Assert.AreEqual(0, vm.PendingInteractions.Count);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_AdoptedQuestionKeepsResultWhenResolutionEchoArrivesBeforeRpcCompletion()
+    {
+        var response = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+#pragma warning disable VSTHRD003 // The test controls the response task to exercise a delayed completion race.
+            ResolveUserInputHandler = (_, _) =>
+            {
+                requestStarted.SetResult();
+                return response.Task;
+            },
+#pragma warning restore VSTHRD003
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "adopted-question-race-owner"));
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo resolved = typeof(ChatViewModel).GetMethod(
+            "OnUserInputResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(
+            MakeUserInputRequest("adopted-question-race", null), vm.Status)])!;
+        UserInputViewModel question = vm.ActiveUserInput!;
+        question.Questions[0].Options[0].IsSelected = true;
+
+        Task submission = RunCommandAsync(question.SubmitCommand);
+        await requestStarted.Task;
+        var thread = new ThreadSummary { Id = "adopted-question-race-thread" };
+        vm.Threads.Add(thread);
+        vm.SelectedThread = thread;
+
+        var resolution = Notification("adopted-question-race", vm.Status);
+        resolution.ThreadId = "reported-source-thread";
+        await (Task)resolved.Invoke(vm, [resolution])!;
+        Assert.IsTrue(question.IsResolved);
+
+        response.SetResult();
+        await submission;
+        Assert.IsTrue(vm.Items.Any(item => item.Role == "Decision" && item.Text == "Response submitted"),
+            "The answer result is shown in the adopted conversation even when the resolved echo arrives before RPC completion.");
     }
 
     [TestMethod]
@@ -2383,6 +2524,9 @@ public sealed partial class ViewModelTests
         await RunCommandAsync(cardB.Approval.AcceptCommand);
         Assert.IsTrue(cardB.Approval.IsResolved);
         Assert.IsFalse(cardC.Approval!.IsResolved);
+        await (Task)approvalResolved.Invoke(vm, [Notification("shared-approval", vm.Status)])!;
+        Assert.IsFalse(cardC.Approval.IsResolved,
+            "A threadless delayed approval echo cannot remove the only remaining same-id card after another thread answered locally.");
         var lateResolvedB = Notification("shared-approval", vm.Status);
         lateResolvedB.ThreadId = threadB.Id;
         await (Task)approvalResolved.Invoke(vm, [lateResolvedB])!;
@@ -2425,6 +2569,9 @@ public sealed partial class ViewModelTests
         await RunCommandAsync(questionB.SubmitCommand);
         Assert.IsTrue(questionB.IsResolved);
         Assert.IsFalse(questionC.IsResolved);
+        await (Task)userInputResolved.Invoke(vm, [Notification("shared-question", vm.Status)])!;
+        Assert.IsFalse(questionC.IsResolved,
+            "A threadless delayed question echo cannot remove the only remaining same-id card after another thread answered locally.");
         var lateQuestionResolvedB = Notification("shared-question", vm.Status);
         lateQuestionResolvedB.ThreadId = threadB.Id;
         await (Task)userInputResolved.Invoke(vm, [lateQuestionResolvedB])!;
@@ -2435,6 +2582,222 @@ public sealed partial class ViewModelTests
         await RunCommandAsync(questionC.SubmitCommand);
         Assert.IsTrue(questionC.IsResolved);
         Assert.AreEqual(2, bridge.ResolveUserInputRequests.Count);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ThreadlessResolvedEchoCannotRemoveRequestArrivingAfterPriorResolution()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        MethodInfo approvalRequested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo approvalResolved = typeof(ChatViewModel).GetMethod(
+            "OnApprovalResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo userInputRequested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo userInputResolved = typeof(ChatViewModel).GetMethod(
+            "OnUserInputResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var threadA = new ThreadSummary { Id = "late-echo-thread-a" };
+        var threadB = new ThreadSummary { Id = "late-echo-thread-b" };
+
+        vm.SelectedThread = threadA;
+        ApprovalRequest firstApproval = MakeApprovalRequest("late-echo-approval");
+        firstApproval.ThreadId = threadA.Id;
+        await (Task)approvalRequested.Invoke(vm, [Notification(firstApproval, vm.Status)])!;
+        ApprovalViewModel resolvedApproval = vm.ActiveApproval!;
+        await RunCommandAsync(resolvedApproval.AcceptCommand);
+        Assert.IsTrue(resolvedApproval.IsResolved);
+
+        vm.SelectedThread = threadB;
+        ApprovalRequest laterApproval = MakeApprovalRequest("late-echo-approval");
+        laterApproval.ThreadId = threadB.Id;
+        await (Task)approvalRequested.Invoke(vm, [Notification(laterApproval, vm.Status)])!;
+        ApprovalViewModel pendingApproval = vm.ActiveApproval!;
+        await (Task)approvalResolved.Invoke(vm, [Notification("late-echo-approval", vm.Status)])!;
+        Assert.IsFalse(pendingApproval.IsResolved,
+            "A late threadless resolution for a prior request cannot remove a same-id request that arrived afterward.");
+
+        vm.SelectedThread = threadA;
+        await (Task)userInputRequested.Invoke(vm, [Notification(
+            MakeUserInputRequest("late-echo-question", threadA.Id), vm.Status)])!;
+        UserInputViewModel resolvedQuestion = vm.ActiveUserInput!;
+        resolvedQuestion.Questions[0].Options[0].IsSelected = true;
+        await RunCommandAsync(resolvedQuestion.SubmitCommand);
+        Assert.IsTrue(resolvedQuestion.IsResolved);
+
+        vm.SelectedThread = threadB;
+        await (Task)userInputRequested.Invoke(vm, [Notification(
+            MakeUserInputRequest("late-echo-question", threadB.Id), vm.Status)])!;
+        UserInputViewModel pendingQuestion = vm.ActiveUserInput!;
+        await (Task)userInputResolved.Invoke(vm, [Notification("late-echo-question", vm.Status)])!;
+        Assert.IsFalse(pendingQuestion.IsResolved,
+            "A late threadless question resolution cannot remove a same-id question that arrived afterward.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ThreadAwareResolutionCanResolveUniqueUnassignedQuestionCard()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "unassigned-thread-aware-owner"));
+        MethodInfo approvalRequested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo approvalResolved = typeof(ChatViewModel).GetMethod(
+            "OnApprovalResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo userInputRequested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo userInputResolved = typeof(ChatViewModel).GetMethod(
+            "OnUserInputResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        await (Task)approvalRequested.Invoke(vm, [Notification(MakeApprovalRequest("unassigned-resolved-approval"), vm.Status)])!;
+        ApprovalViewModel approval = vm.ActiveApproval!;
+        var approvalResolution = Notification("unassigned-resolved-approval", vm.Status);
+        approvalResolution.ThreadId = "source-thread";
+        await (Task)approvalResolved.Invoke(vm, [approvalResolution])!;
+        Assert.IsTrue(approval.IsResolved,
+            "A unique unassigned approval can be matched when the resolution carries its source thread.");
+
+        await (Task)userInputRequested.Invoke(vm, [Notification(
+            MakeUserInputRequest("unassigned-resolved-question", null), vm.Status)])!;
+        UserInputViewModel question = vm.ActiveUserInput!;
+        var questionResolution = Notification("unassigned-resolved-question", vm.Status);
+        questionResolution.ThreadId = "source-thread";
+        await (Task)userInputResolved.Invoke(vm, [questionResolution])!;
+        Assert.IsTrue(question.IsResolved,
+            "A unique unassigned question can be matched when the resolution carries its source thread.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ThreadAwareLateEchoCannotFallbackToUnassignedSameIdCard()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "thread-aware-late-echo-owner"));
+        MethodInfo approvalRequested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo approvalResolved = typeof(ChatViewModel).GetMethod(
+            "OnApprovalResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo userInputRequested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo userInputResolved = typeof(ChatViewModel).GetMethod(
+            "OnUserInputResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var sourceThread = new ThreadSummary { Id = "thread-aware-source" };
+
+        vm.SelectedThread = sourceThread;
+        ApprovalRequest sourceApproval = MakeApprovalRequest("shared-unassigned-approval");
+        sourceApproval.ThreadId = sourceThread.Id;
+        await (Task)approvalRequested.Invoke(vm, [Notification(sourceApproval, vm.Status)])!;
+        ApprovalViewModel resolvedApproval = vm.ActiveApproval!;
+        await RunCommandAsync(resolvedApproval.AcceptCommand);
+
+        vm.SelectedThread = null;
+        await (Task)approvalRequested.Invoke(vm, [Notification(
+            MakeApprovalRequest("shared-unassigned-approval"), vm.Status)])!;
+        ApprovalViewModel unassignedApproval = vm.PendingInteractions.Single(card => card.Approval is not null).Approval!;
+        var approvalEcho = Notification("shared-unassigned-approval", vm.Status);
+        approvalEcho.ThreadId = sourceThread.Id;
+        await (Task)approvalResolved.Invoke(vm, [approvalEcho])!;
+        Assert.IsFalse(unassignedApproval.IsResolved,
+            "A thread-aware echo for an earlier thread-scoped card cannot fall back to a later unassigned same-id card.");
+
+        vm.SelectedThread = sourceThread;
+        await (Task)userInputRequested.Invoke(vm, [Notification(
+            MakeUserInputRequest("shared-unassigned-question", sourceThread.Id), vm.Status)])!;
+        UserInputViewModel resolvedQuestion = vm.ActiveUserInput!;
+        resolvedQuestion.Questions[0].Options[0].IsSelected = true;
+        await RunCommandAsync(resolvedQuestion.SubmitCommand);
+
+        vm.SelectedThread = null;
+        await (Task)userInputRequested.Invoke(vm, [Notification(
+            MakeUserInputRequest("shared-unassigned-question", null), vm.Status)])!;
+        UserInputViewModel unassignedQuestion = vm.ActiveUserInput!;
+        var questionEcho = Notification("shared-unassigned-question", vm.Status);
+        questionEcho.ThreadId = sourceThread.Id;
+        await (Task)userInputResolved.Invoke(vm, [questionEcho])!;
+        Assert.IsFalse(unassignedQuestion.IsResolved,
+            "A thread-aware echo for an earlier thread-scoped question cannot fall back to a later unassigned same-id card.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_UnassignedAndSameThreadTombstonesBlockThreadAwareIdReuse()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "thread-aware-tombstone-owner"));
+        MethodInfo approvalRequested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo approvalResolved = typeof(ChatViewModel).GetMethod(
+            "OnApprovalResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo userInputRequested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo userInputResolved = typeof(ChatViewModel).GetMethod(
+            "OnUserInputResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var thread = new ThreadSummary { Id = "thread-aware-tombstone-thread" };
+        vm.SelectedThread = thread;
+
+        vm.SelectedThread = null;
+        await (Task)approvalRequested.Invoke(vm, [Notification(MakeApprovalRequest("unassigned-approval-reuse"), vm.Status)])!;
+        await RunCommandAsync(vm.ActiveApproval!.AcceptCommand);
+        ApprovalRequest assignedApproval = MakeApprovalRequest("unassigned-approval-reuse");
+        assignedApproval.ThreadId = thread.Id;
+        vm.SelectedThread = thread;
+        await (Task)approvalRequested.Invoke(vm, [Notification(assignedApproval, vm.Status)])!;
+        ApprovalViewModel assignedApprovalCard = vm.ActiveApproval!;
+        var assignedApprovalEcho = Notification("unassigned-approval-reuse", vm.Status);
+        assignedApprovalEcho.ThreadId = thread.Id;
+        await (Task)approvalResolved.Invoke(vm, [assignedApprovalEcho])!;
+        Assert.IsFalse(assignedApprovalCard.IsResolved,
+            "A tombstone without source-thread information blocks a thread-aware echo from resolving a reused id.");
+
+        ApprovalRequest firstSameThreadApproval = MakeApprovalRequest("same-thread-approval-reuse");
+        firstSameThreadApproval.ThreadId = thread.Id;
+        await (Task)approvalRequested.Invoke(vm, [Notification(firstSameThreadApproval, vm.Status)])!;
+        ApprovalViewModel firstSameThreadApprovalCard = vm.PendingInteractions
+            .Single(card => card.RequestId == "same-thread-approval-reuse").Approval!;
+        await RunCommandAsync(firstSameThreadApprovalCard.AcceptCommand);
+        ApprovalRequest laterSameThreadApproval = MakeApprovalRequest("same-thread-approval-reuse");
+        laterSameThreadApproval.ThreadId = thread.Id;
+        await (Task)approvalRequested.Invoke(vm, [Notification(laterSameThreadApproval, vm.Status)])!;
+        ApprovalViewModel laterSameThreadApprovalCard = vm.PendingInteractions
+            .Single(card => card.RequestId == "same-thread-approval-reuse").Approval!;
+        var sameThreadApprovalEcho = Notification("same-thread-approval-reuse", vm.Status);
+        sameThreadApprovalEcho.ThreadId = thread.Id;
+        await (Task)approvalResolved.Invoke(vm, [sameThreadApprovalEcho])!;
+        Assert.IsFalse(laterSameThreadApprovalCard.IsResolved,
+            "A same-thread tombstone blocks a stale thread-aware echo from resolving a reused id.");
+
+        vm.SelectedThread = null;
+        await (Task)userInputRequested.Invoke(vm, [Notification(
+            MakeUserInputRequest("unassigned-question-reuse", null), vm.Status)])!;
+        UserInputViewModel unassignedQuestion = vm.ActiveUserInput!;
+        unassignedQuestion.Questions[0].Options[0].IsSelected = true;
+        await RunCommandAsync(unassignedQuestion.SubmitCommand);
+        vm.SelectedThread = thread;
+        await (Task)userInputRequested.Invoke(vm, [Notification(
+            MakeUserInputRequest("unassigned-question-reuse", thread.Id), vm.Status)])!;
+        UserInputViewModel assignedQuestion = vm.PendingInteractions
+            .Single(card => card.RequestId == "unassigned-question-reuse").UserInput!;
+        var assignedQuestionEcho = Notification("unassigned-question-reuse", vm.Status);
+        assignedQuestionEcho.ThreadId = thread.Id;
+        await (Task)userInputResolved.Invoke(vm, [assignedQuestionEcho])!;
+        Assert.IsFalse(assignedQuestion.IsResolved,
+            "A threadless question tombstone blocks a thread-aware echo from resolving a reused id.");
+
+        await (Task)userInputRequested.Invoke(vm, [Notification(
+            MakeUserInputRequest("same-thread-question-reuse", thread.Id), vm.Status)])!;
+        UserInputViewModel firstSameThreadCard = vm.PendingInteractions
+            .Single(card => card.RequestId == "same-thread-question-reuse").UserInput!;
+        firstSameThreadCard.Questions[0].Options[0].IsSelected = true;
+        await RunCommandAsync(firstSameThreadCard.SubmitCommand);
+        await (Task)userInputRequested.Invoke(vm, [Notification(
+            MakeUserInputRequest("same-thread-question-reuse", thread.Id), vm.Status)])!;
+        UserInputViewModel laterSameThreadQuestion = vm.PendingInteractions
+            .Single(card => card.RequestId == "same-thread-question-reuse").UserInput!;
+        var sameThreadQuestionEcho = Notification("same-thread-question-reuse", vm.Status);
+        sameThreadQuestionEcho.ThreadId = thread.Id;
+        await (Task)userInputResolved.Invoke(vm, [sameThreadQuestionEcho])!;
+        Assert.IsFalse(laterSameThreadQuestion.IsResolved,
+            "A same-thread question tombstone blocks a stale echo from resolving a reused id.");
     }
 
     [TestMethod]
@@ -2479,8 +2842,9 @@ public sealed partial class ViewModelTests
             "A repeated threadless request id keeps its original conversation instead of creating a duplicate in the selected conversation.");
 
         await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("selected-threadless-idle", null), vm.Status)])!;
-        Assert.AreEqual(threadB.Id, vm.ActiveUserInput!.ThreadId,
-            "A new idle threadless request follows the selected conversation instead of a stale Ready status thread.");
+        Assert.AreEqual("selected-threadless-idle", vm.ActiveUserInput?.RequestId,
+            "A new idle threadless request belongs to the selected conversation rather than a stale Ready status thread.");
+        Assert.AreEqual(threadB.Id, vm.ActiveUserInput?.ThreadId);
         vm.SelectedThread = threadA;
         Assert.AreEqual("active-threadless", vm.ActiveUserInput!.RequestId,
             "Replaying a threadless request id in another selected conversation keeps the original conversation card.");
@@ -9850,6 +10214,11 @@ public sealed partial class ViewModelTests
         WorkerStatus reconnected = ReadyOwnerStatus(1, "synthetic-reconnect-owner");
         reconnected.Target!.Generation = 2;
         await bridge.PublishStateAsync(reconnected);
+        vm.SelectedThread = new ThreadSummary { Id = "different-after-reconnect" };
+        Assert.IsNull(vm.ActiveUserInput,
+            "The reconnect-retained synthetic card stays hidden while a different conversation is selected.");
+        Assert.AreEqual(0, vm.PendingInteractions.Count);
+
         vm.SelectedThread = thread;
         Assert.AreSame(question, vm.ActiveUserInput,
             "A synthetic question remains with its conversation after reconnect and is restored when that conversation is selected.");
