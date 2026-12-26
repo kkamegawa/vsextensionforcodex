@@ -2353,7 +2353,19 @@ public sealed class WorkerRpcServiceTests
         var session = new CodexSessionService(new ApprovalPolicyEngine(new PathAccessPolicy()), new SecretRedactor());
         await using var worker = new WorkerRpcService(new SecretRedactor(), new FakeProcessHost(connection), session);
 
+        var notifiedOwner = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.AccountStatusChanged += (account, _) =>
+        {
+            if (account.State == AccountState.SignedIn)
+            {
+                notifiedOwner.TrySetResult(account.RecoveryOwnerIdentity);
+            }
+
+            return Task.CompletedTask;
+        };
+
         await worker.ConnectAsync(Options(), CancellationToken.None);
+        string? expectedOwner = await notifiedOwner.Task.WaitAsync(TimeSpan.FromSeconds(5));
         AccountStatus signedIn = await worker.GetAccountStatusAsync(CancellationToken.None);
         await noticeReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         AccountStatus unavailable = await session.GetAccountStatusAsync(CancellationToken.None);
@@ -2376,6 +2388,10 @@ public sealed class WorkerRpcServiceTests
         AccountStatus afterNotice = await worker.GetAccountStatusAsync(CancellationToken.None);
         Assert.AreEqual(AccountState.SignedIn, signedIn.State);
         Assert.AreEqual(AccountState.Unavailable, unavailable.State);
+        Assert.IsFalse(string.IsNullOrWhiteSpace(expectedOwner));
+        Assert.AreEqual(expectedOwner, signedIn.RecoveryOwnerIdentity, "The RPC snapshot must retain the notified permission owner.");
+        Assert.IsNull(unavailableRpc.RecoveryOwnerIdentity, "An unavailable snapshot must not reuse the previous owner.");
+        Assert.IsNull(afterNotice.RecoveryOwnerIdentity);
         Assert.IsNull(unavailable.SecuritySetupNotice);
         Assert.AreEqual(AccountState.Unavailable, unavailableRpc.State);
         Assert.IsNull(unavailableRpc.SecuritySetupNotice);

@@ -1230,7 +1230,12 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     public Task<WorkerStatus> GetStatusAsync(CancellationToken cancellationToken) => Task.FromResult(CloneStatus());
 
     public Task<AccountStatus> GetAccountStatusAsync(CancellationToken cancellationToken)
-        => Task.FromResult(CloneAccountStatus());
+    {
+        lock (targetGate)
+        {
+            return Task.FromResult(CloneAccountStatus(accountStatus));
+        }
+    }
 
     public Task<StartAccountLoginResult> StartAccountLoginAsync(
         StartAccountLoginRequest request,
@@ -3168,15 +3173,16 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    private AccountStatus CloneAccountStatus() => new()
+    private static AccountStatus CloneAccountStatus(AccountStatus snapshot) => new()
     {
-        State = accountStatus.State,
-        SnapshotRevision = accountStatus.SnapshotRevision,
-        PlanType = accountStatus.PlanType,
-        Message = accountStatus.Message,
-        WorkspaceId = accountStatus.WorkspaceId,
-        WorkspaceName = accountStatus.WorkspaceName,
-        SecuritySetupNotice = accountStatus.SecuritySetupNotice is { } notice
+        State = snapshot.State,
+        SnapshotRevision = snapshot.SnapshotRevision,
+        PlanType = snapshot.PlanType,
+        Message = snapshot.Message,
+        WorkspaceId = snapshot.WorkspaceId,
+        WorkspaceName = snapshot.WorkspaceName,
+        RecoveryOwnerIdentity = snapshot.RecoveryOwnerIdentity,
+        SecuritySetupNotice = snapshot.SecuritySetupNotice is { } notice
             ? new AccountSecuritySetupNotice
             {
                 AccountId = notice.AccountId,

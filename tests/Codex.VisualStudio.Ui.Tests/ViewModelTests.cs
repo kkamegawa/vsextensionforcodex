@@ -3566,6 +3566,7 @@ public sealed partial class ViewModelTests
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "thread-multi-question" });
         vm.SelectedThread = new ThreadSummary { Id = "thread-multi-question" };
         await RunCommandAsync(vm.JoinThreadCommand);
+        await AwaitApprovalOperationsAsync(vm);
 
         await bridge.PublishConversationEventAsync(new ConversationEvent
         {
@@ -3784,14 +3785,17 @@ public sealed partial class ViewModelTests
     {
         const string threadId = "thread-goal-confirmation";
         var bridge = new FakeWorkerBridge { CurrentThreadGoal = ActiveGoal(threadId) };
-        var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings { ApprovalModeId = "ask" }));
         var thread = new ThreadSummary { Id = threadId };
         viewModel.Threads.Add(thread);
         WorkerStatus ready = OwnerStatus("goal-confirmation-owner", 1, 1);
         ready.ThreadId = threadId;
         await bridge.PublishStateAsync(ready);
+        bridge.AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "goal-test-owner" };
+        await bridge.PublishAccountAsync(bridge.AccountStatusResult);
         viewModel.SelectedThread = thread;
         await RunCommandAsync(viewModel.JoinThreadCommand);
+        await AwaitApprovalOperationsAsync(viewModel);
         await bridge.PublishThreadGoalChangedAsync(new ThreadGoalEvent
         {
             ThreadId = threadId,
@@ -7258,20 +7262,24 @@ public sealed partial class ViewModelTests
     public async Task ChatViewModel_SendMessage_UsesAgentPresetForAgentMode()
     {
         var bridge = new FakeWorkerBridge();
-        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings { ApprovalModeId = "ask" }))
         {
             SelectedThread = new ThreadSummary { Id = "thread-1" },
             SelectedModel = "gpt-5-codex",
             SelectedMode = "Agent",
         };
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await AwaitApprovalOperationsAsync(vm);
 
         await SendMessageAsync(vm, "hello", clearComposer: false);
 
         Assert.IsNotNull(bridge.LastStartTurnRequest);
-        Assert.AreEqual("gpt-5-codex", bridge.LastStartTurnRequest!.Model);
-        Assert.IsNull(bridge.LastStartTurnRequest.ApprovalPolicy);
-        Assert.IsNull(bridge.LastStartTurnRequest.SandboxMode);
+        Assert.AreEqual("thread-1", bridge.LastStartTurnRequest!.ThreadId);
+        Assert.AreEqual("gpt-5-codex", bridge.LastStartTurnRequest.Model);
+        Assert.AreEqual("on-request", bridge.LastStartTurnRequest.ApprovalPolicy);
+        Assert.AreEqual("user", bridge.LastStartTurnRequest.ApprovalsReviewer);
+        Assert.AreEqual("workspaceWrite", bridge.LastStartTurnRequest.SandboxMode);
     }
 
     [TestMethod]
@@ -7340,7 +7348,7 @@ public sealed partial class ViewModelTests
         await WaitForAsync(() => !vm.HasApprovalModeConfirmation);
 
         Assert.AreEqual("full", vm.SelectedApprovalModeId);
-        Assert.AreEqual("full", store.Settings.ApprovalModeId);
+        Assert.AreEqual("custom", store.Settings.ApprovalModeId, "A threadless selection must not change the global default.");
     }
 
     [TestMethod]
@@ -7368,15 +7376,18 @@ public sealed partial class ViewModelTests
                     new PermissionProfileInfo { Id = "blocked", Allowed = false },
                 ],
             },
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "thread-custom" }),
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: store)
         {
             SelectedThread = new ThreadSummary { Id = "thread-1" },
         };
-        Assert.AreEqual("permission:workspace-safe", vm.SelectedApprovalModeId);
+        await AwaitApprovalOperationsAsync(vm);
+        Assert.AreEqual(string.Empty, vm.SelectedApprovalModeId, "A selected thread cannot restore before account verification.");
         Assert.AreEqual("Loading", vm.ApprovalModes.Single(mode => mode.Id == "permission:workspace-safe").Source);
-        await vm.PopulatePermissionProfilesAsync();
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await vm.PopulatePermissionProfilesAsync();
+        await AwaitApprovalOperationsAsync(vm);
 
         await SendMessageAsync(vm, "hello", clearComposer: false);
 
@@ -7390,9 +7401,12 @@ public sealed partial class ViewModelTests
         vm.SelectedApprovalModeId = "custom";
         Assert.IsTrue(vm.HasApprovalModeConfirmation);
         Assert.AreEqual("permission:workspace-safe", store.Settings.ApprovalModeId);
-        vm.ConfirmApprovalModeCommand.Execute(null);
-        await WaitForAsync(() => vm.SelectedApprovalModeId == "custom");
-        Assert.AreEqual("custom", store.Settings.ApprovalModeId);
+        await RunCommandAsync(vm.ConfirmApprovalModeCommand);
+        await AwaitApprovalOperationsAsync(vm);
+        Assert.AreEqual("custom", vm.SelectedApprovalModeId);
+        Assert.AreEqual("thread-custom", vm.SelectedThread?.Id);
+        Assert.AreEqual("permission:workspace-safe", store.Settings.ApprovalModeId,
+            "Changing one thread must not change the global default.");
     }
 
     [TestMethod]
@@ -7418,6 +7432,7 @@ public sealed partial class ViewModelTests
             },
         };
         using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         await vm.PopulatePermissionProfilesAsync();
 
         MethodInfo executePermissions = typeof(ChatViewModel).GetMethod(
@@ -7789,7 +7804,7 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task ChatViewModel_QueuedPlanForOtherThreadDoesNotChangeSelectedThreadMode()
+    public async Task ChatViewModel_QueuedPlanWaitsForItsSelectedThread()
     {
         const string threadA = "thread-plan-queue";
         const string threadB = "thread-current";
@@ -7801,18 +7816,18 @@ public sealed partial class ViewModelTests
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = threadB });
         await RunCommandAsync(vm.JoinThreadCommand);
 
-        // A queued invocation keeps its original target even if the user changes selection
-        // before the queue reaches it.
+        // A queued invocation must wait for its own thread to be selected and joined.
         bool started = await InvokeExecutePlanAsync(vm, threadA, "plan the queued change");
-
-        Assert.IsTrue(started);
-        Assert.AreEqual(threadA, bridge.LastStartTurnRequest!.ThreadId);
-        Assert.AreEqual("plan", bridge.LastStartTurnRequest.CollaborationMode!.Mode);
+        Assert.IsFalse(started);
+        Assert.IsNull(bridge.LastStartTurnRequest);
         Assert.IsFalse(vm.PlanModeEnabled, "The selected thread B composer must not inherit thread A's queued Plan mode.");
 
         vm.SelectedThread = new ThreadSummary { Id = threadA };
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = threadA });
         await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsTrue(await InvokeExecutePlanAsync(vm, threadA, "plan the queued change"));
+        Assert.AreEqual(threadA, bridge.LastStartTurnRequest!.ThreadId);
+        Assert.AreEqual("plan", bridge.LastStartTurnRequest.CollaborationMode!.Mode);
         await SendMessageAsync(vm, "continue A", clearComposer: false);
         Assert.AreEqual("plan", bridge.LastStartTurnRequest!.CollaborationMode!.Mode);
 
@@ -8051,8 +8066,14 @@ public sealed partial class ViewModelTests
         await SendMessageAsync(vm, "fails", clearComposer: false);
         Assert.IsTrue(vm.Items.Any(static item => item.IsDeliveryUnknown));
         Assert.AreEqual("Fast", bridge.LastStartTurnRequest!.ServiceTier);
+        Assert.IsTrue(vm.HasPermissionRecoveryHold, "An unknown start requires explicit review.");
+        int attempts = bridge.StartTurnCallCount;
+        await SendMessageAsync(vm, "blocked until review", clearComposer: false);
+        Assert.AreEqual(attempts, bridge.StartTurnCallCount);
+        await RunCommandAsync(vm.DiscardPermissionRecoveryCommand);
         bridge.StartTurnException = null;
         await SendMessageAsync(vm, "fast succeeds", clearComposer: false);
+        Assert.AreEqual(attempts + 1, bridge.StartTurnCallCount);
         Assert.AreEqual("Fast", bridge.LastStartTurnRequest!.ServiceTier);
         vm.ComposerText = "/status";
         await InvokeComposerSendAsync(vm);
@@ -8837,6 +8858,115 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("default", bridge.LastStartTurnRequest!.CollaborationMode!.Mode);
         Assert.IsFalse(vm.PlanModeEnabled);
         Assert.IsNull(vm.ActiveUserInput);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_NewThreadSelectionRemovesPlanOfferAndPreservesOtherQuestions()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary { Id = "thread-new" }),
+        };
+        using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
+        await CompletePlanTurnAsync(vm, "- Step");
+
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("unrelated-question"), vm.Status)])!;
+        UserInputViewModel unrelatedQuestion = vm.PendingInteractions
+            .Single(card => card.UserInput?.RequestId == "unrelated-question").UserInput!;
+
+        Assert.IsTrue(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true));
+        await RunCommandAsync(vm.NewThreadCommand);
+
+        Assert.AreEqual("thread-new", vm.SelectedThread?.Id);
+        Assert.IsFalse(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true),
+            "A plan implementation offer belongs to the source conversation and should not survive creating a new conversation.");
+        Assert.AreSame(unrelatedQuestion, vm.ActiveUserInput);
+        Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, unrelatedQuestion)),
+            "Selecting another conversation must preserve independent server questions.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_NewReviewThreadSelectionRemovesPlanOfferAndPreservesOtherQuestions()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            StartReviewHandler = (_, _) => Task.FromResult(new StartReviewResult
+            {
+                ReviewThreadId = "thread-review",
+                TurnId = "turn-review",
+                CreatedThread = new ThreadSummary { Id = "thread-review" },
+            }),
+        };
+        using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
+        await CompletePlanTurnAsync(vm, "- Step");
+
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("unrelated-review-question"), vm.Status)])!;
+        UserInputViewModel unrelatedQuestion = vm.PendingInteractions
+            .Single(card => card.UserInput?.RequestId == "unrelated-review-question").UserInput!;
+
+        vm.ComposerText = "/review --new-thread";
+        await InvokeComposerSendAsync(vm);
+        await WaitForAsync(() => vm.SelectedThread?.Id == "thread-review");
+
+        Assert.IsFalse(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true),
+            "Adopting the review conversation should remove the source conversation's plan offer.");
+        Assert.AreSame(unrelatedQuestion, vm.ActiveUserInput);
+        Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, unrelatedQuestion)),
+            "Adopting a review conversation must preserve independent server questions.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_StalePlanOfferCannotSubmitAfterSwitchingAwayAndBack()
+    {
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
+        await CompletePlanTurnAsync(vm, "- Step");
+        UserInputViewModel staleOffer = vm.ActiveUserInput!;
+        ThreadSummary originalThread = vm.SelectedThread!;
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-other" };
+        Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, staleOffer)),
+            "Changing conversations clears the plan offer immediately.");
+        vm.SelectedThread = originalThread;
+
+        staleOffer.Questions[0].Options[0].IsSelected = true;
+        await RunCommandAsync(staleOffer.SubmitCommand);
+
+        Assert.AreEqual(1, bridge.StartTurnCallCount, "A retained card from a previous selection must never start a turn.");
+        Assert.AreEqual("plan the change", bridge.LastStartTurnRequest?.Text);
+        Assert.IsTrue(vm.PlanModeEnabled, "Submitting a stale card must not change the newly selected thread's Plan mode.");
+        Assert.IsFalse(vm.PendingInteractions.Any(card => card.UserInput?.IsSynthetic == true));
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_PlanSubmitRejectsSelectionRoundTripDuringResolution()
+    {
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = await CreatePlanThreadAsync(bridge);
+        await CompletePlanTurnAsync(vm, "- Step");
+        UserInputViewModel offer = vm.ActiveUserInput!;
+        ThreadSummary original = vm.SelectedThread!;
+        bool switched = false;
+        vm.PendingInteractions.CollectionChanged += (_, args) =>
+        {
+            if (!switched && args.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Remove)
+            {
+                switched = true;
+                vm.SelectedThread = new ThreadSummary { Id = "thread-other" };
+                vm.SelectedThread = original;
+            }
+        };
+
+        offer.Questions[0].Options[0].IsSelected = true;
+        await RunCommandAsync(offer.SubmitCommand);
+
+        Assert.IsTrue(switched);
+        Assert.AreEqual(1, bridge.StartTurnCallCount);
+        Assert.IsTrue(vm.PlanModeEnabled);
     }
 
     [TestMethod]
@@ -10500,6 +10630,8 @@ public sealed partial class ViewModelTests
             Assert.IsTrue(unknown.IsDeliveryUnknown);
             StringAssert.Contains(unknown.DeliveryStatusText, "not retried");
 
+            Assert.IsTrue(vm.HasPermissionRecoveryHold, "An uncertain start must be reviewed before another send.");
+            await RunCommandAsync(vm.DiscardPermissionRecoveryCommand);
             bridge.StartTurnException = new StreamJsonRpc.RemoteInvocationException(
                 "The app-server returned an error while starting the turn.",
                 WorkerErrorCodes.UpstreamOperationFailed,
@@ -10955,6 +11087,7 @@ public sealed partial class ViewModelTests
 
     private static async Task<bool> InvokeExecutePlanAsync(ChatViewModel viewModel, string? threadId, string prompt)
     {
+        await PrepareLegacyThreadApprovalAsync(viewModel);
         MethodInfo method = typeof(ChatViewModel).GetMethod("ExecutePlanAsync", BindingFlags.NonPublic | BindingFlags.Instance)
             ?? throw new InvalidOperationException("Could not find ExecutePlanAsync.");
         FieldInfo fence = typeof(ChatViewModel).GetField("goalStopFenceVersion", BindingFlags.NonPublic | BindingFlags.Instance)
@@ -10963,14 +11096,45 @@ public sealed partial class ViewModelTests
         return await execution.ConfigureAwait(false);
     }
 
+    private static async Task PrepareLegacyThreadApprovalAsync(ChatViewModel viewModel)
+    {
+        if (GetPrivateField<IWorkerBridge>(viewModel, "bridge") is not FakeWorkerBridge { UseLegacyApprovalFixture: true } bridge
+            || viewModel.Status.State is not (WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval))
+        {
+            return;
+        }
+
+        if (!bridge.HasPublishedAccount)
+        {
+            var account = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "legacy-test-owner" };
+            bridge.AccountStatusResult = account;
+            await bridge.PublishAccountAsync(account);
+        }
+
+        await AwaitApprovalOperationsAsync(viewModel);
+        // Older tests exercise unrelated behavior. Choose a safe explicit preset for an existing
+        // thread instead of assuming that an inherited Custom selection is safe to dispatch.
+        if (viewModel.SelectedThread is not null && viewModel.SelectedApprovalModeId == "custom"
+            && viewModel.IsApprovalModeEnabled)
+        {
+            viewModel.SelectedApprovalModeId = "ask";
+            await AwaitApprovalOperationsAsync(viewModel);
+        }
+    }
+
     private static async Task EnsureExplicitJoinAsync(ChatViewModel viewModel)
     {
+        await PrepareLegacyThreadApprovalAsync(viewModel);
         if (viewModel.SelectedThread is not null
             && !viewModel.IsThreadJoined
             && viewModel.Status.State == WorkerConnectionState.Ready
             && viewModel.JoinThreadCommand.CanExecute)
         {
             await RunCommandAsync(viewModel.JoinThreadCommand);
+            if (GetPrivateField<IWorkerBridge>(viewModel, "bridge") is FakeWorkerBridge { UseLegacyApprovalFixture: true })
+            {
+                await AwaitApprovalOperationsAsync(viewModel);
+            }
         }
     }
 
@@ -11536,10 +11700,12 @@ public sealed partial class ViewModelTests
     public async Task ChatViewModel_InterruptOwnership_IsClearedAtConnectionBoundary(WorkerConnectionState boundaryState)
     {
         var bridge = new FakeWorkerBridge();
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings { ApprovalModeId = "ask" }));
         WorkerStatus ready = OwnerStatus("interrupt-boundary-owner", 3, 7);
         ready.ThreadId = "thread-interrupt-boundary";
         await bridge.PublishStateAsync(ready);
+        bridge.AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "interrupt-test-owner" };
+        await bridge.PublishAccountAsync(bridge.AccountStatusResult);
         vm.SelectedThread = new ThreadSummary { Id = "thread-interrupt-boundary" };
         await RunCommandAsync(vm.JoinThreadCommand);
         bridge.StartTurnHandler = (_, _) => Task.FromResult("boundary-local-turn");
@@ -11656,6 +11822,8 @@ public sealed partial class ViewModelTests
         bridge.StartTurnHandler = (_, _) => throw new InvalidOperationException("The start response was lost after dispatch.");
         await SendMessageAsync(vm, "start with a lost response", clearComposer: false);
 
+        Assert.IsTrue(vm.HasPermissionRecoveryHold);
+        await RunCommandAsync(vm.DiscardPermissionRecoveryCommand);
         bridge.StartTurnHandler = (_, _) => Task.FromResult("acknowledged-turn");
         await SendMessageAsync(vm, "start again", clearComposer: false);
         await bridge.PublishConversationEventAsync(new ConversationEvent
@@ -11702,10 +11870,12 @@ public sealed partial class ViewModelTests
     public async Task ChatViewModel_InterruptOwnership_DoesNotCrossThreadOrOwnerChanges()
     {
         var bridge = new FakeWorkerBridge();
-        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings { ApprovalModeId = "ask" }));
         WorkerStatus ownerAReady = OwnerStatus("interrupt-owner-a", 1, 1);
         ownerAReady.ThreadId = "thread-owner-a";
         await bridge.PublishStateAsync(ownerAReady);
+        bridge.AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "interrupt-test-owner" };
+        await bridge.PublishAccountAsync(bridge.AccountStatusResult);
         vm.SelectedThread = new ThreadSummary { Id = "thread-owner-a" };
         await RunCommandAsync(vm.JoinThreadCommand);
         bridge.StartTurnHandler = (_, _) => Task.FromResult("owner-a-turn");
@@ -12367,12 +12537,17 @@ public sealed partial class ViewModelTests
 
     private static async Task<ChatViewModel> CreateJoinedGoalViewModelAsync(FakeWorkerBridge bridge, string threadId, string? turnId = null)
     {
-        var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        bridge.UseLegacyApprovalFixture = false;
+        bridge.AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "goal-test-owner" };
+        var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings { ApprovalModeId = "ask" }));
         var thread = new ThreadSummary { Id = threadId };
         vm.Threads.Add(thread);
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = threadId });
+        await bridge.PublishAccountAsync(bridge.AccountStatusResult);
         vm.SelectedThread = thread;
         await RunCommandAsync(vm.JoinThreadCommand);
+        await AwaitApprovalOperationsAsync(vm);
         if (turnId is not null)
         {
             await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Busy, ThreadId = threadId, TurnId = turnId });
@@ -12896,7 +13071,10 @@ public sealed partial class ViewModelTests
 
         public ExtensionSettings Settings { get; private set; }
 
-        public ExtensionSettings Load() => Settings;
+        public ExtensionSettings Load()
+            => System.Text.Json.JsonSerializer.Deserialize<ExtensionSettings>(
+                System.Text.Json.JsonSerializer.Serialize(Settings))
+                ?? throw new InvalidOperationException("Could not clone test settings.");
 
         public void Save(ExtensionSettings settings) => Settings = settings;
     }
@@ -13090,6 +13268,7 @@ public sealed partial class ViewModelTests
         public event Func<WorkerNotification<ApprovalAuditRecord>, Task>? ApprovalAuditReceived { add { } remove { } }
 
         private WorkerStatus currentStatus = new();
+        private bool hasPublishedConnectedState;
 
         public ListModelsResult ModelListResult { get; set; } = new();
 
@@ -13112,6 +13291,7 @@ public sealed partial class ViewModelTests
         public SetDefaultModelProviderRequest? LastSetDefaultModelProviderRequest => Volatile.Read(ref lastSetDefaultModelProviderRequest);
 
         public ListPermissionProfilesResult PermissionProfilesResult { get; set; } = new();
+        public Func<ListPermissionProfilesRequest, CancellationToken, Task<ListPermissionProfilesResult>>? PermissionProfilesHandler { get; set; }
 
         public int ModelListCallCount => Volatile.Read(ref modelListCallCount);
 
@@ -13133,7 +13313,18 @@ public sealed partial class ViewModelTests
 
         public int RateLimitCallCount { get; private set; }
 
-        public AccountStatus AccountStatusResult { get; set; } = new() { State = AccountState.SignedIn };
+        private AccountStatus accountStatusResult = new() { State = AccountState.SignedIn };
+        private bool hasConfiguredAccountStatus;
+
+        public AccountStatus AccountStatusResult
+        {
+            get => accountStatusResult;
+            set
+            {
+                accountStatusResult = value;
+                hasConfiguredAccountStatus = true;
+            }
+        }
 
         public Func<CancellationToken, Task<AccountStatus>>? GetAccountStatusHandler { get; set; }
 
@@ -13305,20 +13496,73 @@ public sealed partial class ViewModelTests
         // Stamps published statuses as a connection that negotiated experimentalApi.
         public bool ExperimentalApi { get; set; }
 
-        public Task PublishStateAsync(WorkerStatus status)
+        public async Task PublishStateAsync(WorkerStatus status)
         {
+            bool stampExperimentalTarget = ExperimentalApi && status.Target is null;
             if (ExperimentalApi)
             {
                 status.Target ??= new ConnectionTargetSnapshot();
                 status.Target.ExperimentalApi = true;
             }
 
+            bool prepareLegacyApproval = UseLegacyApprovalFixture
+                && !hasPublishedConnectedState
+                && currentStatus.Target is null
+                && status.State == WorkerConnectionState.Ready
+                && (status.Target is null || stampExperimentalTarget)
+                && !HasPublishedAccount && !hasConfiguredAccountStatus
+                && GetAccountStatusHandler is null && StateChanged is not null;
+            ChatViewModel? legacyViewModel = null;
+            if (prepareLegacyApproval)
+            {
+                // Legacy tests unrelated to approval selection use a safe preset and a verified
+                // test account. Explicit account and approval fixtures retain their own behavior.
+                Delegate[] subscribers = StateChanged!.GetInvocationList();
+                legacyViewModel = subscribers is [{ Target: ChatViewModel viewModel }]
+                    ? viewModel
+                    : throw new InvalidOperationException("Expected exactly one ChatViewModel state subscriber.");
+                ExtensionSettings settings = GetPrivateField<ExtensionSettings>(legacyViewModel, "settings")
+                    ?? throw new InvalidOperationException("Expected view model settings.");
+                if (settings.ApprovalModeId == "custom")
+                {
+                    settings.ApprovalModeId = "ask";
+                }
+                accountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "legacy-test-owner" };
+            }
+
+            ThreadSummary? selectedBeforeReady = legacyViewModel?.SelectedThread;
+            hasPublishedConnectedState |= status.State is WorkerConnectionState.Ready
+                or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval;
             currentStatus = status;
-            return StateChanged?.Invoke(Notification(status, status)) ?? Task.CompletedTask;
+            await (StateChanged?.Invoke(Notification(status, status)) ?? Task.CompletedTask);
+            if (legacyViewModel is not null)
+            {
+                await PublishAccountAsync(accountStatusResult, status);
+                // The first owner notification clears the old selection. Legacy tests that
+                // selected before connecting model the same row being selected after Ready.
+                if (selectedBeforeReady is not null && legacyViewModel.SelectedThread is null)
+                {
+                    if (string.Equals(selectedBeforeReady.Id, status.ThreadId, StringComparison.Ordinal))
+                    {
+                        selectedBeforeReady.EffectiveReasoningEffort = status.EffectiveReasoningEffort;
+                        selectedBeforeReady.EffectiveServiceTier = status.EffectiveServiceTier;
+                    }
+                    legacyViewModel.SelectedThread = selectedBeforeReady;
+                }
+                await AwaitApprovalOperationsAsync(legacyViewModel);
+            }
         }
+        // Legacy tests unrelated to permissions may use the initial targetless Ready
+        // shortcut. Approval, account and ownership tests opt out or configure their own account.
+        public bool UseLegacyApprovalFixture { get; set; } = true;
+
+        public bool HasPublishedAccount { get; private set; }
 
         public Task PublishAccountAsync(AccountStatus status, WorkerStatus? owner = null)
-            => AccountChanged?.Invoke(Notification(status, owner ?? currentStatus)) ?? Task.CompletedTask;
+        {
+            HasPublishedAccount = true;
+            return AccountChanged?.Invoke(Notification(status, owner ?? currentStatus)) ?? Task.CompletedTask;
+        }
 
         public Task PublishRateLimitsAsync(RateLimitsResult result)
             => RateLimitsChanged?.Invoke(Notification(result, currentStatus)) ?? Task.CompletedTask;
@@ -13696,7 +13940,7 @@ public sealed partial class ViewModelTests
         }
 
         public Task<ListPermissionProfilesResult> ListPermissionProfilesAsync(ListPermissionProfilesRequest request, CancellationToken cancellationToken)
-            => Task.FromResult(PermissionProfilesResult);
+            => PermissionProfilesHandler?.Invoke(request, cancellationToken) ?? Task.FromResult(PermissionProfilesResult);
 
         public Task<ThreadSummary> StartThreadAsync(StartThreadRequest request, CancellationToken cancellationToken)
         {

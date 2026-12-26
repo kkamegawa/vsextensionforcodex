@@ -1736,9 +1736,13 @@ public sealed partial class ChatViewModel
             historyManagementStatusText = MutationStatusMessage(result, mutation);
             OnPropertyChanged(nameof(ThreadManagementStatusText));
             OnPropertyChanged(nameof(HasThreadManagementStatus));
-            if (result.Succeeded && mutation == "delete" && SelectedThread?.Id == threadId)
+            if (result.Succeeded && mutation == "delete")
             {
-                SelectedThread = null;
+                RemoveThreadApprovalSelection(threadId);
+                if (SelectedThread?.Id == threadId)
+                {
+                    SelectedThread = null;
+                }
             }
 
             refresh = true;
