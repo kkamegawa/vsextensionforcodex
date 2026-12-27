@@ -573,7 +573,7 @@ internal sealed class SlashCommandCoordinator
 
             if (invocation.IsCoalescibleSetting)
             {
-                int existingIndex = queue.FindIndex(item => item.Definition.Id == invocation.Definition.Id);
+                int existingIndex = queue.FindIndex(item => item.IsCoalescibleSetting && item.Definition.Id == invocation.Definition.Id);
                 if (existingIndex >= 0)
                 {
                     queue[existingIndex] = invocation;
@@ -624,6 +624,33 @@ internal sealed class SlashCommandCoordinator
         }
     }
 
+    // A command removed for dispatch can be held again if permissions changed meanwhile.
+    public bool TryRestoreFront(string? threadId, SlashCommandInvocation invocation)
+    {
+        string key = GetQueueKey(threadId);
+        lock (gate)
+        {
+            if (!queues.TryGetValue(key, out List<SlashCommandInvocation>? queue))
+            {
+                queue = [];
+                queues[key] = queue;
+            }
+
+            if (invocation.IsCoalescibleSetting && queue.Any(item => item.IsCoalescibleSetting && item.Definition.Id == invocation.Definition.Id))
+            {
+                return true;
+            }
+
+            if (queue.Count >= MaximumQueuedCommands)
+            {
+                return false;
+            }
+
+            queue.Insert(0, invocation);
+            return true;
+        }
+    }
+
     public int GetQueueCount(string? threadId)
     {
         string key = GetQueueKey(threadId);
@@ -668,6 +695,60 @@ internal sealed class SlashCommandCoordinator
             }
 
             return new ReadOnlyCollection<SlashCommandInvocation>(canceled);
+        }
+    }
+
+    // Move queued commands into a recovery snapshot without executing them.
+    public IReadOnlyDictionary<string, SlashCommandInvocation[]> TakeForRecovery()
+    {
+        lock (gate)
+        {
+            var snapshot = queues.ToDictionary(pair => pair.Key, pair => pair.Value.ToArray(), StringComparer.Ordinal);
+            queues.Clear();
+            return snapshot;
+        }
+    }
+
+    public bool TryRestoreAfterRecovery(IReadOnlyDictionary<string, SlashCommandInvocation[]> snapshot)
+    {
+        lock (gate)
+        {
+            var restored = new Dictionary<string, List<SlashCommandInvocation>>(StringComparer.Ordinal);
+            foreach (var pair in snapshot)
+            {
+                List<SlashCommandInvocation> merged = pair.Value.ToList();
+                if (queues.TryGetValue(pair.Key, out List<SlashCommandInvocation>? current))
+                {
+                    foreach (SlashCommandInvocation invocation in current)
+                    {
+                        int index = invocation.IsCoalescibleSetting
+                            ? merged.FindIndex(item => item.IsCoalescibleSetting && item.Definition.Id == invocation.Definition.Id) : -1;
+                        if (index >= 0)
+                        {
+                            merged[index] = invocation;
+                        }
+                        else
+                        {
+                            merged.Add(invocation);
+                        }
+                    }
+                }
+
+                // Keep the entire snapshot quarantined if any queue would overflow.
+                if (merged.Count > MaximumQueuedCommands)
+                {
+                    return false;
+                }
+
+                restored.Add(pair.Key, merged);
+            }
+
+            foreach (var pair in restored)
+            {
+                queues[pair.Key] = pair.Value;
+            }
+
+            return true;
         }
     }
 

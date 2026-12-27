@@ -7149,7 +7149,7 @@ public sealed partial class ViewModelTests
     public async Task ChatViewModel_SendMessage_UsesAgentPresetForAgentMode()
     {
         var bridge = new FakeWorkerBridge();
-        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()))
         {
             SelectedThread = new ThreadSummary { Id = "thread-1" },
             SelectedModel = "gpt-5-codex",
@@ -10252,6 +10252,7 @@ public sealed partial class ViewModelTests
             using var vm = new ChatViewModel(
                 bridge,
                 autoConnect: false,
+                settingsStore: new MemorySettingsStore(new ExtensionSettings { ApprovalModeId = "ask" }),
                 filePickerService: new FakeFilePickerService([filePath]),
                 protectedDirectoryPolicy: new ProtectedDirectoryPolicy([]));
             await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
@@ -10277,6 +10278,8 @@ public sealed partial class ViewModelTests
             Assert.IsTrue(unknown.IsDeliveryUnknown);
             StringAssert.Contains(unknown.DeliveryStatusText, "not retried");
 
+            Assert.IsTrue(vm.HasPermissionRecoveryHold, "An uncertain start must be reviewed before another send.");
+            await RunCommandAsync(vm.DiscardPermissionRecoveryCommand);
             bridge.StartTurnException = new StreamJsonRpc.RemoteInvocationException(
                 "The app-server returned an error while starting the turn.",
                 WorkerErrorCodes.UpstreamOperationFailed,
@@ -10730,13 +10733,23 @@ public sealed partial class ViewModelTests
         return (Task)method.Invoke(viewModel, [new ConnectionRecoveryResult(outcome, 1, WorkerRecoveryFailureKind.None)])!;
     }
 
+    private static SlashCommandInvocation CreateTestPlanInvocation(string prompt)
+    {
+        if (!new SlashCommandCatalog().TryFind("plan", out SlashCommandDefinition? definition) || definition is null)
+        {
+            throw new InvalidOperationException("The Plan slash command definition is unavailable.");
+        }
+
+        return new SlashCommandInvocation(definition, prompt, $"/plan {prompt}");
+    }
+
     private static async Task<bool> InvokeExecutePlanAsync(ChatViewModel viewModel, string? threadId, string prompt)
     {
         MethodInfo method = typeof(ChatViewModel).GetMethod("ExecutePlanAsync", BindingFlags.NonPublic | BindingFlags.Instance)
             ?? throw new InvalidOperationException("Could not find ExecutePlanAsync.");
         FieldInfo fence = typeof(ChatViewModel).GetField("goalStopFenceVersion", BindingFlags.NonPublic | BindingFlags.Instance)
             ?? throw new InvalidOperationException("Could not find goalStopFenceVersion.");
-        Task<bool> execution = (Task<bool>)method.Invoke(viewModel, [threadId, prompt, (long)fence.GetValue(viewModel)!])!;
+        Task<bool> execution = (Task<bool>)method.Invoke(viewModel, [threadId, CreateTestPlanInvocation(prompt), (long)fence.GetValue(viewModel)!])!;
         return await execution.ConfigureAwait(false);
     }
 
@@ -12076,12 +12089,12 @@ public sealed partial class ViewModelTests
 
         // A Stop that starts while /plan awaits its request advances the fence.
         fence.SetValue(vm, captured + 1);
-        bool staleStarted = await (Task<bool>)executePlan.Invoke(vm, [threadId, "plan the change", captured])!;
+        bool staleStarted = await (Task<bool>)executePlan.Invoke(vm, [threadId, CreateTestPlanInvocation("plan the change"), captured])!;
 
         Assert.IsFalse(staleStarted);
         Assert.AreEqual(0, bridge.StartTurnCallCount, "A dequeued /plan never starts a turn after a Stop began.");
 
-        bool currentStarted = await (Task<bool>)executePlan.Invoke(vm, [threadId, "plan the change", captured + 1])!;
+        bool currentStarted = await (Task<bool>)executePlan.Invoke(vm, [threadId, CreateTestPlanInvocation("plan the change"), captured + 1])!;
         Assert.IsTrue(currentStarted);
         Assert.AreEqual(1, bridge.StartTurnCallCount);
     }

@@ -641,6 +641,9 @@ public sealed class AccountStatus
 
     public string? WorkspaceName { get; set; }
 
+    // A stable, opaque identity for isolating local recovery state across worker restarts.
+    public string? RecoveryOwnerIdentity { get; set; }
+
     public AccountSecuritySetupNotice? SecuritySetupNotice { get; set; }
 }
 
@@ -1268,6 +1271,33 @@ public sealed class EffectiveApprovalState
 
     [DataMember]
     public string? SandboxMode { get; set; }
+
+    [DataMember]
+    public string? ApprovalPolicyDetails { get; set; }
+
+    [DataMember]
+    public string? SandboxPolicyDetails { get; set; }
+
+    // Identifies the complete server-reported workspace and sandbox scope.
+    [DataMember]
+    public string? ScopeFingerprint { get; set; }
+
+    [DataMember]
+    public string? ThreadId { get; set; }
+
+    // Monotonic within a Worker connection generation.
+    [DataMember]
+    public long Revision { get; set; }
+
+    // These are app-server paths. They must never be resolved against the client filesystem.
+    [DataMember]
+    public string? WorkspaceRoot { get; set; }
+
+    [DataMember]
+    public IReadOnlyList<string> WritableRoots { get; set; } = Array.Empty<string>();
+
+    [DataMember]
+    public bool IsConfirmed { get; set; }
 }
 
 public sealed class StartTurnRequest
