@@ -38,6 +38,10 @@ public sealed partial class ChatViewModel
     private OwnerSnapshot? gatewayAnnouncementOwner;
     private long gatewayAnnouncementRequestRevision;
     private long gatewayAnnouncementLatestRequestRevision;
+    private OwnerSnapshot? gatewayAnnouncementRequestedOwner;
+    private DateTimeOffset? gatewayAnnouncementLastReadAt;
+    private DateTimeOffset? gatewayAnnouncementFirstFailureAt;
+    private int gatewayAnnouncementConsecutiveFailures;
     private int gatewayAnnouncementRefreshLoopStarted;
     private OwnerSnapshot? pendingAnnouncementOwner;
     private long announcementEpoch;
@@ -312,7 +316,7 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private async Task RefreshGatewayWorkspaceAnnouncementAsync()
+    private async Task RefreshGatewayWorkspaceAnnouncementAsync(bool force = false, bool periodic = false)
     {
         OwnerSnapshot owner = default;
         IWorkerBridge? source = null;
@@ -328,6 +332,20 @@ public sealed partial class ChatViewModel
                         && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
                     {
                         owner = CaptureOwnerSnapshot();
+                        bool ownerChanged = gatewayAnnouncementRequestedOwner != owner;
+                        if (periodic && gatewayWorkspaceAnnouncement is null)
+                        {
+                            return;
+                        }
+
+                        if (!force && !ownerChanged && gatewayAnnouncementLastReadAt is { } lastRead
+                            && DateTimeOffset.UtcNow - lastRead < TimeSpan.FromMinutes(1))
+                        {
+                            return;
+                        }
+
+                        gatewayAnnouncementRequestedOwner = owner;
+                        gatewayAnnouncementLastReadAt = DateTimeOffset.UtcNow;
                         source = bridge;
                         epoch = announcementEpoch;
                         requestRevision = ++gatewayAnnouncementRequestRevision;
@@ -391,6 +409,9 @@ public sealed partial class ChatViewModel
                                 snapshot.MessageId);
                     }
 
+                    gatewayAnnouncementConsecutiveFailures = 0;
+                    gatewayAnnouncementFirstFailureAt = null;
+
                     RebuildWorkspaceAnnouncements(selectedAction);
                 }
             }).ConfigureAwait(false);
@@ -409,13 +430,29 @@ public sealed partial class ChatViewModel
                         && IsCurrentOwner(owner)
                         && epoch == announcementEpoch
                         && requestRevision == gatewayAnnouncementLatestRequestRevision
-                        && gatewayWorkspaceAnnouncement is { } current)
+                        )
                     {
-                        string? selectedAction = workspaceAnnouncements.Count > 0
-                            ? workspaceAnnouncements[announcementIndex].ActionId
-                            : null;
-                        gatewayWorkspaceAnnouncement = current with { IsStale = true };
-                        RebuildWorkspaceAnnouncements(selectedAction);
+                        gatewayAnnouncementConsecutiveFailures++;
+                        gatewayAnnouncementFirstFailureAt ??= DateTimeOffset.UtcNow;
+                        if (gatewayAnnouncementConsecutiveFailures >= 3
+                            || DateTimeOffset.UtcNow - gatewayAnnouncementFirstFailureAt >= TimeSpan.FromMinutes(15))
+                        {
+                            string? selectedAction = workspaceAnnouncements.Count > 0
+                                ? workspaceAnnouncements[announcementIndex].ActionId
+                                : null;
+                            gatewayWorkspaceAnnouncement = null;
+                            gatewayAnnouncementConsecutiveFailures = 0;
+                            gatewayAnnouncementFirstFailureAt = null;
+                            RebuildWorkspaceAnnouncements(selectedAction);
+                        }
+                        else if (gatewayWorkspaceAnnouncement is { } current)
+                        {
+                            string? selectedAction = workspaceAnnouncements.Count > 0
+                                ? workspaceAnnouncements[announcementIndex].ActionId
+                                : null;
+                            gatewayWorkspaceAnnouncement = current with { IsStale = true };
+                            RebuildWorkspaceAnnouncements(selectedAction);
+                        }
                     }
                 }
             }).ConfigureAwait(false);
@@ -437,7 +474,7 @@ public sealed partial class ChatViewModel
             while (true)
             {
                 await Task.Delay(TimeSpan.FromMinutes(1), cancellationToken).ConfigureAwait(false);
-                await RefreshGatewayWorkspaceAnnouncementAsync().ConfigureAwait(false);
+                await RefreshGatewayWorkspaceAnnouncementAsync(periodic: true).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -608,7 +645,7 @@ public sealed partial class ChatViewModel
 
         if (!dismissed)
         {
-            await RefreshGatewayWorkspaceAnnouncementAsync().ConfigureAwait(false);
+            await RefreshGatewayWorkspaceAnnouncementAsync(force: true).ConfigureAwait(false);
             return;
         }
 
@@ -634,7 +671,7 @@ public sealed partial class ChatViewModel
             }
         }).ConfigureAwait(false);
 
-        await RefreshGatewayWorkspaceAnnouncementAsync().ConfigureAwait(false);
+        await RefreshGatewayWorkspaceAnnouncementAsync(force: true).ConfigureAwait(false);
     }
 
     private void InvalidateWorkspaceAnnouncements()
