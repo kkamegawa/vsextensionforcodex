@@ -323,7 +323,7 @@ public sealed partial class CodexSessionServiceTests
     [DataRow("0.174.0", CodexFeatureTier.Tier174, false)]
     [DataRow("0.174.1", CodexFeatureTier.Tier174, false)]
     [DataRow("0.175.0", CodexFeatureTier.Tier175, false)]
-    [DataRow("0.175.1", CodexFeatureTier.Tier175, true)]
+    [DataRow("0.175.1", CodexFeatureTier.Tier175, false)]
     public async Task InitializeAssignsTheFeatureTierOrRejectsTheServer(string version, CodexFeatureTier expected, bool newer)
     {
         var connection = new RecordingConnection
@@ -4574,6 +4574,83 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task CommandCallback_RequiresFreshApprovalAndCannotCreateAGrant()
+    {
+        var connection = new RecordingConnection();
+        await using var service = CreateService();
+        var shown = new List<ApprovalRequest>();
+        service.ApprovalRequested += (request, cancellationToken) =>
+        {
+            shown.Add(request);
+            return service.ResolveApprovalAsync(new ResolveApprovalRequest
+            {
+                RequestId = request.RequestId,
+                Decision = ApprovalDecision.AcceptForSession,
+            }, cancellationToken);
+        };
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        object Parameters(string command, object? approvalId) => new
+        {
+            command,
+            cwd = Options().WorkingDirectory,
+            itemId = "same-item",
+            threadId = "thread-1",
+            turnId = "turn-1",
+            startedAtMs = 1L,
+            kind = "command",
+            approvalId,
+            availableDecisions = new[] { "accept", "acceptForSession", "decline", "cancel" },
+        };
+
+        JsonElement grant = await connection.EmitRequestAsync(
+            "grant", "item/commandExecution/requestApproval", Parameters("dotnet build", null));
+        JsonElement callback = await connection.EmitRequestAsync(
+            "callback", "item/commandExecution/requestApproval", Parameters("dotnet build", "opaque/subcommand"));
+        JsonElement unseen = await connection.EmitRequestAsync(
+            "unseen", "item/commandExecution/requestApproval", Parameters("dotnet test", "another-id"));
+        JsonElement ordinary = await connection.EmitRequestAsync(
+            "ordinary", "item/commandExecution/requestApproval", Parameters("dotnet test", null));
+
+        Assert.AreEqual("acceptForSession", grant.GetProperty("decision").GetString());
+        Assert.AreEqual("decline", callback.GetProperty("decision").GetString());
+        Assert.AreEqual("decline", unseen.GetProperty("decision").GetString());
+        Assert.AreEqual("acceptForSession", ordinary.GetProperty("decision").GetString());
+        Assert.AreEqual(4, shown.Count);
+        Assert.IsTrue(shown[1].IsAdditionalApproval);
+        Assert.IsTrue(shown[2].IsAdditionalApproval);
+        Assert.IsFalse(shown[1].Choices.Any(choice => choice.Label == "Approve for this session"));
+        Assert.AreEqual(4, shown.Select(request => request.RequestId).Distinct().Count());
+    }
+
+    [TestMethod]
+    public async Task CommandCallback_InvalidIdsUseOnlyOfferedRefusal()
+    {
+        var connection = new RecordingConnection();
+        await using var service = CreateService();
+        int shown = 0;
+        service.ApprovalRequested += (_, _) => { shown++; return Task.CompletedTask; };
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        object Parameters(object id, string[] decisions) => new
+        {
+            command = "dotnet build", cwd = Options().WorkingDirectory, itemId = "item",
+            threadId = "thread", turnId = "turn", startedAtMs = 1L, kind = "command",
+            approvalId = id, availableDecisions = decisions,
+        };
+
+        JsonElement declined = await connection.EmitRequestAsync(
+            "invalid-1", "item/commandExecution/requestApproval", Parameters(123, ["cancel", "decline"]));
+        JsonElement canceled = await connection.EmitRequestAsync(
+            "invalid-2", "item/commandExecution/requestApproval", Parameters("  ", ["cancel"]));
+        JsonRpcRemoteException error = await Assert.ThrowsExactlyAsync<JsonRpcRemoteException>(() => connection.EmitRequestAsync(
+            "invalid-3", "item/commandExecution/requestApproval", Parameters("", ["accept"])));
+        Assert.AreEqual("decline", declined.GetProperty("decision").GetString());
+        Assert.AreEqual("cancel", canceled.GetProperty("decision").GetString());
+        Assert.AreEqual(-32602, error.Code);
+        Assert.AreEqual(0, shown);
+    }
+
+    [TestMethod]
     public async Task HumanCommandApproval_RequiresFreshOneTimeDecisionAndIgnoresSessionChoices()
     {
         var connection = new RecordingConnection();
@@ -4752,6 +4829,7 @@ public sealed partial class CodexSessionServiceTests
 
         object WriteStdin(string turnId, string command = "dotnet build") => new
         {
+            approvalId = $"stdin-{turnId}",
             command,
             cwd = Options().WorkingDirectory,
             itemId = Guid.NewGuid().ToString("N"),

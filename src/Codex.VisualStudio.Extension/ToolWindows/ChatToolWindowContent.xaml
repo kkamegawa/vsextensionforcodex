@@ -1945,8 +1945,14 @@
                         Visibility="{Binding CanDismiss, Converter={StaticResource BoolToVis}}" />
 
                 <StackPanel Visibility="{Binding IsApproval, Converter={StaticResource BoolToVis}}">
+                  <Button Margin="0,0,0,6" HorizontalAlignment="Left" Content="{Binding GroupSelectionLabel}"
+                          Command="{Binding SelectGroupCommand}" Style="{StaticResource RoundButtonStyle}"
+                          Visibility="{Binding ShowGroupSelector, Converter={StaticResource BoolToVis}}" />
+                  <TextBlock Text="This approval expires in less than one minute." TextWrapping="Wrap"
+                             Visibility="{Binding Approval.IsDeadlineWarning, Converter={StaticResource BoolToVis}}" />
+                  <StackPanel Visibility="{Binding IsGroupExpanded, Converter={StaticResource BoolToVis}}">
                   <TextBlock FontWeight="Bold" Text="{Binding Approval.Title}" TextWrapping="Wrap"
-                             Visibility="{Binding Approval.IsHumanCommand, Converter={StaticResource BoolToVis}}" />
+                             Visibility="{Binding Approval.ShowTitle, Converter={StaticResource BoolToVis}}" />
                   <TextBlock FontWeight="SemiBold" Text="{Binding Approval.Risk}" />
                   <TextBlock Margin="0,4,0,0" Text="{Binding Approval.DisplayText}" TextWrapping="Wrap" />
                   <TextBlock Margin="0,4,0,0" Text="{Binding Approval.Reason}" TextWrapping="Wrap" />
@@ -1979,6 +1985,7 @@
                     <Button Margin="0,0,6,6" Content="{Binding Approval.CancelLabel}" Command="{Binding Approval.CancelCommand}"
                             Style="{StaticResource RoundButtonStyle}" Visibility="{Binding Approval.ShowCancel, Converter={StaticResource BoolToVis}}" />
                   </WrapPanel>
+                  </StackPanel>
                 </StackPanel>
 
                 <StackPanel Visibility="{Binding IsQuestion, Converter={StaticResource BoolToVis}}">

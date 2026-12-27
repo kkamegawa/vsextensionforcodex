@@ -489,6 +489,41 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task EmptySecurityNoticeDoesNotInvalidatePendingAccountSnapshotPublication()
+    {
+        var noticeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var noticeResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, _) => method switch
+            {
+                "initialize" => Task.FromResult(JsonSerializer.SerializeToElement(new { userAgent = $"codex-cli/{SupportedCodexVersions.Minimum}" })),
+                "account/read" => Task.FromResult(AccountRead(1)),
+                "account/securitySetup/read" => ReadNoticeAsync(),
+                _ => Task.FromResult(JsonSerializer.SerializeToElement(new { })),
+            },
+        };
+        Task<JsonElement> ReadNoticeAsync()
+        {
+            noticeStarted.TrySetResult();
+            return noticeResponse.Task;
+        }
+
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        AccountStatus initial = await service.GetAccountStatusAsync(CancellationToken.None);
+        await noticeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        noticeResponse.SetResult(JsonSerializer.SerializeToElement(new { notice = (object?)null }));
+        await service.WaitForAccountSecuritySetupReadCompletionAsync(CancellationToken.None);
+
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        object context = typeof(CodexSessionService).GetField("connectionContext", flags)!.GetValue(service)!;
+        AccountStatus latest = (AccountStatus)context.GetType().GetProperty("LatestAccountStatus")!.GetValue(context)!;
+        Assert.AreEqual(initial.SnapshotRevision, latest.SnapshotRevision,
+            "An empty notice must not invalidate a status publication waiting on the same revision.");
+    }
+
+    [TestMethod]
     public async Task CanceledNewerAccountReadPreservesTheLatestCompletedRead()
     {
         int accountReads = 0;

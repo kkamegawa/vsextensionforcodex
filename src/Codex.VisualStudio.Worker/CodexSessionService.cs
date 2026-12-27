@@ -752,6 +752,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }
 
         context.FeatureTier = featureTier;
+        context.PeerVersion = detectedVersion;
         FeatureTier = featureTier;
         IsNewerThanVerifiedVersion = detectedVersion!.IsNewerThanTarget;
         CodexVersion = detectedVersion.Text;
@@ -1875,9 +1876,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     {
         string detected = version is null ? "an unknown version" : $"version {version}";
         string action = isLocal
-            ? $"Install Codex CLI {SupportedCodexVersions.Target} as described in the CLI setup guide, or select a supported executable, then connect again."
-            : $"Update the remote app-server to Codex CLI {SupportedCodexVersions.Target}, then connect again. The extension does not update a server.";
-        return $"This extension requires Codex CLI {SupportedCodexVersions.Minimum} or later (recommended {SupportedCodexVersions.Target}); the app-server reported {detected}. {action}";
+            ? $"Install Codex CLI {SupportedCodexVersions.Recommended} as described in the CLI setup guide, or select a supported executable, then connect again."
+            : $"Update the remote app-server to Codex CLI {SupportedCodexVersions.Recommended}, then connect again. The extension does not update a server.";
+        return $"This extension requires Codex CLI {SupportedCodexVersions.Minimum} or later (recommended {SupportedCodexVersions.Recommended}); the app-server reported {detected}. {action}";
     }
 
     private static ThreadReadStateSnapshot ReadThreadReadState(JsonElement container, string propertyName)
@@ -4032,24 +4033,40 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             return;
         }
 
-        JsonElement response;
-        if (!string.IsNullOrWhiteSpace(request.ChoiceId))
+        CommandApprovalClassification classification = CommandApprovalClassification.Classify(entry.Parameters);
+        bool isCommand = entry.Method == "item/commandExecution/requestApproval";
+        JsonElement response = default;
+        bool valid = !string.IsNullOrWhiteSpace(request.ChoiceId)
+            ? choices.TryResolve(request.ChoiceId, out response)
+            : request.Decision is ApprovalDecision.Accept or ApprovalDecision.AcceptForSession or ApprovalDecision.Decline or ApprovalDecision.Cancel
+                && choices.TryResolveDecision(ToWireDecision(request.Decision), out response);
+        if (valid && isCommand)
         {
-            if (!choices.TryResolve(request.ChoiceId, out response))
+            valid = classification.IsValid;
+            if (valid && !classification.AllowsSessionReuse)
+            {
+                valid = TryReadApprovalDecision(response, out string? selected)
+                    && selected is "accept" or "decline" or "cancel";
+            }
+        }
+
+        if (!valid)
+        {
+            if (!isCommand)
             {
                 throw new ArgumentException("The selected command-approval option is invalid.", nameof(request));
             }
-        }
-        else
-        {
-            if (request.Decision is not (ApprovalDecision.Accept or ApprovalDecision.AcceptForSession or ApprovalDecision.Decline or ApprovalDecision.Cancel))
-            {
-                throw new ArgumentException("A scoped approval requires an exact offered ChoiceId.", nameof(request));
-            }
 
-            if (!choices.TryResolveDecision(ToWireDecision(request.Decision), out response))
+            try
             {
-                throw new ArgumentException("The selected command-approval decision was not offered by the server.", nameof(request));
+                response = CommandApprovalClassification.Refusal(entry.Parameters);
+            }
+            catch (JsonRpcRemoteException)
+            {
+                pendingInteractions.TryComplete(entry.Key, entry, JsonSerializer.SerializeToElement<object?>(null),
+                    PendingInteractionCompletionKind.InvalidRequest);
+                context.CommandChoices.TryRemove(entry.InteractionId, out _);
+                return;
             }
         }
 
@@ -5010,17 +5027,27 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             // the UI can present an accurate, redacted summary before offering approval.
             WorkerDiagnostics.Write(redactor.Redact(
                 "organization checkpoint declined because requested permissions are not shown") ?? string.Empty);
-            return ApprovalResponse("decline");
+            return CommandApprovalClassification.Refusal(parameters);
         }
 
         ApprovalRequest request = CreateApprovalRequest(requestId, method, parameters);
+        bool isCommand = method == "item/commandExecution/requestApproval";
+        CommandApprovalClassification classification = CommandApprovalClassification.Classify(parameters);
         if (request.IsPolicyBlocked)
         {
-            return ApprovalResponse("decline");
+            return isCommand ? CommandApprovalClassification.Refusal(parameters) : ApprovalResponse("decline");
+        }
+
+        if (isCommand && !classification.IsValid)
+        {
+            return CommandApprovalClassification.Refusal(parameters);
         }
 
         bool isHumanCommand = request.IsHumanCommand;
-        bool canOfferPersistentApprovals = CanOfferPersistentApprovals(parameters);
+        bool canOfferPersistentApprovals = isCommand
+            ? classification.AllowsSessionReuse
+            : CanOfferPersistentApprovals(parameters);
+        request.IsAdditionalApproval = isCommand && classification.RequiresIndividualApproval;
         if (!(isHumanCommand
                 ? OfferedCommandChoiceSet.TryCreateHumanCommand(parameters, value => redactor.Redact(value) ?? string.Empty,
                     static () => Guid.NewGuid().ToString("N"), out OfferedCommandChoiceSet? choices)
@@ -5029,10 +5056,20 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     allowPersistentApprovals: canOfferPersistentApprovals))
             || choices is null)
         {
-            throw new JsonRpcRemoteException(-32602, "The command-approval choices are invalid.");
+            return isCommand
+                ? CommandApprovalClassification.Refusal(parameters)
+                : throw new JsonRpcRemoteException(-32602, "The command-approval choices are invalid.");
         }
 
         request.Choices = isHumanCommand ? Array.Empty<ApprovalChoice>() : choices.Choices;
+        if (isCommand && classification.Kind == CommandApprovalKind.Command && !classification.HasCallback
+            && choices.TryResolveDecision("acceptForSession", out _)
+            && (context.PeerVersion is null || context.PeerVersion.CompareTo(CodexCliVersion.Target) < 0))
+        {
+            const string warning = "This server may execute retries without a separate approval prompt.";
+            request.Reason = string.IsNullOrWhiteSpace(request.Reason) ? warning : request.Reason + "\n" + warning;
+        }
+
         if (isHumanCommand)
         {
             request.AvailableDecisions = choices.AvailableDecisions;
@@ -5071,6 +5108,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }
 
         request.RequestId = entry.InteractionId;
+        request.ExpiresAtUtc = timeProvider.GetUtcNow().AddMinutes(5);
         context.CommandChoices[entry.InteractionId] = choices;
         if (ApprovalRequested is not null)
         {
@@ -5087,6 +5125,11 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         if (ShouldNotifyPendingResolution(context))
         {
             await EmitApprovalResolvedAsync(entry.InteractionId, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        if (result.Kind == PendingInteractionCompletionKind.InvalidRequest)
+        {
+            throw new JsonRpcRemoteException(-32602, "The approval request offers no valid refusal.");
         }
 
         return result.Response;
@@ -7671,20 +7714,29 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                         && context.LatestAccountStatusSnapshotGeneration == context.LatestAccountStatusReadGeneration
                         && latestStatus.State == AccountState.SignedIn)
                     {
-                        AccountStatus updatedStatus = CopyAccountStatusSnapshot(latestStatus);
-                        updatedStatus.SecuritySetupNotice = notice;
-                        if (TryUpdateLatestAccountStatus(
-                            context,
-                            updatedStatus,
-                            context.LatestAccountStatusReadGeneration,
-                            out AccountStatus mergedStatus))
+                        if (notice is null && latestStatus.SecuritySetupNotice is null
+                            && context.PendingSecuritySetupNotice is null)
                         {
-                            context.SecuritySetupNotice = notice;
-                            if (notice is not null || latestStatus.SecuritySetupNotice is not null)
+                            // An unchanged notice must not invalidate a pending status publication.
+                            context.SecuritySetupNotice = null;
+                        }
+                        else
+                        {
+                            AccountStatus updatedStatus = CopyAccountStatusSnapshot(latestStatus);
+                            updatedStatus.SecuritySetupNotice = notice;
+                            if (TryUpdateLatestAccountStatus(
+                                context,
+                                updatedStatus,
+                                context.LatestAccountStatusReadGeneration,
+                                out AccountStatus mergedStatus))
                             {
-                                statusToPublish = mergedStatus;
-                                statusReadGeneration = context.LatestAccountStatusReadGeneration;
-                                shouldPublishStatus = true;
+                                context.SecuritySetupNotice = notice;
+                                if (notice is not null || latestStatus.SecuritySetupNotice is not null)
+                                {
+                                    statusToPublish = mergedStatus;
+                                    statusReadGeneration = context.LatestAccountStatusReadGeneration;
+                                    shouldPublishStatus = true;
+                                }
                             }
                         }
                     }
@@ -9375,6 +9427,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private static string ToWireDecision(ApprovalDecision decision) => decision switch
     {
         ApprovalDecision.Accept => "accept",
+        ApprovalDecision.AcceptForSession => "acceptForSession",
         ApprovalDecision.Decline => "decline",
         ApprovalDecision.Cancel => "cancel",
         _ => string.Empty,
@@ -9540,29 +9593,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
     private static bool CanReuseSessionApproval(JsonElement parameters)
     {
-        if (parameters.ValueKind != JsonValueKind.Object)
-        {
-            return false;
-        }
-
-        string? kind = null;
-        if (parameters.TryGetProperty("kind", out JsonElement kindValue))
-        {
-            if (kindValue.ValueKind == JsonValueKind.Null)
-            {
-                kind = null;
-            }
-            else if (kindValue.ValueKind == JsonValueKind.String)
-            {
-                kind = kindValue.GetString();
-            }
-            else
-            {
-                return false;
-            }
-        }
-
-        if (kind is not (null or "command" or "writeStdin"))
+        if (!CommandApprovalClassification.Classify(parameters).AllowsSessionReuse)
         {
             return false;
         }
@@ -9703,6 +9734,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public WindowsSandboxBackendPreference SandboxBackend { get; set; }
         public bool ExperimentalApi { get; set; }
         public CodexFeatureTier FeatureTier { get; set; }
+        public CodexCliVersion? PeerVersion { get; set; }
         public long Generation { get; }
         public string? StatePartitionFingerprint { get; }
         public long OwnerGeneration { get; }

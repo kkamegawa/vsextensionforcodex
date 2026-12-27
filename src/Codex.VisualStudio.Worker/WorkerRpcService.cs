@@ -16,30 +16,25 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     private readonly RemoteStartupLimits limits;
     private readonly RemoteWatchdogTiming watchdogTiming;
     private readonly TimeProvider timeProvider;
+    private const int MaximumProviderErrorInputLength = 16 * 1024;
     private static readonly Regex ProviderEndpointCandidateRegex = new(
-        @"(?i)(?<![a-z0-9])(?:[a-z][a-z0-9+.-]*://|//)[^\s<>""'']+|\[[^\]\s]+\](?::\d+)?(?:[/\\?#][^\s<>""'']*)?|(?<![a-z0-9])(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+|localhost|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?:[/\\?#][^\s<>""'']*)?\.?|(?<![a-z0-9])(?:[0-9a-f]{0,4}:){2,}[0-9a-f:.]+\.?",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        TimeSpan.FromMilliseconds(100));
+        @"(?i)(?:[a-z][a-z0-9+.-]*://|//)[^\s<>""'']+|\[[^\]\s]+\](?::\d+)?(?:[/\\?#][^\s<>""'']*)?|(?:[a-z0-9-]+(?:\.[a-z0-9-]+)+|localhost|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?:[/\\?#][^\s<>""'']*)?\.?|(?:[0-9a-f]{0,4}:){2,}[0-9a-f:.]+\.?",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private static readonly Regex VersionAssignmentPrefixRegex = new(
         @"(?i)(?:\b(?:(?:assembly|file|product)\s*)?version\s*(?:[=:]\s*)?|\brequires\s+version\s+|\bv\s*[=:]\s*)$",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        TimeSpan.FromMilliseconds(100));
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private static readonly Regex VersionHintPrefixRegex = new(
         @"(?i)(?:\bassembly\s+|\bbuild(?:\s+version)?\s*(?:[=:]\s*)?)$",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        TimeSpan.FromMilliseconds(100));
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private static readonly Regex DottedAssemblyTypePrefixRegex = new(
         @"(?i)\b(?:Microsoft|System|Windows|Newtonsoft|OpenAI|Azure|Codex|StreamJsonRpc)(?:\.[A-Z][A-Za-z0-9_]*)+\s*$",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        TimeSpan.FromMilliseconds(100));
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private static readonly Regex EndpointLabelPrefixRegex = new(
         @"(?i)\b[a-z0-9_-]*(?:endpoint|host|server|address|gateway|url|uri)[a-z0-9_-]*\s*[:=]\s*$",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        TimeSpan.FromMilliseconds(100));
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     private static readonly Regex FilePathLabelPrefixRegex = new(
         @"(?i)\b(?:relative|relativepath|file|filepath|source|sourcepath|directory|folder|workingdirectory|projectpath|root|bin|src)\s*[:=]\s*$",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        TimeSpan.FromMilliseconds(100));
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
     // Bare hostnames can resemble dotted namespaces. Require a full host shape and
     // suppress PascalCase namespace-style names unless the surrounding key says host/endpoint.
     private static readonly HashSet<string> BareHostSuffixes = new(StringComparer.OrdinalIgnoreCase)
@@ -1383,19 +1378,60 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
 
     private string SanitizeUpstreamProviderError(string message)
     {
+        const string fallback = "The app-server returned an error whose details could not be safely processed.";
+        if (message.Length > MaximumProviderErrorInputLength)
+        {
+            return fallback;
+        }
+
         try
         {
             string redactedMessage = redactor.Redact(message);
-            string sanitized = ProviderEndpointCandidateRegex.Replace(
-                redactedMessage,
-                match => RedactEndpointCandidate(match.Value, redactedMessage, match.Index));
+            var result = new System.Text.StringBuilder(redactedMessage.Length);
+            int copiedThrough = 0;
+            int searchStart = 0;
+            while (searchStart < redactedMessage.Length)
+            {
+                Match match = ProviderEndpointCandidateRegex.Match(redactedMessage, searchStart);
+                if (!match.Success)
+                {
+                    break;
+                }
+
+                // The non-backtracking expression cannot use lookbehind. Preserve the
+                // original boundary rule for unbracketed candidates here.
+                bool explicitAddress = match.Value.StartsWith("//", StringComparison.Ordinal)
+                    || (match.Value.Contains(':') && IsIpLiteral(match.Value.TrimEnd('.')));
+                if (match.Value[0] != '[' && !explicitAddress
+                    && match.Index > 0 && char.IsAsciiLetterOrDigit(redactedMessage[match.Index - 1]))
+                {
+                    searchStart = match.Index + 1;
+                    if (char.IsAsciiLetterOrDigit(redactedMessage[match.Index]))
+                    {
+                        while (searchStart < redactedMessage.Length && char.IsAsciiLetterOrDigit(redactedMessage[searchStart]))
+                        {
+                            searchStart++;
+                        }
+                    }
+
+                    continue;
+                }
+
+                result.Append(redactedMessage, copiedThrough, match.Index - copiedThrough);
+                result.Append(RedactEndpointCandidate(match.Value, redactedMessage, match.Index));
+                copiedThrough = match.Index + match.Length;
+                searchStart = copiedThrough;
+            }
+
+            result.Append(redactedMessage, copiedThrough, redactedMessage.Length - copiedThrough);
+            string sanitized = result.ToString();
             return sanitized.Length > 512
                 ? string.Concat(sanitized.AsSpan(0, 511), "…")
                 : sanitized;
         }
         catch (RegexMatchTimeoutException)
         {
-            return "The app-server returned an error whose details could not be safely processed.";
+            return fallback;
         }
     }
 

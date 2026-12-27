@@ -1900,6 +1900,10 @@ public sealed class ApprovalRequest
     public IReadOnlyList<ApprovalChoice> Choices { get; set; } = Array.Empty<ApprovalChoice>();
 
     public bool IsHumanCommand { get; set; }
+
+    public bool IsAdditionalApproval { get; set; }
+
+    public DateTimeOffset? ExpiresAtUtc { get; set; }
 }
 
 public sealed class ResolveApprovalRequest : OwnerScopedRequest

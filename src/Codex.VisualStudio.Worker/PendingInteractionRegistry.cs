@@ -11,6 +11,7 @@ internal enum PendingInteractionCompletionKind
 {
     Respond,
     TimedOut,
+    InvalidRequest,
     ExternallyResolved,
     GenerationRetired,
 }
@@ -211,7 +212,7 @@ internal sealed class PendingInteractionRegistry : IDisposable
         JsonElement response,
         PendingInteractionCompletionKind kind = PendingInteractionCompletionKind.Respond)
     {
-        if (kind is not (PendingInteractionCompletionKind.Respond or PendingInteractionCompletionKind.TimedOut)
+        if (kind is not (PendingInteractionCompletionKind.Respond or PendingInteractionCompletionKind.TimedOut or PendingInteractionCompletionKind.InvalidRequest)
             || Encoding.UTF8.GetByteCount(response.GetRawText()) > MaximumPayloadBytes)
         {
             return false;
