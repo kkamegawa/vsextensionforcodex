@@ -800,9 +800,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     || !string.Equals(previousPartition, currentPartition, StringComparison.Ordinal);
                 if (announcementBoundaryChanged)
                 {
-                    announcementsSuspended = true;
-                    announcementAccountRefreshRequired = true;
-                    ResetWorkspaceAnnouncementOwner();
+                    lock (announcementStateGate)
+                    {
+                        announcementsSuspended = true;
+                        announcementAccountRefreshRequired = true;
+                        ResetWorkspaceAnnouncementOwner();
+                    }
                 }
                 else if (value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded or WorkerConnectionState.Connecting)
                 {
@@ -924,10 +927,19 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 OnDailyUseStatusChanged(previousGeneration, value);
                 OnPresetsStatusChanged(previousGeneration, value);
                 RestorePermissionRecoveryForReadyConnection();
-                if (announcementAccountRefreshRequired
-                    && value.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+                bool refreshAnnouncementAccount;
+                lock (announcementStateGate)
                 {
-                    announcementAccountRefreshRequired = false;
+                    refreshAnnouncementAccount = announcementAccountRefreshRequired
+                        && value.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval;
+                    if (refreshAnnouncementAccount)
+                    {
+                        announcementAccountRefreshRequired = false;
+                    }
+                }
+
+                if (refreshAnnouncementAccount)
+                {
                     _ = RefreshWorkspaceAnnouncementAccountAsync();
                 }
             }
@@ -11991,14 +12003,21 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void UpdateAccountCore(AccountStatus value)
     {
-        bool wasSuspended = announcementsSuspended;
-        announcementsSuspended = value.State != AccountState.SignedIn;
-        if (announcementsSuspended && (!wasSuspended || value.State is AccountState.SignedOut or AccountState.SigningIn))
+        bool refreshWorkspaceAnnouncements;
+        lock (announcementStateGate)
         {
-            InvalidateWorkspaceAnnouncements();
+            bool wasSuspended = announcementsSuspended;
+            announcementsSuspended = value.State != AccountState.SignedIn;
+            if (announcementsSuspended && (!wasSuspended || value.State is AccountState.SignedOut or AccountState.SigningIn))
+            {
+                InvalidateWorkspaceAnnouncements();
+            }
+
+            refreshWorkspaceAnnouncements = !announcementsSuspended && wasSuspended
+                && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval;
         }
-        else if (!announcementsSuspended && wasSuspended
-            && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+
+        if (refreshWorkspaceAnnouncements)
         {
             _ = RefreshWorkspaceAnnouncementsAsync();
         }

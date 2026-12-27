@@ -1780,6 +1780,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     : null;
 
             bool accepted = TryUpdateLatestAccountStatus(context, status, readGeneration, out AccountStatus updatedStatus);
+            bool followUpWorkspaceAccountRead = false;
             if (accepted)
             {
                 lock (context.SecuritySetupGate)
@@ -1797,7 +1798,32 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                             context.Announcements.SetOwner(null, suspend: true);
                         }
                     }
+                    else if (IsCurrent(context)
+                        && status.State == AccountState.SignedIn
+                        && announcementAccountEpoch != context.AnnouncementAccountEpoch
+                        && readGeneration == Interlocked.Read(ref accountStatusReadGeneration))
+                    {
+                        // account/updated can arrive before the first account/read records the
+                        // fingerprint. That notification cannot start its own verification read,
+                        // so queue one after this read releases accountStatusReadGate.
+                        followUpWorkspaceAccountRead = true;
+                    }
                 }
+            }
+
+            if (followUpWorkspaceAccountRead)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await GetAccountStatusAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        WorkerDiagnostics.Write("follow-up account read after an update failed", ex);
+                    }
+                }, CancellationToken.None);
             }
 
             return (updatedStatus, pendingRead, accepted, false);
@@ -7805,7 +7831,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         lock (context.SecuritySetupGate)
         {
             context.AnnouncementAccountEpoch++;
-            context.Announcements.SetOwner(null, suspend: true);
+            context.Announcements.Suspend();
         }
     }
 
