@@ -312,14 +312,17 @@ internal static class DeliveredPromptHistoryProjectionReader
         foreach (string rawLine in text.Split('\n'))
         {
             ReadOnlySpan<char> line = rawLine.AsSpan().TrimStart().TrimEnd('\r');
+            bool wasClipped = false;
             while (true)
             {
                 if (line.StartsWith("…", StringComparison.Ordinal))
                 {
+                    wasClipped = true;
                     line = line[1..].TrimStart();
                 }
                 else if (line.StartsWith("...", StringComparison.Ordinal))
                 {
+                    wasClipped = true;
                     line = line[3..].TrimStart();
                 }
                 else
@@ -335,6 +338,7 @@ internal static class DeliveredPromptHistoryProjectionReader
                 || line.StartsWith("<current_time_iso", StringComparison.Ordinal)
                 || line.StartsWith("<codex_delegation", StringComparison.Ordinal)
                 || IsLastRunTimestampLine(line)
+                || (wasClipped && ContainsAnyMetadataMarker(line))
                 || ContainsMultipleMetadataMarkers(line))
             {
                 return true;
@@ -377,6 +381,15 @@ internal static class DeliveredPromptHistoryProjectionReader
         markerCount += line.IndexOf("<codex_delegation", StringComparison.Ordinal) >= 0 ? 1 : 0;
         return markerCount >= 2;
     }
+
+    private static bool ContainsAnyMetadataMarker(ReadOnlySpan<char> line)
+        => line.IndexOf("Automation ID:", StringComparison.Ordinal) >= 0
+            || line.IndexOf("Automation memory:", StringComparison.Ordinal) >= 0
+            || line.IndexOf("Automation:", StringComparison.Ordinal) >= 0
+            || line.IndexOf("Last run:", StringComparison.Ordinal) >= 0
+            || line.IndexOf("<automation_id", StringComparison.Ordinal) >= 0
+            || line.IndexOf("<current_time_iso", StringComparison.Ordinal) >= 0
+            || line.IndexOf("<codex_delegation", StringComparison.Ordinal) >= 0;
 
     private static string? ReadIdentity(JsonElement item, string propertyName)
     {
