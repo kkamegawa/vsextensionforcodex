@@ -139,6 +139,30 @@ public sealed class ManagedWorkspaceAnnouncementTests
     }
 
     [TestMethod]
+    public async Task SuspensionForAccountVerificationPreservesTheSameOwnersSnapshotAndDismissalIdentity()
+    {
+        using var harness = new Harness();
+        harness.Store.SetOwner("owner1", false);
+        await harness.NextSnapshotAsync();
+        (await harness.NextReadAsync()).SetResult(Response("notice"));
+        ManagedWorkspaceAnnouncements first = await harness.NextSnapshotAsync();
+
+        harness.Store.Suspend();
+        ManagedWorkspaceAnnouncements hidden = harness.Store.GetSnapshot();
+        Assert.AreEqual(0, hidden.Items.Count);
+        Assert.AreEqual(first.ScopeId, hidden.ScopeId);
+
+        harness.Store.SetOwner("owner1", false);
+        ManagedWorkspaceAnnouncements resumed = harness.Store.GetSnapshot();
+        Assert.AreEqual(first.ScopeId, resumed.ScopeId);
+        Assert.AreEqual(first.Items.Single().DismissalKey, resumed.Items.Single().DismissalKey);
+        Assert.AreEqual(first.Items.Single().SessionDismissalKey, resumed.Items.Single().SessionDismissalKey);
+        await harness.NextSnapshotAsync();
+        (await harness.NextReadAsync()).SetResult(Response("notice"));
+        await harness.NextSnapshotAsync();
+    }
+
+    [TestMethod]
     public async Task Failures_RetainThenExpireAndSuccessCancelsExpiry()
     {
         using var harness = new Harness();
@@ -152,7 +176,7 @@ public sealed class ManagedWorkspaceAnnouncementTests
             (await harness.NextReadAsync()).SetException(new TimeoutException());
             ManagedWorkspaceAnnouncements failed = await harness.NextSnapshotAsync();
             Assert.AreEqual(i < 3 ? 1 : 0, failed.Items.Count);
-            Assert.AreEqual(i < 3, failed.IsStale);
+            Assert.IsTrue(failed.IsStale);
         }
 
         Assert.IsFalse(harness.Store.IsCurrentAction(action));

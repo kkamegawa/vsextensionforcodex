@@ -120,6 +120,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly BoundedOrderedMap<string, StringBuilder> agentRawText = new(MaximumEarlierAgentMessages + 1, StringComparer.Ordinal);
     private readonly Dictionary<string, StringBuilder> itemRawText = new(StringComparer.Ordinal);
     private InteractionAuthStatus? interactionAuthStatus;
+    private readonly object interactionAuthSnapshotGate = new();
     private long lastGatewayAuthSnapshotRevision;
     private long lastMcpAuthSnapshotRevision;
     private string? lastAgentRawKey;
@@ -129,6 +130,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private WorkerStatus status = new() { State = WorkerConnectionState.Disconnected, Message = "Open Codex to connect." };
     private ThreadSummary? selectedThread;
     private bool historyRowSelectionCleared;
+    private long selectedModeRevision;
     private bool isRebuildingThreadRows;
     private string? providerRejectedThreadId;
     private long selectedThreadGeneration;
@@ -807,9 +809,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     || !string.Equals(previousPartition, currentPartition, StringComparison.Ordinal);
                 if (announcementBoundaryChanged)
                 {
-                    announcementsSuspended = true;
-                    announcementAccountRefreshRequired = true;
-                    ResetWorkspaceAnnouncementOwner();
+                    lock (announcementStateGate)
+                    {
+                        announcementsSuspended = true;
+                        announcementAccountRefreshRequired = true;
+                        ResetWorkspaceAnnouncementOwner();
+                    }
                 }
                 else if (value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded or WorkerConnectionState.Connecting)
                 {
@@ -836,7 +841,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 if (!string.Equals(previousPartition, currentPartition, StringComparison.Ordinal)
                     || previousOwnerGeneration != currentOwnerGeneration)
                 {
-                    if (permissionRecovery.HasHolds || permissionRecovery.HasPendingChanges || pendingApprovalMode is not null)
+                    if (HasPendingPermissionRecoveryChanges || pendingApprovalMode is not null)
                     {
                         CapturePermissionRecoveryOnDisconnect();
                     }
@@ -944,10 +949,19 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 OnDailyUseStatusChanged(previousGeneration, value);
                 OnPresetsStatusChanged(previousGeneration, value);
                 RestorePermissionRecoveryForReadyConnection();
-                if (announcementAccountRefreshRequired
-                    && value.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+                bool refreshAnnouncementAccount;
+                lock (announcementStateGate)
                 {
-                    announcementAccountRefreshRequired = false;
+                    refreshAnnouncementAccount = announcementAccountRefreshRequired
+                        && value.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval;
+                    if (refreshAnnouncementAccount)
+                    {
+                        announcementAccountRefreshRequired = false;
+                    }
+                }
+
+                if (refreshAnnouncementAccount)
+                {
                     _ = RefreshThreadApprovalAfterAnnouncementAsync();
                 }
             }
@@ -2750,6 +2764,17 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref field, value))
             {
+                if (SelectedThread is { } thread)
+                {
+                    lock (permissionRecoveryGate)
+                    {
+                        Interlocked.Increment(ref selectedModeRevision);
+                        permissionRecovery.SelectMode(thread.Id);
+                    }
+
+                    NotifyPermissionRecoveryChanged();
+                }
+
                 if (IsApprovalModeEnabled)
                 {
                     EnsureCustomThreadConfirmation();
@@ -3893,6 +3918,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     {
                         SetModelProviderStatus(DescribeModelProviderFailure(providerStartFailure));
                     }
+                else
+                {
+                    Interlocked.Increment(ref selectedModeRevision);
+                }
                 }).ConfigureAwait(false);
             }
 
@@ -4138,7 +4167,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         await RefreshThreadReadStateAfterLifecycleAsync(thread.Id, owner).ConfigureAwait(false);
-        if (permissionRecovery.IsHeld(thread.Id))
+        if (IsPermissionRecoveryHeld(thread.Id))
         {
             await ReadSelectedThreadHistoryAsync(thread, "Conversation history reconciled.", replaceTranscript: true, ownerFence: owner).ConfigureAwait(false);
             await OnUiAsync(() => ReconcilePermissionRecovery(thread.Id, owner)).ConfigureAwait(false);
@@ -4170,6 +4199,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 && string.Equals(SelectedThread?.Id, thread.Id, StringComparison.Ordinal))
             {
                 isHistoryLoading = true;
+                RaiseCommandStates();
             }
         }).ConfigureAwait(false);
         try
@@ -4234,6 +4264,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
                 CanLoadOlderHistory = threadItemsCursor is not null || threadTurnsCursor is not null;
                 isHistoryLoading = false;
+                RaiseCommandStates();
                 HistoryStatusText = IsHistoryStale
                     ? "History synchronization was incomplete. Refresh to load a consistent transcript."
                     : completionStatusText ?? "Read-only history. Join explicitly before sending or controlling this conversation.";
@@ -4267,6 +4298,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     && string.Equals(SelectedThread?.Id, thread.Id, StringComparison.Ordinal))
                 {
                     isHistoryLoading = false;
+                    RaiseCommandStates();
                 }
             }).ConfigureAwait(false);
         }
@@ -4283,7 +4315,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         OwnerSnapshot owner = CaptureOwnerSnapshot();
-        await OnUiAsync(() => isHistoryLoading = true).ConfigureAwait(false);
+        await OnUiAsync(() =>
+        {
+            isHistoryLoading = true;
+            RaiseCommandStates();
+        }).ConfigureAwait(false);
         try
         {
             ThreadItemsPage? page = cursor is null ? null : await bridge.ListThreadItemsAsync(
@@ -4325,6 +4361,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             await OnUiAsync(() =>
             {
                 isHistoryLoading = false;
+                RaiseCommandStates();
                 if (IsCurrentOwner(owner) && SelectedThread?.Id == thread.Id)
                 {
                     DrainPendingHistoryEvents(owner, thread.Id);
@@ -6088,7 +6125,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         string composerSnapshot = ComposerText;
-        string text = UnescapeFinalFileToken(composerSnapshot);
+        string text = IsMcpArgumentDraft(composerSnapshot)
+            ? composerSnapshot
+            : UnescapeFinalFileToken(composerSnapshot);
         SlashCommandParseResult parseResult = slashCommandParser.Parse(text);
         switch (parseResult.Kind)
         {
@@ -6235,6 +6274,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     : PendingAttachments.Count == 1 ? "Attached 1 file." : $"Attached {PendingAttachments.Count} files."
                 : markdown.ToSafeText(text);
             ChatItemViewModel? optimisticItem = null;
+            long modeRevision = Interlocked.Read(ref selectedModeRevision);
             await OnUiAsync(() =>
             {
                 if (IsCurrentOwner(owner) && !IsRecovering && ReferenceEquals(bridge, turnBridge))
@@ -6290,22 +6330,25 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 bool dispatchAllowed = false;
                 await OnUiAsync(() =>
                 {
-                    if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge)
-                        || !IsExpectedTargetCurrent() || (forceStartTurn && Status.TurnId is not null)
-                        || approvalFence is null || !CanDispatchThreadApproval(approvalFence)
-                        || !CanSendWithRecoveredPermissions(targetThreadId))
+                    lock (permissionRecoveryGate)
                     {
-                        return;
-                    }
+                        if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge)
+                            || modeRevision != Interlocked.Read(ref selectedModeRevision)
+                            || !IsExpectedTargetCurrent() || (forceStartTurn && Status.TurnId is not null)
+                            || approvalFence is null || !CanDispatchThreadApproval(approvalFence)
+                            || !TryBeginPermissionRecovery(operationId, targetThreadId, request))
+                        {
+                            return;
+                        }
 
-                    if (optimisticItem is not null)
-                    {
-                        inFlightMutations[operationId] = optimisticItem;
+                        if (optimisticItem is not null)
+                        {
+                            inFlightMutations[operationId] = optimisticItem;
+                        }
+                        RecordThreadApprovalDispatch(request);
+                        BeginLocalTurnStart(operationId, owner, targetThreadId);
+                        dispatchAllowed = true;
                     }
-                    permissionRecovery.Begin(operationId, targetThreadId, request, GetSelectedEffectivePermissions());
-                    RecordThreadApprovalDispatch(request);
-                    BeginLocalTurnStart(operationId, owner, targetThreadId);
-                    dispatchAllowed = true;
                 }).ConfigureAwait(false);
                 if (!dispatchAllowed)
                 {
@@ -6321,7 +6364,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 string startedTurnId = await turnBridge.StartTurnAsync(request, lifetime.Token).ConfigureAwait(false);
                 await OnUiAsync(() =>
                 {
-                    permissionRecovery.End(operationId, outcomeUnknown: false);
+                    EndPermissionRecovery(operationId, outcomeUnknown: false);
                     if (IsCurrentOwner(owner))
                     {
                         if (implementPlan)
@@ -6432,7 +6475,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             {
                 await OnUiAsync(() =>
                 {
-                    permissionRecovery.End(operationId, outcomeUnknown: false);
+                    EndPermissionRecovery(operationId, outcomeUnknown: false);
                     CompletePendingLocalTurnStart(operationId);
                 }).ConfigureAwait(false);
             }
@@ -6548,7 +6591,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         await OnUiAsync(() =>
         {
-            permissionRecovery.End(operationId, outcomeUnknown: true);
+            EndPermissionRecovery(operationId, outcomeUnknown: true);
             NotifyPermissionRecoveryChanged();
             if (inFlightMutations.Remove(operationId, out ChatItemViewModel? item))
             {
@@ -7989,7 +8032,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         if (!invocation.IsImmediateWhileTurnActive && targetThreadId is not null)
         {
-            if (permissionRecoverySnapshot is not null)
+            if (HasPermissionRecoverySnapshot)
             {
                 await ShowSlashFailureAsync("Verify or discard the held commands before issuing another command.").ConfigureAwait(false);
                 return false;
@@ -8002,7 +8045,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             invocation,
             targetThreadId,
             Status.TurnId is not null,
-            pendingApprovalMode is not null || permissionRecoverySnapshot is not null || permissionRecovery.IsHeld(targetThreadId));
+            pendingApprovalMode is not null || HasPermissionRecoverySnapshotOrHold(targetThreadId));
         if (decision.Kind is SlashCommandQueueDecisionKind.QueueFull or SlashCommandQueueDecisionKind.Rejected)
         {
             await ShowSlashFailureAsync(decision.Message).ConfigureAwait(false);
@@ -8109,7 +8152,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 SlashCommandId.Review => await ExecuteReviewAsync(targetThreadId!, invocation.Arguments, dispatchFence).ConfigureAwait(false),
                 SlashCommandId.Fast => await ExecuteFastAsync(targetThreadId!).ConfigureAwait(false),
                 SlashCommandId.Model => await ExecuteModelAsync(invocation.Arguments).ConfigureAwait(false),
-                SlashCommandId.Plan => await ExecutePlanAsync(targetThreadId, invocation.Arguments, dispatchFence).ConfigureAwait(false),
+                SlashCommandId.Plan => await ExecutePlanAsync(targetThreadId, invocation, dispatchFence).ConfigureAwait(false),
                 SlashCommandId.Reasoning => await ExecuteReasoningAsync(targetThreadId!, invocation.Arguments).ConfigureAwait(false),
                 SlashCommandId.IdeContext => await ExecuteIdeContextAsync().ConfigureAwait(false),
                 SlashCommandId.Init => await ExecuteInitAsync().ConfigureAwait(false),
@@ -9048,11 +9091,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     // Argumentless /plan needs no conversation: a null target enables the threadless composer,
     // whose selection moves to the conversation created from it. /plan <prompt> always has one.
-    private async Task<bool> ExecutePlanAsync(string? threadId, string arguments, long goalStopFence)
+    private async Task<bool> ExecutePlanAsync(string? threadId, SlashCommandInvocation invocation, long goalStopFence)
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         IWorkerBridge turnBridge = bridge;
-        string prompt = arguments.Trim();
+        string prompt = invocation.Arguments.Trim();
         string? blocker = prompt.Length > 0 && threadId is not null
             ? GetCollaborationModeBlocker(threadId, forcePlanMode: true)
             : IsPlanModeAvailable ? null : PlanModeHelpText;
@@ -9104,6 +9147,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return false;
         }
 
+        long modeRevision = Interlocked.Read(ref selectedModeRevision);
         (StartTurnRequest request, ThreadApprovalDispatchFence? approvalFence) =
             await CreateStartTurnRequestAsync(threadId, prompt, forcePlanMode: true).ConfigureAwait(false);
         if (!IsCurrentOwner(owner)
@@ -9121,13 +9165,29 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         StampOwner(request, owner);
         Guid operationId = Guid.NewGuid();
         bool dispatchAllowed = false;
+        bool restoreBeforeDispatch = false;
         await OnUiAsync(() =>
         {
-            if (IsCurrentOwner(owner) && !IsRecovering && ReferenceEquals(bridge, turnBridge)
-                && approvalFence is not null && CanDispatchThreadApproval(approvalFence)
-                && CanSendWithRecoveredPermissions(threadId))
+            lock (permissionRecoveryGate)
             {
-                permissionRecovery.Begin(operationId, threadId, request, GetSelectedEffectivePermissions());
+                if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
+                {
+                    return;
+                }
+
+                if (approvalFence is null || !CanDispatchThreadApproval(approvalFence)
+                    || modeRevision != Interlocked.Read(ref selectedModeRevision))
+                {
+                    restoreBeforeDispatch = true;
+                    return;
+                }
+
+                if (!TryBeginPermissionRecovery(operationId, threadId, request))
+                {
+                    restoreBeforeDispatch = HasPermissionRecoverySnapshotOrHold(threadId);
+                    return;
+                }
+
                 RecordThreadApprovalDispatch(request);
                 BeginLocalTurnStart(operationId, owner, threadId);
                 dispatchAllowed = true;
@@ -9136,7 +9196,26 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (!dispatchAllowed)
         {
             await OnUiAsync(() => Items.Remove(planPrompt)).ConfigureAwait(false);
-            await ShowThreadApprovalDispatchBlockedAsync(owner, threadId).ConfigureAwait(false);
+            if (restoreBeforeDispatch)
+            {
+                bool restored = false;
+                await OnUiAsync(() =>
+                {
+                    if (IsCurrentOwner(owner))
+                    {
+                        restored = slashCommandCoordinator.TryRestoreFront(threadId, invocation);
+                    }
+                }).ConfigureAwait(false);
+                await ShowSlashStatusAsync(restored
+                    ? modeRevision != Interlocked.Read(ref selectedModeRevision)
+                        ? "Plan prompt held because the conversation mode changed while it was being prepared."
+                        : "Plan prompt held until the reported permissions are reviewed."
+                    : "The Plan prompt was not dispatched because permissions changed, and the queue is full.").ConfigureAwait(false);
+            }
+            else
+            {
+                await ShowThreadApprovalDispatchBlockedAsync(owner, threadId).ConfigureAwait(false);
+            }
             return false;
         }
 
@@ -9145,7 +9224,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             string planTurnId = await turnBridge.StartTurnAsync(request, lifetime.Token).ConfigureAwait(false);
             await OnUiAsync(() =>
             {
-                permissionRecovery.End(operationId, outcomeUnknown: false);
+                    EndPermissionRecovery(operationId, outcomeUnknown: false);
                 if (!IsCurrentOwner(owner))
                 {
                     return;
@@ -9174,7 +9253,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             // so the turn/started notification can identify the turn.
             await OnUiAsync(() =>
             {
-                permissionRecovery.End(operationId, outcomeUnknown: true);
+                EndPermissionRecovery(operationId, outcomeUnknown: true);
                 NotifyPermissionRecoveryChanged();
                 MarkLocalTurnStartOutcomeUnknown(operationId);
             }).ConfigureAwait(false);
@@ -9184,7 +9263,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             await OnUiAsync(() =>
             {
-                permissionRecovery.End(operationId, outcomeUnknown: false);
+                EndPermissionRecovery(operationId, outcomeUnknown: false);
                 CompletePendingLocalTurnStart(operationId);
             }).ConfigureAwait(false);
         }
@@ -9461,8 +9540,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if ((SelectedThread is not null && (!IsThreadJoined || !IsThreadApprovalAccountResolved
                 || threadApprovalSelectionLoading || pendingThreadApprovalSave is not null))
             || IsGoalStopUnresolved
-            || permissionRecoverySnapshot is not null
-            || permissionRecovery.IsHeld(SelectedThread?.Id)
+            || HasPermissionRecoverySnapshotOrHold(SelectedThread?.Id)
             || pendingApprovalMode is not null
             || Status.TurnId is not null
             || Interlocked.CompareExchange(ref drainingSlashQueue, 1, 0) != 0)
@@ -9499,8 +9577,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 while (IsCurrentOwner(owner)
                     && goalFenceVersion == CaptureGoalStopFenceVersion()
                     && !IsGoalStopUnresolved
-                    && permissionRecoverySnapshot is null
-                    && !permissionRecovery.IsHeld(executionThreadId)
+                    && !HasPermissionRecoverySnapshotOrHold(executionThreadId)
                     && await CanSendWithRecoveredPermissionsAsync(executionThreadId).ConfigureAwait(false)
                     && pendingApprovalMode is null
                     && (SelectedThread is null || (IsThreadJoined && IsThreadApprovalAccountResolved
@@ -10014,7 +10091,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
         }).ConfigureAwait(false);
 
-        if (applied && reconnected && IsNotificationCurrent(notification) && permissionRecoverySnapshot is not null)
+        if (applied && reconnected && IsNotificationCurrent(notification) && HasPermissionRecoverySnapshot)
         {
             await RefreshPermissionRecoveryOwnerAsync(NotificationOwner(notification)).ConfigureAwait(false);
         }
@@ -11602,53 +11679,61 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void SetInteractionAuthStatus(InteractionAuthStatus status, OwnerSnapshot owner)
     {
-        if (status.SnapshotRevision > 0)
+        lock (interactionAuthSnapshotGate)
         {
-            bool gatewayCurrent = status.SnapshotRevision >= lastGatewayAuthSnapshotRevision;
-            bool mcpCurrent = status.SnapshotRevision >= lastMcpAuthSnapshotRevision;
-            if (!gatewayCurrent && !mcpCurrent)
+            if (!IsCurrentOwner(owner))
             {
                 return;
             }
 
-            if (gatewayCurrent)
+            if (status.SnapshotRevision > 0)
             {
-                lastGatewayAuthSnapshotRevision = status.SnapshotRevision;
+                bool gatewayCurrent = status.SnapshotRevision >= lastGatewayAuthSnapshotRevision;
+                bool mcpCurrent = status.SnapshotRevision >= lastMcpAuthSnapshotRevision;
+                if (!gatewayCurrent && !mcpCurrent)
+                {
+                    return;
+                }
+
+                if (gatewayCurrent)
+                {
+                    lastGatewayAuthSnapshotRevision = status.SnapshotRevision;
+                }
+
+                if (mcpCurrent)
+                {
+                    lastMcpAuthSnapshotRevision = status.SnapshotRevision;
+                }
+
+                if (interactionAuthStatus is { } current && (!gatewayCurrent || !mcpCurrent))
+                {
+                    status = CombineInteractionAuthStatus(gatewayCurrent ? status : current, mcpCurrent ? status : current);
+                }
             }
 
-            if (mcpCurrent)
+            interactionAuthStatus = status;
+            if (InteractionAuthStatus is null)
             {
-                lastMcpAuthSnapshotRevision = status.SnapshotRevision;
+                InteractionAuthStatus = new InteractionAuthStatusPresentationViewModel(
+                    status,
+                    markdown,
+                    server => StartMcpOAuthLoginAsync(server, owner),
+                    operationId => DismissMcpOAuthLoginAsync(operationId, owner),
+                    actionId => OpenAuthorizationUrlAsync(actionId, owner),
+                    threadId => IsCurrentMcpThread(threadId, owner));
+            }
+            else
+            {
+                InteractionAuthStatus.Update(status);
             }
 
-            if (interactionAuthStatus is { } current && (!gatewayCurrent || !mcpCurrent))
-            {
-                status = CombineInteractionAuthStatus(gatewayCurrent ? status : current, mcpCurrent ? status : current);
-            }
+            OnPropertyChanged(nameof(InteractionAuthStatus));
+            OnPropertyChanged(nameof(HasInteractionAuthStatus));
+            ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
+            LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
+            CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
+            OpenGatewayAuthorizationCommand.RaiseCanExecuteChanged();
         }
-
-        interactionAuthStatus = status;
-        if (InteractionAuthStatus is null)
-        {
-            InteractionAuthStatus = new InteractionAuthStatusPresentationViewModel(
-                status,
-                markdown,
-                server => StartMcpOAuthLoginAsync(server, owner),
-                operationId => DismissMcpOAuthLoginAsync(operationId, owner),
-                actionId => OpenAuthorizationUrlAsync(actionId, owner),
-                threadId => IsCurrentMcpThread(threadId, owner));
-        }
-        else
-        {
-            InteractionAuthStatus.Update(status);
-        }
-
-        OnPropertyChanged(nameof(InteractionAuthStatus));
-        OnPropertyChanged(nameof(HasInteractionAuthStatus));
-        ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
-        LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
-        CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
-        OpenGatewayAuthorizationCommand.RaiseCanExecuteChanged();
     }
 
     private bool CanReadGatewayOAuth()
@@ -12035,31 +12120,39 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void SetGatewayOAuthStatusPreservingMcpRows(InteractionAuthStatus gatewayStatus, OwnerSnapshot owner)
     {
-        if (gatewayStatus.SnapshotRevision > 0)
+        lock (interactionAuthSnapshotGate)
         {
-            if (gatewayStatus.SnapshotRevision < lastGatewayAuthSnapshotRevision)
+            if (!IsCurrentOwner(owner))
             {
                 return;
             }
 
-            lastGatewayAuthSnapshotRevision = gatewayStatus.SnapshotRevision;
-        }
+            if (gatewayStatus.SnapshotRevision > 0)
+            {
+                if (gatewayStatus.SnapshotRevision < lastGatewayAuthSnapshotRevision)
+                {
+                    return;
+                }
 
-        InteractionAuthStatus merged = CombineInteractionAuthStatus(gatewayStatus, interactionAuthStatus ?? gatewayStatus);
-        interactionAuthStatus = merged;
-        if (InteractionAuthStatus is null)
-        {
-            SetInteractionAuthStatus(merged, owner);
-            return;
-        }
+                lastGatewayAuthSnapshotRevision = gatewayStatus.SnapshotRevision;
+            }
 
-        InteractionAuthStatus.UpdateGatewayStatus(merged);
-        OnPropertyChanged(nameof(InteractionAuthStatus));
-        OnPropertyChanged(nameof(HasInteractionAuthStatus));
-        ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
-        LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
-        CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
-        OpenGatewayAuthorizationCommand.RaiseCanExecuteChanged();
+            InteractionAuthStatus merged = CombineInteractionAuthStatus(gatewayStatus, interactionAuthStatus ?? gatewayStatus);
+            interactionAuthStatus = merged;
+            if (InteractionAuthStatus is null)
+            {
+                SetInteractionAuthStatus(merged, owner);
+                return;
+            }
+
+            InteractionAuthStatus.UpdateGatewayStatus(merged);
+            OnPropertyChanged(nameof(InteractionAuthStatus));
+            OnPropertyChanged(nameof(HasInteractionAuthStatus));
+            ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
+            LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
+            CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
+            OpenGatewayAuthorizationCommand.RaiseCanExecuteChanged();
+        }
     }
 
     private Task OpenGatewayAuthorizationAsync()
@@ -12100,6 +12193,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 if (IsCurrentMcpThread(expectedThreadId, owner) && CanStartMcpLogin()
                     && selectionGeneration == Interlocked.Read(ref selectedThreadGeneration))
                 {
+                    // The Worker notification may beat the RPC response. Expand before
+                    // dispatch so an early status update cannot leave its action hidden.
+                    IsInteractionAuthStatusExpanded = true;
                     login = bridge.StartMcpOAuthLoginAsync(
                         StampOwner(new StartMcpOAuthLoginRequest
                         {
@@ -13545,14 +13641,21 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void UpdateAccountCore(AccountStatus value)
     {
-        bool wasSuspended = announcementsSuspended;
-        announcementsSuspended = value.State != AccountState.SignedIn;
-        if (announcementsSuspended && (!wasSuspended || value.State is AccountState.SignedOut or AccountState.SigningIn))
+        bool refreshWorkspaceAnnouncements;
+        lock (announcementStateGate)
         {
-            InvalidateWorkspaceAnnouncements();
+            bool wasSuspended = announcementsSuspended;
+            announcementsSuspended = value.State != AccountState.SignedIn;
+            if (announcementsSuspended && (!wasSuspended || value.State is AccountState.SignedOut or AccountState.SigningIn))
+            {
+                InvalidateWorkspaceAnnouncements();
+            }
+
+            refreshWorkspaceAnnouncements = !announcementsSuspended && wasSuspended
+                && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval;
         }
-        else if (!announcementsSuspended && wasSuspended
-            && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+
+        if (refreshWorkspaceAnnouncements)
         {
             _ = RefreshWorkspaceAnnouncementsAsync();
         }
@@ -13693,6 +13796,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         OpenConversationTextCommand?.RaiseCanExecuteChanged();
         LoadOlderHistoryCommand?.RaiseCanExecuteChanged();
         RefreshHistoryCommand?.RaiseCanExecuteChanged();
+        UseReportedPermissionsCommand?.RaiseCanExecuteChanged();
+        RefreshPermissionRecoveryCommand?.RaiseCanExecuteChanged();
+        DiscardPermissionRecoveryCommand?.RaiseCanExecuteChanged();
         RefreshAttachmentsCommand?.RaiseCanExecuteChanged();
         RaiseThreadReadStateCommandStates();
         RestoreQuarantinedDraftCommand?.RaiseCanExecuteChanged();
@@ -14723,7 +14829,10 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
 {
     private readonly Func<string, ApprovalDecision, string?, Task> resolver;
     private ITimer? deadlineTimer;
-    private int deadlineStopped;
+    private const int DeadlinePending = 0;
+    private const int DeadlineWarning = 1;
+    private const int DeadlineStopped = 2;
+    private int deadlineState;
     private int resolving;
 
     internal (string Thread, string Turn, string Item)? GroupKey { get; }
@@ -14735,11 +14844,7 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
     public bool ShowTitle => IsHumanCommand || IsAdditionalApproval;
 
     [DataMember]
-    public bool IsDeadlineWarning
-    {
-        get => field;
-        private set => SetProperty(ref field, value);
-    }
+    public bool IsDeadlineWarning => Volatile.Read(ref deadlineState) == DeadlineWarning;
 
     public ApprovalViewModel(
         ApprovalRequest request,
@@ -14758,17 +14863,22 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
         if (request.ExpiresAtUtc is DateTimeOffset expires)
         {
             TimeSpan untilWarning = expires - clock.GetUtcNow() - TimeSpan.FromMinutes(1);
-            IsDeadlineWarning = untilWarning <= TimeSpan.Zero;
-            if (!IsDeadlineWarning)
+            if (untilWarning <= TimeSpan.Zero)
+            {
+                deadlineState = DeadlineWarning;
+            }
+            else
             {
                 deadlineTimer = clock.CreateTimer(_ =>
                 {
-                    if (Volatile.Read(ref deadlineStopped) == 0)
+                    // Stopping is terminal, even if disposal races an in-flight notification.
+                    if (Interlocked.CompareExchange(ref deadlineState, DeadlineWarning, DeadlinePending) == DeadlinePending)
                     {
-                        IsDeadlineWarning = true;
+                        OnPropertyChanged(nameof(IsDeadlineWarning));
                     }
                     Interlocked.Exchange(ref deadlineTimer, null)?.Dispose();
-                }, null, untilWarning, Timeout.InfiniteTimeSpan);
+                }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                deadlineTimer.Change(untilWarning, Timeout.InfiniteTimeSpan);
             }
         }
         bool isJapanese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ja";
@@ -14938,8 +15048,12 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
-        Interlocked.Exchange(ref deadlineStopped, 1);
+        int previous = Interlocked.Exchange(ref deadlineState, DeadlineStopped);
         Interlocked.Exchange(ref deadlineTimer, null)?.Dispose();
+        if (previous == DeadlineWarning)
+        {
+            OnPropertyChanged(nameof(IsDeadlineWarning));
+        }
         GC.SuppressFinalize(this);
     }
 

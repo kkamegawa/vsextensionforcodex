@@ -24,7 +24,7 @@ public sealed partial class ViewModelTests
             viewModel.NextWorkspaceAnnouncementCommand.Execute(null);
             await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementTitle == "first");
 
-            viewModel.DismissWorkspaceAnnouncementCommand.Execute(null);
+            viewModel.DismissWorkspaceAnnouncementCommand.Execute(viewModel.WorkspaceAnnouncementActionId);
             await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementTitle == "second");
             Assert.AreEqual(1, settings.Settings.DismissedWorkspaceAnnouncementKeys.Count);
             Assert.AreEqual(64, settings.Settings.DismissedWorkspaceAnnouncementKeys[0].Length);
@@ -52,7 +52,7 @@ public sealed partial class ViewModelTests
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope", "first"));
 
-        viewModel.DismissWorkspaceAnnouncementCommand.Execute(null);
+        viewModel.DismissWorkspaceAnnouncementCommand.Execute(viewModel.WorkspaceAnnouncementActionId);
         ManagedWorkspaceAnnouncements changed = Snapshot(3, "scope", "replacement");
         changed.IsStale = true;
         await bridge.PublishWorkspaceAnnouncementsAsync(changed);
@@ -76,7 +76,7 @@ public sealed partial class ViewModelTests
         await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope", "first"));
-        viewModel.DismissWorkspaceAnnouncementCommand.Execute(null);
+        viewModel.DismissWorkspaceAnnouncementCommand.Execute(viewModel.WorkspaceAnnouncementActionId);
         await WaitForAnnouncementAsync(() => !viewModel.HasWorkspaceAnnouncement);
         Assert.AreEqual(0, settings.Settings.DismissedWorkspaceAnnouncementKeys.Count);
 
@@ -202,10 +202,110 @@ public sealed partial class ViewModelTests
         await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope", "first"));
-        viewModel.DismissWorkspaceAnnouncementCommand.Execute(null);
+        viewModel.DismissWorkspaceAnnouncementCommand.Execute(viewModel.WorkspaceAnnouncementActionId);
         await WaitForAnnouncementAsync(() => !viewModel.HasWorkspaceAnnouncement);
         Assert.AreEqual(1024, settings.Settings.DismissedWorkspaceAnnouncementKeys.Count);
         Assert.IsFalse(settings.Settings.DismissedWorkspaceAnnouncementKeys.Contains("0"));
+    }
+
+    [TestMethod]
+    public async Task WorkspaceAnnouncements_ConfirmedRemovalInvalidatesDismissal()
+    {
+        var settings = new MemorySettingsStore(new ExtensionSettings());
+        var bridge = new FakeWorkerBridge();
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: settings);
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope", "first"));
+        viewModel.DismissWorkspaceAnnouncementCommand.Execute(viewModel.WorkspaceAnnouncementActionId);
+        await WaitForAnnouncementAsync(() => !viewModel.HasWorkspaceAnnouncement);
+        Assert.AreEqual(1, settings.Settings.DismissedWorkspaceAnnouncementKeys.Count);
+
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(2, "scope"));
+        Assert.AreEqual(0, settings.Settings.DismissedWorkspaceAnnouncementKeys.Count);
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(3, "scope", "first"));
+        Assert.AreEqual("first", viewModel.WorkspaceAnnouncementTitle);
+    }
+
+    [TestMethod]
+    public async Task WorkspaceAnnouncements_ScopeChangeKeepsPersistedDismissalsAcrossStaleSnapshots()
+    {
+        var settings = new MemorySettingsStore(new ExtensionSettings());
+        var bridge = new FakeWorkerBridge();
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: settings);
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope-a", "first"));
+        viewModel.DismissWorkspaceAnnouncementCommand.Execute(viewModel.WorkspaceAnnouncementActionId);
+        await WaitForAnnouncementAsync(() => !viewModel.HasWorkspaceAnnouncement);
+        string persistedKey = settings.Settings.DismissedWorkspaceAnnouncementKeys.Single();
+
+        ManagedWorkspaceAnnouncements staleB = Snapshot(2, "scope-b", "second");
+        staleB.IsStale = true;
+        await bridge.PublishWorkspaceAnnouncementsAsync(staleB);
+        Assert.AreEqual(persistedKey, settings.Settings.DismissedWorkspaceAnnouncementKeys.Single());
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(3, "scope-b", "second"));
+        Assert.AreEqual(persistedKey, settings.Settings.DismissedWorkspaceAnnouncementKeys.Single());
+
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(4, "scope-a", "first"));
+        Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
+        Assert.AreEqual(persistedKey, settings.Settings.DismissedWorkspaceAnnouncementKeys.Single());
+    }
+
+    [TestMethod]
+    public async Task WorkspaceAnnouncements_DismissalRejectsAnActionForAReplacedNotice()
+    {
+        int validations = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ValidateAnnouncementHandler = _ =>
+            {
+                validations++;
+                return Task.FromResult(true);
+            },
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope", "first"));
+        string oldActionId = viewModel.WorkspaceAnnouncementActionId;
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(2, "scope", "replacement"));
+
+        viewModel.DismissWorkspaceAnnouncementCommand.Execute(oldActionId);
+        await Task.Delay(50);
+
+        Assert.AreEqual(0, validations);
+        Assert.AreEqual("replacement", viewModel.WorkspaceAnnouncementTitle);
+    }
+
+    [TestMethod]
+    public async Task WorkspaceAnnouncements_ReconcilesNotificationsWithVerifiedSnapshot()
+    {
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var verified = new TaskCompletionSource<ManagedWorkspaceAnnouncements>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // The test controls completion of the simulated RPC.
+        var bridge = new FakeWorkerBridge
+        {
+            GetWorkspaceAnnouncementsHandler = (_, _) =>
+            {
+                readStarted.TrySetResult();
+                return verified.Task;
+            },
+        };
+#pragma warning restore VSTHRD003
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope", "first"));
+
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.Checking });
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await readStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(3, "scope", "newer"));
+        verified.SetResult(Snapshot(2, "scope", "older"));
+
+        await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementTitle == "newer");
+        Assert.AreEqual("newer", viewModel.WorkspaceAnnouncementTitle);
     }
 
     private sealed class FailingAnnouncementSettingsStore : IExtensionSettingsStore

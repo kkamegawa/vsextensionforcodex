@@ -32,6 +32,7 @@ public sealed partial class CodexSessionService
 
         try
         {
+            using ThreadSelectionLease permissionSelection = BeginThreadSelection(context);
             EffectiveThreadPermissions? sourcePermissions = effectiveThreadPermissions;
             if (!TryBuildReviewThreadParameters(
                     context, request.ThreadId, sourcePermissions,
@@ -59,8 +60,38 @@ public sealed partial class CodexSessionService
             string createdThreadId = GetString(created.GetProperty("thread"), "id")
                 ?? throw new InvalidOperationException("The review conversation did not report an ID.");
             EffectiveThreadPermissions createdPermissions = ReadEffectiveThreadPermissions(created, createdThreadId);
+            bool permissionsReconciled;
+            lock (turnStateLock)
+            {
+                permissionsReconciled = TryCompleteThreadSelectionLocked(
+                    context, createdThreadId, created, permissionSelection.Revision, out createdPermissions, complete: false);
+            }
+
             ReadEffectiveTurnSettings(created, out string? reasoningEffort, out string? serviceTier);
             ThreadSummary thread = ReadThread(created.GetProperty("thread"), createdPermissions.Approval, reasoningEffort, serviceTier);
+            void ReconcileCreatedThreadPermissions()
+            {
+                lock (turnStateLock)
+                {
+                    if (IsCurrent(context)
+                        && TryCompleteThreadSelectionLocked(
+                            context, thread.Id, created, permissionSelection.Revision, out createdPermissions))
+                    {
+                        thread.EffectiveApprovalState = createdPermissions.Approval;
+                    }
+                    else
+                    {
+                        thread.EffectiveApprovalState = UnknownThreadApprovalState(thread.Id);
+                    }
+                }
+            }
+
+            if (!permissionsReconciled)
+            {
+                thread.EffectiveApprovalState = UnknownThreadApprovalState(thread.Id);
+                return ReviewCreatedNotStarted(thread, "The conversation selection changed while the review conversation was being created.");
+            }
+
             string? modelId = thread.EffectiveModelId ?? ReadEffectiveModelId(created);
             if (!string.Equals(request.ThreadId, ActiveThreadId, StringComparison.Ordinal)
                 || !ReferenceEquals(sourcePermissions, effectiveThreadPermissions))
@@ -96,11 +127,13 @@ public sealed partial class CodexSessionService
             catch (JsonRpcRemoteException ex)
             {
                 WorkerDiagnostics.Write("review/start was rejected in the new conversation", ex);
+                ReconcileCreatedThreadPermissions();
                 return ReviewCreatedNotStarted(thread, "The conversation was created, but the app-server rejected the review.");
             }
             catch (Exception ex) when (IsUnknownOperationOutcome(ex, cancellationToken))
             {
                 WorkerDiagnostics.Write("review/start outcome is unknown in the new conversation", ex);
+                ReconcileCreatedThreadPermissions();
                 lock (turnStateLock)
                 {
                     if (IsCurrent(context))
@@ -126,22 +159,33 @@ public sealed partial class CodexSessionService
             string? rootTurnId = started.TryGetProperty("turn", out turn) ? GetString(turn, "rootTurnId") : null;
             lock (turnStateLock)
             {
-                EnsureCurrent(context);
-                ActiveThreadId = thread.Id;
-                StoreThreadPermissionsLocked(context, thread.Id, ++context.PermissionRevision, createdPermissions);
-                effectiveThreadPermissions = createdPermissions;
-                bool turnIsActive = turnId is not null
-                    && !IsTurnCompletedLocked(context.Generation, thread.Id, turnId, rootTurnId);
-                ActiveTurnId = turnIsActive
-                    ? turnId
-                    : null;
-                activeRootTurnId = turnIsActive ? rootTurnId : null;
+                if (IsCurrent(context) && context.ThreadSelectionRevision == permissionSelection.Revision)
+                {
+                    // Eviction invalidates permission evidence, not the accepted review turn.
+                    _ = TryCompleteThreadSelectionLocked(
+                        context, thread.Id, created, permissionSelection.Revision, out createdPermissions);
+                    thread.EffectiveApprovalState = createdPermissions.Approval;
+                    ActiveThreadId = thread.Id;
+                    effectiveThreadPermissions = createdPermissions;
+                    bool turnIsActive = turnId is not null
+                        && !IsTurnCompletedLocked(context.Generation, thread.Id, turnId, rootTurnId);
+                    ActiveTurnId = turnIsActive
+                        ? turnId
+                        : null;
+                    activeRootTurnId = turnIsActive ? rootTurnId : null;
+                    EffectiveReasoningEffort = reasoningEffort;
+                    EffectiveServiceTier = serviceTier;
+                    effectiveThreadModelId = modelId;
+                    activeThreadInheritsDefaultModel = modelId is null;
+                }
+                else
+                {
+                    // The app-server accepted review/start. Preserve the started result, but do
+                    // not replace a newer local conversation selection or claim old permission evidence.
+                    thread.EffectiveApprovalState = UnknownThreadApprovalState(thread.Id);
+                }
             }
 
-            EffectiveReasoningEffort = reasoningEffort;
-            EffectiveServiceTier = serviceTier;
-            effectiveThreadModelId = modelId;
-            activeThreadInheritsDefaultModel = modelId is null;
             return new StartReviewResult
             {
                 ReviewThreadId = thread.Id,
@@ -277,4 +321,7 @@ public sealed partial class CodexSessionService
 
     private static StartReviewResult ReviewCreatedNotStarted(ThreadSummary thread, string reason)
         => new() { Outcome = ReviewStartOutcome.CreatedNotStarted, CreatedThread = thread, FailureReason = reason };
+
+    private static EffectiveApprovalState UnknownThreadApprovalState(string threadId)
+        => new() { ThreadId = threadId, IsConfirmed = false };
 }

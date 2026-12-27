@@ -760,9 +760,13 @@ public sealed class WorkerRpcOwnerBoundaryTests
             await using var client = new RpcClientChannel(worker);
 
             WorkerStatus status = await worker.ConnectAsync(Options(workspace), CancellationToken.None);
-            await first.EmitNotificationAsync("account/updated", new { authMode = "chatgpt", planType = "plus" });
+            for (int i = 0; i < 500 && first.MethodCount("account/read") < 2; i++)
+            {
+                await Task.Delay(10);
+            }
 
             Assert.AreEqual(WorkerConnectionState.Ready, status.State);
+            Assert.AreEqual(2, first.MethodCount("account/read"), "The startup account update must trigger a verification read after the first read finishes.");
             Assert.IsTrue(session.IsConnectionActive);
             Assert.AreEqual(status.Target!.OwnerGeneration, session.OwnerGeneration);
             Assert.IsFalse(client.Notifications.Any(notification => notification.Value.State == WorkerConnectionState.Degraded));

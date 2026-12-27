@@ -5,6 +5,7 @@ namespace Codex.VisualStudio.Extension;
 
 public sealed partial class ChatViewModel
 {
+    private object permissionRecoveryGate => threadApprovalSelectionGate;
     private PermissionRecoveryState permissionRecovery = new();
     private PermissionRecoverySnapshot? permissionRecoverySnapshot;
     private string? lastConfirmedRecoveryOwner;
@@ -12,6 +13,44 @@ public sealed partial class ChatViewModel
     private OwnerSnapshot? permissionEvidenceOwner;
     private EffectiveApprovalState? permissionEvidence;
     private bool permissionEvidenceConflict;
+
+    private bool HasPermissionRecoverySnapshot
+    {
+        get
+        {
+            lock (permissionRecoveryGate)
+            {
+                return permissionRecoverySnapshot is not null;
+            }
+        }
+    }
+
+    private bool HasPermissionRecoverySnapshotOrHold(string? threadId)
+    {
+        lock (permissionRecoveryGate)
+        {
+            return permissionRecoverySnapshot is not null || permissionRecovery.IsHeld(threadId);
+        }
+    }
+
+    private bool IsPermissionRecoveryHeld(string? threadId)
+    {
+        lock (permissionRecoveryGate)
+        {
+            return permissionRecovery.IsHeld(threadId);
+        }
+    }
+
+    private bool HasPendingPermissionRecoveryChanges
+    {
+        get
+        {
+            lock (permissionRecoveryGate)
+            {
+                return permissionRecovery.HasHolds || permissionRecovery.HasPendingChanges;
+            }
+        }
+    }
 
     private static bool SamePermissionEvidence(EffectiveApprovalState left, EffectiveApprovalState right)
         => left.IsConfirmed == right.IsConfirmed
@@ -29,6 +68,8 @@ public sealed partial class ChatViewModel
     // to the current owner, so evidence from a retired connection cannot win this comparison.
     private void ApplyPermissionEvidence(ThreadSummary thread, EffectiveApprovalState? incoming, bool isResume)
     {
+        lock (permissionRecoveryGate)
+        {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         if (permissionEvidenceOwner != owner || !string.Equals(permissionEvidence?.ThreadId, thread.Id, StringComparison.Ordinal))
         {
@@ -99,6 +140,7 @@ public sealed partial class ChatViewModel
         {
             thread.EffectiveApprovalState = confirmedResume ? permissionEvidence : incoming;
         }
+        }
     }
 
     private sealed record PermissionRecoverySnapshot(
@@ -107,36 +149,47 @@ public sealed partial class ChatViewModel
 
     [DataMember]
     public bool HasPermissionRecoveryHold
-        => permissionRecoverySnapshot is not null || permissionRecovery.IsHeld(SelectedThread?.Id);
+    {
+        get
+        {
+            lock (permissionRecoveryGate)
+            {
+                return permissionRecoverySnapshot is not null || permissionRecovery.IsHeld(SelectedThread?.Id);
+            }
+        }
+    }
 
     [DataMember]
     public string PermissionRecoveryText
     {
         get
         {
-            if (permissionRecoverySnapshot is not null)
+            lock (permissionRecoveryGate)
             {
-                return "Queued input is held until the original account and connection are verified and the queues can be restored. Discard held commands to continue without them.";
-            }
+                if (permissionRecoverySnapshot is not null)
+                {
+                    return "Queued input is held until the original account and connection are verified and the queues can be restored. Discard held commands to continue without them.";
+                }
 
-            EffectiveApprovalState? effective = GetSelectedEffectivePermissions();
-            if (!PermissionRecoveryState.IsConfirmedFor(SelectedThread?.Id ?? string.Empty, effective))
-            {
-                return "Permissions could not be confirmed. Refresh permissions before continuing. Uncertain messages will not be resent.";
-            }
+                EffectiveApprovalState? effective = GetSelectedEffectivePermissions();
+                if (!PermissionRecoveryState.IsConfirmedFor(SelectedThread?.Id ?? string.Empty, effective))
+                {
+                    return "Permissions could not be confirmed. Refresh permissions before continuing. Uncertain messages will not be resent.";
+                }
 
-            string root = ToSafeHeaderText(effective!.WorkspaceRoot);
-            string roots = string.Join(", ", effective.WritableRoots.Select(ToSafeHeaderText));
-            string details = string.IsNullOrEmpty(effective.ApprovalPolicyDetails)
-                ? string.Empty : $" ({ToSafeHeaderText(effective.ApprovalPolicyDetails)})";
-            if (!string.IsNullOrEmpty(effective.SandboxPolicyDetails))
-            {
-                details += $" ({ToSafeHeaderText(effective.SandboxPolicyDetails)})";
-            }
+                string root = ToSafeHeaderText(effective!.WorkspaceRoot);
+                string roots = string.Join(", ", effective.WritableRoots.Select(ToSafeHeaderText));
+                string details = string.IsNullOrEmpty(effective.ApprovalPolicyDetails)
+                    ? string.Empty : $" ({ToSafeHeaderText(effective.ApprovalPolicyDetails)})";
+                if (!string.IsNullOrEmpty(effective.SandboxPolicyDetails))
+                {
+                    details += $" ({ToSafeHeaderText(effective.SandboxPolicyDetails)})";
+                }
 
-            return $"Queued input is held. Reported permissions: {EffectiveApprovalModeText}{details}. "
-                + $"Workspace: {root}. Writable roots: {(roots.Length == 0 ? "none reported" : roots)}. "
-                + "Review these permissions before continuing. Uncertain messages will not be resent.";
+                return $"Queued input is held. Reported permissions: {EffectiveApprovalModeText}{details}. "
+                    + $"Workspace: {root}. Writable roots: {(roots.Length == 0 ? "none reported" : roots)}. "
+                    + "Review these permissions before continuing. Uncertain messages will not be resent.";
+            }
         }
     }
 
@@ -152,9 +205,7 @@ public sealed partial class ChatViewModel
     private void InitializePermissionRecoveryCommands()
     {
         UseReportedPermissionsCommand = new AsyncCommand(UseReportedPermissionsAsync, CanUseReportedPermissions);
-        RefreshPermissionRecoveryCommand = new AsyncCommand(RefreshPermissionRecoveryAsync,
-            () => permissionRecoverySnapshot is null && SelectedThread is not null && IsThreadJoined
-                && Status.State == WorkerConnectionState.Ready && !IsRecovering);
+        RefreshPermissionRecoveryCommand = new AsyncCommand(RefreshPermissionRecoveryAsync, CanRefreshPermissionRecovery);
         DiscardPermissionRecoveryCommand = new AsyncCommand(DiscardPermissionRecoveryAsync, () => HasPermissionRecoveryHold);
     }
 
@@ -171,31 +222,75 @@ public sealed partial class ChatViewModel
     }
 
     private bool CanUseReportedPermissions()
-        => permissionRecoverySnapshot is null && IsThreadJoined && !IsRecovering
-            && !isHistoryLoading && !IsHistoryStale && Status.State == WorkerConnectionState.Ready
-            && SelectedThread is { } thread && permissionRecovery.IsHeld(thread.Id)
-            && PermissionRecoveryState.IsConfirmedFor(thread.Id, GetSelectedEffectivePermissions())
-            && !string.IsNullOrWhiteSpace(GetSelectedEffectivePermissions()?.ScopeFingerprint);
+    {
+        lock (permissionRecoveryGate)
+        {
+            return permissionRecoverySnapshot is null && IsThreadJoined && !IsRecovering
+                && !isHistoryLoading && !IsHistoryStale && Status.State == WorkerConnectionState.Ready
+                && SelectedThread is { } thread && permissionRecovery.IsHeld(thread.Id)
+                && PermissionRecoveryState.IsConfirmedFor(thread.Id, GetSelectedEffectivePermissions())
+                && !string.IsNullOrWhiteSpace(GetSelectedEffectivePermissions()?.ScopeFingerprint);
+        }
+    }
+
+    private bool CanRefreshPermissionRecovery()
+    {
+        lock (permissionRecoveryGate)
+        {
+            return permissionRecoverySnapshot is null && SelectedThread is not null && IsThreadJoined
+                && Status.State == WorkerConnectionState.Ready && !IsRecovering;
+        }
+    }
 
     private bool CanSendWithRecoveredPermissions(string? threadId)
     {
-        if (permissionRecoverySnapshot is not null)
+        lock (permissionRecoveryGate)
         {
-            return false;
-        }
+            if (permissionRecoverySnapshot is not null)
+            {
+                return false;
+            }
 
-        if (threadId is null)
+            if (threadId is null)
+            {
+                return true;
+            }
+
+            bool allowed = permissionRecovery.CanSend(threadId, GetSelectedEffectivePermissions());
+            if (!allowed)
+            {
+                NotifyPermissionRecoveryChanged();
+            }
+
+            return allowed;
+        }
+    }
+
+    private bool TryBeginPermissionRecovery(Guid operationId, string threadId, StartTurnRequest request)
+    {
+        lock (permissionRecoveryGate)
         {
+            if (permissionRecoverySnapshot is not null || !permissionRecovery.CanSend(threadId, GetSelectedEffectivePermissions()))
+            {
+                if (permissionRecovery.IsHeld(threadId))
+                {
+                    NotifyPermissionRecoveryChanged();
+                }
+
+                return false;
+            }
+
+            permissionRecovery.Begin(operationId, threadId, request, GetSelectedEffectivePermissions());
             return true;
         }
+    }
 
-        bool allowed = permissionRecovery.CanSend(threadId, GetSelectedEffectivePermissions());
-        if (!allowed)
+    private void EndPermissionRecovery(Guid operationId, bool outcomeUnknown)
+    {
+        lock (permissionRecoveryGate)
         {
-            NotifyPermissionRecoveryChanged();
+            permissionRecovery.End(operationId, outcomeUnknown);
         }
-
-        return allowed;
     }
 
     private async Task<bool> CanSendWithRecoveredPermissionsAsync(string? threadId)
@@ -228,30 +323,35 @@ public sealed partial class ChatViewModel
 
     private async Task UseReportedPermissionsAsync()
     {
-        if (SelectedThread is not { } thread)
+        ThreadSummary? thread;
+        lock (permissionRecoveryGate)
         {
-            return;
-        }
+            thread = SelectedThread;
+            if (thread is null)
+            {
+                return;
+            }
 
-        EffectiveApprovalState? effective = GetSelectedEffectivePermissions();
-        if (effective is null || string.IsNullOrWhiteSpace(effective.ScopeFingerprint) || !CanUseReportedPermissions())
-        {
-            return;
-        }
+            EffectiveApprovalState? effective = GetSelectedEffectivePermissions();
+            if (effective is null || string.IsNullOrWhiteSpace(effective.ScopeFingerprint) || !CanUseReportedPermissions())
+            {
+                return;
+            }
 
-        if (RequiresReportedPermissionConfirmation(effective))
-        {
-            threadApprovalSelectionRevision++;
-            ClearApprovalModeConfirmation();
-            pendingReportedPermissionConfirmation = ReportedPermissionConfirmation.From(effective);
-            BeginApprovalModeConfirmation(FindApprovalMode(ApprovalModeCatalog.FullAccessId)!, startsNewThread: false);
-            ApprovalModeConfirmationText = "The reported permissions may allow broad access or operations without approval prompts. Use these permissions?";
-            return;
-        }
+            if (RequiresReportedPermissionConfirmation(effective))
+            {
+                threadApprovalSelectionRevision++;
+                ClearApprovalModeConfirmation();
+                pendingReportedPermissionConfirmation = ReportedPermissionConfirmation.From(effective);
+                BeginApprovalModeConfirmation(FindApprovalMode(ApprovalModeCatalog.FullAccessId)!, startsNewThread: false);
+                ApprovalModeConfirmationText = "The reported permissions may allow broad access or operations without approval prompts. Use these permissions?";
+                return;
+            }
 
-        if (!permissionRecovery.UseReported(thread.Id, effective))
-        {
-            return;
+            if (!permissionRecovery.UseReported(thread.Id, effective))
+            {
+                return;
+            }
         }
 
         NotifyPermissionRecoveryChanged();
@@ -261,7 +361,7 @@ public sealed partial class ChatViewModel
     private async Task RefreshPermissionRecoveryAsync()
     {
         if (SelectedThread is not { } thread || !IsThreadJoined || IsRecovering
-            || Status.State != WorkerConnectionState.Ready || permissionRecoverySnapshot is not null)
+            || Status.State != WorkerConnectionState.Ready || HasPermissionRecoverySnapshot)
         {
             return;
         }
@@ -297,6 +397,8 @@ public sealed partial class ChatViewModel
 
     private Task DiscardPermissionRecoveryAsync()
     {
+        lock (permissionRecoveryGate)
+        {
         var discarded = new HashSet<string>(permissionRecovery.DiscardHolds(), StringComparer.Ordinal);
         if (permissionRecoverySnapshot is { } snapshot)
         {
@@ -319,6 +421,7 @@ public sealed partial class ChatViewModel
 
         NotifyPermissionRecoveryChanged();
         return Task.CompletedTask;
+        }
     }
 
     private async Task RefreshPermissionRecoveryOwnerAsync(OwnerSnapshot owner)
@@ -351,6 +454,8 @@ public sealed partial class ChatViewModel
 
     private void CapturePermissionRecoveryOnDisconnect()
     {
+        lock (permissionRecoveryGate)
+        {
         pendingRecoveryOwner = null;
         permissionRecovery.Disconnected();
         if (pendingApprovalMode is not null && SelectedThread is { } selected)
@@ -371,10 +476,13 @@ public sealed partial class ChatViewModel
             settings.ExperimentalApiEnabled, permissionRecovery, slashCommandCoordinator.TakeForRecovery());
         permissionRecovery = new PermissionRecoveryState();
         NotifyPermissionRecoveryChanged();
+        }
     }
 
     private void TryRestorePermissionRecovery(AccountStatus account)
     {
+        lock (permissionRecoveryGate)
+        {
         if (account.State == AccountState.SignedOut)
         {
             if (permissionRecovery.HasHolds || permissionRecovery.HasPendingChanges || pendingApprovalMode is not null)
@@ -423,10 +531,13 @@ public sealed partial class ChatViewModel
         pendingRecoveryOwner = (CaptureOwnerSnapshot(), account.RecoveryOwnerIdentity);
         lastConfirmedRecoveryOwner = account.RecoveryOwnerIdentity;
         RestorePermissionRecoveryForReadyConnection();
+        }
     }
 
     private void RestorePermissionRecoveryForReadyConnection()
     {
+        lock (permissionRecoveryGate)
+        {
         if (permissionRecoverySnapshot is not { } snapshot
             || Status.State is not (WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval))
         {
@@ -452,10 +563,13 @@ public sealed partial class ChatViewModel
         permissionRecovery = snapshot.State;
         permissionRecoverySnapshot = null;
         NotifyPermissionRecoveryChanged();
+        }
     }
 
     private void ReconcilePermissionRecovery(string threadId, OwnerSnapshot owner)
     {
+        lock (permissionRecoveryGate)
+        {
         if (!IsCurrentOwner(owner) || !string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal)
             || IsHistoryStale || isHistoryLoading)
         {
@@ -464,6 +578,7 @@ public sealed partial class ChatViewModel
 
         permissionRecovery.Reconcile(threadId, GetSelectedEffectivePermissions());
         NotifyPermissionRecoveryChanged();
+        }
     }
 
     private void NotifyPermissionRecoveryChanged()

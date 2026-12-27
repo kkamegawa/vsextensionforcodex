@@ -1291,15 +1291,21 @@ public sealed class McpServerAuthPresentationViewModel : ObservableObject
     {
         statusRevision++;
         IsLoginChoice = false;
-        operationId = status.State == InteractionAuthState.LoginPending ? status.OperationId : null;
+        bool hasLiveAuthorizationAction = !string.IsNullOrWhiteSpace(status.OperationId)
+            && !string.IsNullOrWhiteSpace(status.OpenAuthorizationActionId);
+        operationId = status.State == InteractionAuthState.LoginPending || hasLiveAuthorizationAction
+            ? status.OperationId
+            : null;
         serverName = status.ServerName;
         safeDisplayServerName = markdown.ToSafeText(status.DisplayServerName.Length == 0 ? status.ServerName : status.DisplayServerName).Trim();
         UpdateRegistrationIdentity(status.HasRegistrationIdentity, status.EnvironmentId, status.DisplayEnvironmentId, status.ThreadId ?? ThreadId, markdown);
         State = status.State;
         StatusText = markdown.ToSafeText(status.Message ?? status.State.ToString()).Trim();
         OriginDisplay = markdown.ToSafeText(status.OriginDisplay ?? string.Empty).Trim();
-        authorizationActionId = status.State is not (InteractionAuthState.Authenticated or InteractionAuthState.Failed
-            or InteractionAuthState.Unavailable) ? status.OpenAuthorizationActionId : null;
+        authorizationActionId = hasLiveAuthorizationAction
+            || status.State is not (InteractionAuthState.Authenticated or InteractionAuthState.Failed or InteractionAuthState.Unavailable)
+                ? status.OpenAuthorizationActionId
+                : null;
         OnPropertyChanged(nameof(CanDismiss));
         OnPropertyChanged(nameof(CanOpenAuthorization));
         OnPropertyChanged(nameof(CanStartLogin));
