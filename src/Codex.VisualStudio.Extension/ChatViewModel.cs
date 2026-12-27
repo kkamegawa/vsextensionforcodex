@@ -2891,11 +2891,24 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         get
         {
-            EffectiveApprovalState? effective = SelectedThread is { } selected
-                ? string.Equals(Status.ThreadId, selected.Id, StringComparison.Ordinal)
-                    ? GetSelectedEffectivePermissions() ?? selected.EffectiveApprovalState
-                    : selected.EffectiveApprovalState
-                : Status.EffectiveApprovalState;
+            EffectiveApprovalState? effective;
+            if (SelectedThread is { } selected)
+            {
+                effective = GetSelectedEffectivePermissions();
+                if (effective is null
+                    && string.Equals(Status.ThreadId, selected.Id, StringComparison.Ordinal)
+                    && Status.EffectiveApprovalState is { ThreadId: null } displayOnlyStatus)
+                {
+                    effective = displayOnlyStatus;
+                }
+
+                effective ??= selected.EffectiveApprovalState;
+            }
+            else
+            {
+                effective = Status.EffectiveApprovalState;
+            }
+
             if (effective is null)
             {
                 return "Not reported by the app-server";

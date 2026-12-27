@@ -9062,6 +9062,8 @@ public sealed partial class ViewModelTests
         });
 
         Assert.AreEqual("Permission profile: server-profile", vm.EffectiveApprovalModeText);
+        Assert.IsNull(typeof(ChatViewModel).GetMethod("GetSelectedEffectivePermissions", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(vm, null), "A status value without its conversation ID is display-only and cannot authorize permission-sensitive actions.");
 
         vm.SelectedThread = new ThreadSummary
         {
