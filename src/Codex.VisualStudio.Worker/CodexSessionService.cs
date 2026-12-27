@@ -2434,10 +2434,15 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 continue;
             }
 
+            DeliveredPromptHistoryProjection? deliveredPrompt = itemType == "functionCallOutput"
+                ? DeliveredPromptHistoryProjectionReader.Read(item, GetBoundedString(item, "output", MaxHistoryTextBytes))
+                : null;
             AgentMessageDisplayDecision? displayDecision = itemType == "agentMessage"
                 ? ReadAgentMessageDisplayDecision(item, context.FeatureTier)
                 : null;
-            string? rawHistoryText = ReadHistoryText(item, itemType);
+            string? rawHistoryText = deliveredPrompt is { } promptProjection
+                ? promptProjection.Text
+                : ReadHistoryText(item, itemType);
             string? displayHistoryText = rawHistoryText is null
                 ? null
                 : ProjectHistoryDisplayText(itemType, rawHistoryText, displayDecision);
@@ -2449,6 +2454,12 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 Text = displayHistoryText is null ? null : redactor.Redact(displayHistoryText),
                 AgentMessageDisplayDecision = displayDecision,
                 FileEnvironment = itemType == "agentMessage" ? ReadMessageFileEnvironment(item) : null,
+                PromptKind = deliveredPrompt?.Kind ?? ThreadHistoryPromptKind.None,
+                PromptSourceThreadId = deliveredPrompt?.SourceThreadId is { } historySourceThreadId
+                    && Encoding.UTF8.GetByteCount(historySourceThreadId) <= MaxAttachmentIdentityBytes
+                        ? redactor.Redact(historySourceThreadId)
+                        : null,
+                IsSteer = GetBoolean(item, "isSteer") == true,
                 StartedAtMs = GetInt64(item, "startedAtMs") ?? GetInt64(entry, "startedAtMs"),
                 CompletedAtMs = GetInt64(item, "completedAtMs") ?? GetInt64(entry, "completedAtMs"),
             };
@@ -2494,7 +2505,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 };
             }
 
-            historyItem.Parts = displayDecision is { Mode: not AgentMessageDisplayMode.Show }
+            historyItem.Parts = deliveredPrompt is not null || displayDecision is { Mode: not AgentMessageDisplayMode.Show }
                 ? []
                 : ProjectHistoryParts(context, item, itemType, rawHistoryText);
             items.Add(historyItem);
@@ -7513,6 +7524,42 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     {
         string? itemType = GetString(item, "type");
         string? itemId = GetString(item, "id");
+        if (itemType == "functionCallOutput")
+        {
+            DeliveredPromptHistoryProjection? deliveredPrompt = DeliveredPromptHistoryProjectionReader.Read(
+                item,
+                GetBoundedString(item, "output", MaxHistoryTextBytes));
+            if (!isCompleted)
+            {
+                // Only recognized scheduled or delegated deliveries need envelope suppression.
+                // Ordinary tool results continue through their existing notification path.
+                return deliveredPrompt is not null;
+            }
+
+            if (deliveredPrompt is { } prompt)
+            {
+                await EmitAsync(
+                    new ConversationEvent
+                    {
+                        Kind = ConversationEventKind.ItemCompleted,
+                        ThreadId = threadId,
+                        TurnId = turnId,
+                        ItemId = itemId,
+                        Text = prompt.Text is null ? null : redactor.Redact(prompt.Text),
+                        PromptKind = prompt.Kind,
+                        PromptSourceThreadId = prompt.SourceThreadId is { } liveSourceThreadId
+                            && Encoding.UTF8.GetByteCount(liveSourceThreadId) <= MaxAttachmentIdentityBytes
+                                ? redactor.Redact(liveSourceThreadId)
+                                : null,
+                        IsSteer = GetBoolean(item, "isSteer") == true,
+                        StartedAtMs = GetInt64(item, "startedAtMs"),
+                        CompletedAtMs = GetInt64(item, "completedAtMs"),
+                    },
+                    cancellationToken).ConfigureAwait(false);
+                return true;
+            }
+        }
+
         if (itemType == "contextCompaction")
         {
             await EmitContextCompactedAsync(
@@ -8479,7 +8526,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             throw InvalidHistoryResponse();
         }
 
-        string? preview = GetBoundedString(thread, "preview", MaxThreadPreviewBytes);
+        string? preview = DeliveredPromptHistoryProjectionReader.ProjectUnattributedText(
+            GetBoundedString(thread, "preview", MaxThreadPreviewBytes));
         string? sectionId = null;
         string? sectionName = null;
         if (thread.TryGetProperty("section", out JsonElement section) && section.ValueKind == JsonValueKind.Object)
@@ -8490,7 +8538,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         return new ThreadSummary
         {
             Id = threadId,
-            Name = GetBoundedString(thread, "name", MaxThreadPreviewBytes),
+            Name = DeliveredPromptHistoryProjectionReader.ProjectUnattributedText(
+                GetBoundedString(thread, "name", MaxThreadPreviewBytes)),
             Preview = preview,
             Cwd = DisplayThreadWorkingDirectory(GetString(thread, "cwd")),
             UpdatedAt = thread.TryGetProperty("updatedAt", out JsonElement updated) && updated.TryGetInt64(out long value) ? value : null,

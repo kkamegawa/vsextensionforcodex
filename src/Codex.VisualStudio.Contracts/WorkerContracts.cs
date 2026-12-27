@@ -973,6 +973,28 @@ public sealed class ThreadHistoryItem
 
     [DataMember]
     public MessageFileEnvironment? FileEnvironment { get; set; }
+
+    [DataMember]
+    public ThreadHistoryPromptKind PromptKind { get; set; }
+
+    [DataMember]
+    public string? PromptSourceThreadId { get; set; }
+
+    [DataMember]
+    public bool IsSteer { get; set; }
+}
+
+[DataContract]
+public enum ThreadHistoryPromptKind
+{
+    [EnumMember]
+    None,
+
+    [EnumMember]
+    Scheduled,
+
+    [EnumMember]
+    Delegated,
 }
 
 [DataContract]
@@ -1970,6 +1992,11 @@ public sealed class ConversationEvent
     public AgentMessageDisplayDecision? AgentMessageDisplayDecision { get; set; }
 
     public MessageFileEnvironment? FileEnvironment { get; set; }
+    public ThreadHistoryPromptKind PromptKind { get; set; }
+
+    public string? PromptSourceThreadId { get; set; }
+
+    public bool IsSteer { get; set; }
 }
 
 public sealed class ApprovalRequest

@@ -87,7 +87,7 @@ public sealed partial class ChatViewModel
             await ApplyTranscriptDisplayDecisionOverridesAsync(items, thread.Id, owner).ConfigureAwait(false);
             items.Reverse();
             string title = GetConversationTextTitle(thread);
-            string text = ConversationTextFormatter.Format(title, timeProvider.GetUtcNow(), items, markdown);
+            string text = ConversationTextFormatter.Format(title, timeProvider.GetUtcNow(), items, markdown, IsJapaneseUi);
             path = conversationTextStore.Write(ToArtifactOwner(owner), text);
             await ConversationTextDocuments.OpenAsync(path, title.Replace("%", string.Empty, StringComparison.Ordinal), conversationTextStore.Remove, cancellation.Token).ConfigureAwait(false);
             await SetConversationTextStatusAsync(string.Empty).ConfigureAwait(false);
@@ -240,8 +240,18 @@ public sealed partial class ChatViewModel
     private static ArtifactPreviewOwner ToArtifactOwner(OwnerSnapshot owner)
         => new(owner.StatePartitionFingerprint, owner.OwnerGeneration, owner.ConnectionGeneration);
 
-    internal static string GetHistoryRole(ThreadHistoryItem item)
+    internal static string GetHistoryRole(ThreadHistoryItem item, bool isJapaneseUi = false)
     {
+        if (item.PromptKind == ThreadHistoryPromptKind.Scheduled)
+        {
+            return isJapaneseUi ? "定期タスク" : "Scheduled task";
+        }
+
+        if (item.PromptKind == ThreadHistoryPromptKind.Delegated)
+        {
+            return isJapaneseUi ? "委任されたプロンプト" : "Delegated prompt";
+        }
+
         string type = item.Type.ToLowerInvariant();
         return item.IsActiveMcpToolCall ? "MCP tool"
             : item.ErrorReason is not null ? "Error"

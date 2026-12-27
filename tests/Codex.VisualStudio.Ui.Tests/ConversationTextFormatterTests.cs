@@ -7,6 +7,58 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed class ConversationTextFormatterTests
 {
     [TestMethod]
+    public void Format_ProjectsDeliveredPromptLabelsAndNeverIncludesScheduledMetadata()
+    {
+        string snapshot = ConversationTextFormatter.Format(
+            "Conversation",
+            DateTimeOffset.UnixEpoch,
+            [
+                new ThreadHistoryItem
+                {
+                    Id = "scheduled-item",
+                    Type = "functionCallOutput",
+                    PromptKind = ThreadHistoryPromptKind.Scheduled,
+                    Text = "Refresh the report.",
+                },
+                new ThreadHistoryItem
+                {
+                    Id = "malformed-scheduled-item",
+                    Type = "functionCallOutput",
+                    PromptKind = ThreadHistoryPromptKind.Scheduled,
+                    Text = null,
+                },
+                new ThreadHistoryItem
+                {
+                    Id = "delegated-item",
+                    Type = "functionCallOutput",
+                    PromptKind = ThreadHistoryPromptKind.Delegated,
+                    PromptSourceThreadId = "source-thread-17",
+                    Text = "Check the implementation.",
+                },
+            ],
+            new SafeMarkdownService());
+
+        StringAssert.Contains(snapshot, "--- Scheduled task ---");
+        StringAssert.Contains(snapshot, "Refresh the report.");
+        StringAssert.Contains(snapshot, "--- Delegated prompt ---");
+        Assert.IsFalse(snapshot.Contains("source-thread-17", StringComparison.Ordinal));
+        StringAssert.Contains(snapshot, "Check the implementation.");
+
+        string japaneseSnapshot = ConversationTextFormatter.Format(
+            "会話",
+            DateTimeOffset.UnixEpoch,
+            [new ThreadHistoryItem
+            {
+                Id = "malformed-scheduled-item",
+                Type = "functionCallOutput",
+                PromptKind = ThreadHistoryPromptKind.Scheduled,
+            }],
+            new SafeMarkdownService(),
+            isJapaneseUi: true);
+        StringAssert.Contains(japaneseSnapshot, "--- 定期タスク ---");
+    }
+
+    [TestMethod]
     public void Format_NormalizesServerLineEndingsForTheVisualStudioEditor()
     {
         string snapshot = ConversationTextFormatter.Format(

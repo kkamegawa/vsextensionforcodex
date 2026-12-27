@@ -282,6 +282,81 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task TranscriptSearchUsesOnlyTheDeliveredPromptProjection()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ListThreadItemsHandler = (_, _) => Task.FromResult(new ThreadItemsPage
+            {
+                Items =
+                [
+                    new ThreadHistoryItem
+                    {
+                        Id = "scheduled-prompt",
+                        TurnId = "turn-1",
+                        Type = "functionCallOutput",
+                        PromptKind = ThreadHistoryPromptKind.Scheduled,
+                        Text = "Refresh the report.",
+                        IsSteer = true,
+                    },
+                    new ThreadHistoryItem
+                    {
+                        Id = "malformed-scheduled-prompt",
+                        TurnId = "turn-1",
+                        Type = "functionCallOutput",
+                        PromptKind = ThreadHistoryPromptKind.Scheduled,
+                        Text = null,
+                    },
+                ],
+            }),
+        };
+        using ChatViewModel vm = await CreateJoinedViewModelAsync(bridge);
+
+        vm.TranscriptSearchText = "Refresh the report";
+        await RunCommandAsync(vm.SearchTranscriptCommand);
+        Assert.AreEqual(1, vm.TranscriptSearchResults.Count);
+        Assert.AreEqual("定期タスク", vm.TranscriptSearchResults.Single().Role);
+        Assert.AreEqual("Refresh the report.", vm.TranscriptSearchResults.Single().Text.TrimEnd());
+
+        vm.TranscriptSearchText = "private-memory-sentinel";
+        await RunCommandAsync(vm.SearchTranscriptCommand);
+        Assert.AreEqual(0, vm.TranscriptSearchResults.Count, "Suppressed scheduling metadata must not be searchable.");
+
+        vm.TranscriptSearchText = "malformed-run-sentinel";
+        await RunCommandAsync(vm.SearchTranscriptCommand);
+        Assert.AreEqual(0, vm.TranscriptSearchResults.Count, "A malformed scheduled prompt must not fall back to its raw output.");
+    }
+
+    [TestMethod]
+    public async Task LiveMalformedScheduledPromptShowsOnlyItsLocalizedSourceLabel()
+    {
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = await CreateJoinedViewModelAsync(bridge);
+        var value = new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ThreadId = vm.SelectedThread!.Id,
+            TurnId = "turn-live",
+            ItemId = "malformed-scheduled-live",
+            PromptKind = ThreadHistoryPromptKind.Scheduled,
+            Text = null,
+            IsSteer = true,
+        };
+        MethodInfo eventHandler = typeof(ChatViewModel).GetMethod("OnConversationEventAsync", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("Could not find OnConversationEventAsync.");
+
+        await (Task)eventHandler.Invoke(vm, [Notification(value, vm.Status)])!;
+        await (Task)eventHandler.Invoke(vm, [Notification(value, vm.Status)])!;
+
+        ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "malformed-scheduled-live");
+        Assert.AreEqual("定期タスク", item.Role);
+        Assert.IsTrue(string.IsNullOrWhiteSpace(item.Text));
+        Assert.AreEqual("turn-live", item.TurnId, "Steered prompts remain attached to the active turn.");
+        Assert.IsTrue(item.IsHistoryCompleted);
+        Assert.IsNotNull(item.HistoryKey);
+    }
+
+    [TestMethod]
     public async Task TranscriptSearch_UsesDisplayApprovedLiveText()
     {
         var bridge = new FakeWorkerBridge();
