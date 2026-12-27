@@ -4,6 +4,15 @@ A Visual Studio extension that runs the local Codex CLI app server from inside t
 
 The extension is an out-of-process `Microsoft.VisualStudio.Extensibility` extension (`net10.0-windows10.0.22621.0`) that starts a `net10.0` worker process. The worker owns the `codex app-server` subprocess and talks to it with newline-delimited JSON-RPC over stdio. No credentials are handled inside Visual Studio; sign-in happens in the Codex CLI.
 
+## What's new with Codex CLI 0.179.0
+
+The recommended CLI is still **0.177.3**. The minimum remains **0.171.0**.
+
+- **Command approvals** — Individual command requests require a fresh decision. A warning appears before a pending approval expires.
+- **Permissions after reconnecting** — If Codex cannot confirm a permission change when you resume, fork or reconnect to a conversation, queued messages stay on hold.
+- **MCP sign-in** — Type `/mcp login` followed by a space to see registered server names. You can check `/mcp status` while a turn is running.
+- **Managed workspaces** — Read administrator announcements one at a time and dismiss each when you are done.
+
 ## How to use
 
 [![How to use Codex for Visual Studio](https://img.youtube.com/vi/J5mvALbV8Mk/0.jpg)](https://youtu.be/J5mvALbV8Mk)
