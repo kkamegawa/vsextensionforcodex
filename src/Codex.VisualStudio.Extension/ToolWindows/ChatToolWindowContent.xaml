@@ -1266,6 +1266,7 @@
                       Style="{StaticResource SmallRoundButtonStyle}"
                       AutomationProperties.Name="{Binding WorkspaceAnnouncementNextText}" />
               <Button Content="{Binding WorkspaceAnnouncementDismissText}" Command="{Binding DismissWorkspaceAnnouncementCommand}"
+                      CommandParameter="{Binding WorkspaceAnnouncementActionId}"
                       Style="{StaticResource SmallRoundButtonStyle}"
                       AutomationProperties.Name="{Binding WorkspaceAnnouncementDismissText}" />
             </WrapPanel>
