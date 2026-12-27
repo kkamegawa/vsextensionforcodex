@@ -8,7 +8,10 @@ public sealed partial class CodexSessionServiceTests
 {
     [TestMethod]
     [DataRow("0.178.0", true, true)]
+    [DataRow("0.179.0-alpha.1", true, true)]
     [DataRow("0.179.0", true, false)]
+    [DataRow("0.179.1", true, false)]
+    [DataRow("0.180.0", true, false)]
     [DataRow("0.178.0", false, false)]
     [DataRow("0.179.0", false, false)]
     public async Task LegacyPeerApprovalWarningPrecedesSessionGrant(

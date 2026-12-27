@@ -13,6 +13,7 @@ public static class SupportedCodexVersions
     public const string Tier174 = "0.174.0";
     public const string Tier175 = "0.175.0";
     public const string Tier180 = "0.180.0";
+    public const string LegacyApprovalRetryWarningThreshold = "0.179.0";
 }
 
 // The features a connection may use. Computed once per connection from the initialize userAgent.
@@ -56,6 +57,9 @@ public sealed class CodexCliVersion
     public static CodexCliVersion MinimumSupported { get; } = Parse(SupportedCodexVersions.Minimum);
 
     public static CodexCliVersion Target { get; } = Parse(SupportedCodexVersions.Target);
+
+    public static CodexCliVersion LegacyApprovalRetryWarningThreshold { get; } =
+        Parse(SupportedCodexVersions.LegacyApprovalRetryWarningThreshold);
 
     private static CodexCliVersion Tier170Minimum { get; } = Parse(SupportedCodexVersions.Tier170);
 

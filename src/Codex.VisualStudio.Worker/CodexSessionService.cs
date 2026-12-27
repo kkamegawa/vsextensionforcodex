@@ -5220,7 +5220,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         request.Choices = isHumanCommand ? Array.Empty<ApprovalChoice>() : choices.Choices;
         if (isCommand && classification.Kind == CommandApprovalKind.Command && !classification.HasCallback
             && choices.TryResolveDecision("acceptForSession", out _)
-            && (context.PeerVersion is null || context.PeerVersion.CompareTo(CodexCliVersion.Target) < 0))
+            && (context.PeerVersion is null
+                || context.PeerVersion.CompareTo(CodexCliVersion.LegacyApprovalRetryWarningThreshold) < 0))
         {
             const string warning = "This server may execute retries without a separate approval prompt.";
             request.Reason = string.IsNullOrWhiteSpace(request.Reason) ? warning : request.Reason + "\n" + warning;
