@@ -333,6 +333,11 @@ public sealed partial class ChatViewModel
                     {
                         owner = CaptureOwnerSnapshot();
                         bool ownerChanged = gatewayAnnouncementRequestedOwner != owner;
+                        if (ownerChanged)
+                        {
+                            ResetGatewayAnnouncementRefreshState();
+                        }
+
                         if (periodic && gatewayWorkspaceAnnouncement is null)
                         {
                             return;
@@ -680,6 +685,7 @@ public sealed partial class ChatViewModel
         {
             // Wait for a fresh Worker snapshot after account verification before accepting notifications.
             announcementEpoch++;
+            ResetGatewayAnnouncementRefreshState();
             announcementAwaitingSnapshot = true;
             pendingAnnouncementSnapshots.Clear();
             pendingAnnouncementOwner = CaptureOwnerSnapshot();
@@ -692,6 +698,7 @@ public sealed partial class ChatViewModel
         lock (announcementStateGate)
         {
             announcementEpoch++;
+            ResetGatewayAnnouncementRefreshState();
             announcementAwaitingSnapshot = false;
             pendingAnnouncementSnapshots.Clear();
             pendingAnnouncementOwner = null;
@@ -707,6 +714,14 @@ public sealed partial class ChatViewModel
             invalidatedPersistentDismissals.Clear();
             ClearWorkspaceAnnouncements();
         }
+    }
+
+    private void ResetGatewayAnnouncementRefreshState()
+    {
+        gatewayAnnouncementRequestedOwner = null;
+        gatewayAnnouncementLastReadAt = null;
+        gatewayAnnouncementConsecutiveFailures = 0;
+        gatewayAnnouncementFirstFailureAt = null;
     }
 
     private async Task RefreshWorkspaceAnnouncementAccountAsync()

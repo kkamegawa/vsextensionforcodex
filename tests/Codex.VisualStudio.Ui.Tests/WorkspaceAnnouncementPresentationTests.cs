@@ -121,6 +121,39 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task GatewayWorkspaceAnnouncement_SameOwnerInvalidationAllowsImmediateRefresh()
+    {
+        int readCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            GetGatewayAnnouncementHandler = (_, _) =>
+            {
+                readCount++;
+                return Task.FromResult(new GatewayWorkspaceAnnouncementSnapshot
+                {
+                    ScopeId = "scope",
+                    MessageId = "message",
+                    Message = "Gateway notice",
+                });
+            },
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAnnouncementAsync(() => viewModel.HasWorkspaceAnnouncement);
+        int previousReadCount = readCount;
+
+        System.Reflection.MethodInfo invalidate = typeof(ChatViewModel).GetMethod(
+            "InvalidateWorkspaceAnnouncements",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            ?? throw new InvalidOperationException("Could not find the announcement invalidation method.");
+        invalidate.Invoke(viewModel, null);
+        await RefreshGatewayAnnouncementAsync(viewModel);
+
+        Assert.AreEqual(previousReadCount + 1, readCount);
+    }
+
+    [TestMethod]
     public async Task GatewayWorkspaceAnnouncement_HidesAfterFifteenMinutesOfReadFailures()
     {
         int readCount = 0;
