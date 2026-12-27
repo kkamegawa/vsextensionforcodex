@@ -6106,6 +6106,7 @@ public sealed partial class CodexSessionServiceTests
         var reviewStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var reviewResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         var connection = new RecordingConnection();
+        int threadStarts = 0;
         await using CodexSessionService service = await StartSourceThreadForReviewAsync(
             connection,
             ReviewThreadResponse("thread-review"));
@@ -6117,7 +6118,7 @@ public sealed partial class CodexSessionServiceTests
                 return reviewResponse.Task;
             }
 
-            if (method == "thread/start")
+            if (method == "thread/start" && Interlocked.Increment(ref threadStarts) > 1)
             {
                 return Task.FromResult(ReviewThreadResponse("thread-new"));
             }
