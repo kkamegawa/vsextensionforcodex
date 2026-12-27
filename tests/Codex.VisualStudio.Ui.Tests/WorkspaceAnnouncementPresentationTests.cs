@@ -15,9 +15,14 @@ public sealed partial class ViewModelTests
             Message = "Gateway notice",
         };
         DismissGatewayWorkspaceAnnouncementRequest? dismissed = null;
+        int gatewayReadCount = 0;
         var bridge = new FakeWorkerBridge
         {
-            GetGatewayAnnouncementHandler = (_, _) => Task.FromResult(gateway),
+            GetGatewayAnnouncementHandler = (_, _) =>
+            {
+                gatewayReadCount++;
+                return Task.FromResult(gateway);
+            },
             DismissGatewayAnnouncementHandler = (request, _) =>
             {
                 dismissed = request;
@@ -29,6 +34,11 @@ public sealed partial class ViewModelTests
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
 
         await WaitForAnnouncementAsync(() => viewModel.HasWorkspaceAnnouncement && viewModel.WorkspaceAnnouncementMessage == "Gateway notice");
+        int readsBeforeTransition = gatewayReadCount;
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Busy });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await Task.Delay(50);
+        Assert.AreEqual(readsBeforeTransition, gatewayReadCount, "Busy-to-Ready should respect the one-minute read throttle.");
         string actionId = viewModel.WorkspaceAnnouncementActionId;
         viewModel.DismissWorkspaceAnnouncementCommand.Execute(actionId);
 
@@ -49,9 +59,135 @@ public sealed partial class ViewModelTests
             MessageId = "message-2",
             Message = "New gateway notice",
         };
-        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Busy });
-        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await RefreshGatewayAnnouncementAsync(viewModel, force: true);
         await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementMessage == "New gateway notice");
+    }
+
+    [TestMethod]
+    public async Task GatewayWorkspaceAnnouncement_HidesAfterThreeConsecutiveReadFailures()
+    {
+        int readCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            GetGatewayAnnouncementHandler = (_, _) =>
+            {
+                readCount++;
+                if (readCount > 1)
+                {
+                    throw new InvalidOperationException("Gateway read failed.");
+                }
+
+                return Task.FromResult(new GatewayWorkspaceAnnouncementSnapshot
+                {
+                    ScopeId = "scope",
+                    MessageId = "message",
+                    Message = "Gateway notice",
+                });
+            },
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAnnouncementAsync(() => viewModel.HasWorkspaceAnnouncement);
+
+        await RefreshGatewayAnnouncementAsync(viewModel, force: true);
+        Assert.IsTrue(viewModel.HasWorkspaceAnnouncement);
+        Assert.IsTrue(viewModel.IsWorkspaceAnnouncementStale);
+        await RefreshGatewayAnnouncementAsync(viewModel, force: true);
+        Assert.IsTrue(viewModel.HasWorkspaceAnnouncement);
+        await RefreshGatewayAnnouncementAsync(viewModel, force: true);
+        Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
+    }
+
+    [TestMethod]
+    public async Task GatewayWorkspaceAnnouncement_ThrottlesPeriodicReadsWhenNotVisible()
+    {
+        int readCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            GetGatewayAnnouncementHandler = (_, _) =>
+            {
+                readCount++;
+                return Task.FromResult(new GatewayWorkspaceAnnouncementSnapshot());
+            },
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await Task.Delay(50);
+        int initialReads = readCount;
+        await RefreshGatewayAnnouncementAsync(viewModel, periodic: true);
+        Assert.AreEqual(initialReads, readCount);
+    }
+
+    [TestMethod]
+    public async Task GatewayWorkspaceAnnouncement_SameOwnerInvalidationAllowsImmediateRefresh()
+    {
+        int readCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            GetGatewayAnnouncementHandler = (_, _) =>
+            {
+                readCount++;
+                return Task.FromResult(new GatewayWorkspaceAnnouncementSnapshot
+                {
+                    ScopeId = "scope",
+                    MessageId = "message",
+                    Message = "Gateway notice",
+                });
+            },
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAnnouncementAsync(() => viewModel.HasWorkspaceAnnouncement);
+        int previousReadCount = readCount;
+
+        System.Reflection.MethodInfo invalidate = typeof(ChatViewModel).GetMethod(
+            "InvalidateWorkspaceAnnouncements",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            ?? throw new InvalidOperationException("Could not find the announcement invalidation method.");
+        invalidate.Invoke(viewModel, null);
+        await RefreshGatewayAnnouncementAsync(viewModel);
+
+        Assert.AreEqual(previousReadCount + 1, readCount);
+    }
+
+    [TestMethod]
+    public async Task GatewayWorkspaceAnnouncement_HidesAfterFifteenMinutesOfReadFailures()
+    {
+        int readCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            GetGatewayAnnouncementHandler = (_, _) =>
+            {
+                readCount++;
+                if (readCount > 1)
+                {
+                    throw new InvalidOperationException("Gateway read failed.");
+                }
+
+                return Task.FromResult(new GatewayWorkspaceAnnouncementSnapshot
+                {
+                    ScopeId = "scope",
+                    MessageId = "message",
+                    Message = "Gateway notice",
+                });
+            },
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAnnouncementAsync(() => viewModel.HasWorkspaceAnnouncement);
+        await RefreshGatewayAnnouncementAsync(viewModel, force: true);
+
+        System.Reflection.FieldInfo firstFailureAt = typeof(ChatViewModel).GetField(
+            "gatewayAnnouncementFirstFailureAt",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            ?? throw new InvalidOperationException("Could not find gateway failure timestamp.");
+        firstFailureAt.SetValue(viewModel, DateTimeOffset.UtcNow - TimeSpan.FromMinutes(15));
+        await RefreshGatewayAnnouncementAsync(viewModel, force: true);
+        Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
     }
 
     [TestMethod]
@@ -503,6 +639,15 @@ public sealed partial class ViewModelTests
         return await response.ConfigureAwait(false);
     }
 #pragma warning restore VSTHRD003
+
+    private static async Task RefreshGatewayAnnouncementAsync(ChatViewModel viewModel, bool force = false, bool periodic = false)
+    {
+        System.Reflection.MethodInfo method = typeof(ChatViewModel).GetMethod(
+            "RefreshGatewayWorkspaceAnnouncementAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            ?? throw new InvalidOperationException("Could not find the gateway announcement refresh method.");
+        await (Task)method.Invoke(viewModel, [force, periodic])!;
+    }
 
     private static async Task WaitForAnnouncementAsync(Func<bool> condition)
     {

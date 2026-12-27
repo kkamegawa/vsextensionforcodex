@@ -7,9 +7,12 @@ namespace Codex.VisualStudio.Worker;
 internal sealed class McpToolCallProgressTracker
 {
     internal const int MaximumEarlyItemsPerConnection = 50;
+    internal const int MaximumCompletedTurnsPerConnection = 200;
 
     private readonly object gate = new();
     private readonly HashSet<TurnKey> activeTurns = [];
+    private readonly HashSet<TurnKey> completedTurns = [];
+    private readonly Dictionary<long, Queue<TurnKey>> completedTurnOrder = [];
     private readonly HashSet<ItemKey> startedMcpItems = [];
     private readonly HashSet<ItemKey> discardedItems = [];
     private readonly Dictionary<ItemKey, ProgressValue> latestProgress = [];
@@ -182,6 +185,11 @@ internal sealed class McpToolCallProgressTracker
         var turnKey = new TurnKey(connectionGeneration, ownerGeneration, threadId, turnId);
         lock (gate)
         {
+            if (completedTurns.Contains(turnKey))
+            {
+                return;
+            }
+
             if (activeTurns.Contains(turnKey))
             {
                 return;
@@ -200,6 +208,22 @@ internal sealed class McpToolCallProgressTracker
 
         lock (gate)
         {
+            if (!string.IsNullOrWhiteSpace(turnId))
+            {
+                var completedTurn = new TurnKey(connectionGeneration, ownerGeneration, threadId, turnId);
+                if (completedTurns.Add(completedTurn))
+                {
+                    if (!completedTurnOrder.TryGetValue(connectionGeneration, out Queue<TurnKey>? order))
+                    {
+                        order = new Queue<TurnKey>();
+                        completedTurnOrder.Add(connectionGeneration, order);
+                    }
+
+                    order.Enqueue(completedTurn);
+                    TrimCompletedTurns(connectionGeneration);
+                }
+            }
+
             TurnKey[] turnKeys = activeTurns
                 .Where(key => key.ConnectionGeneration == connectionGeneration
                     && key.OwnerGeneration == ownerGeneration
@@ -239,6 +263,9 @@ internal sealed class McpToolCallProgressTracker
     {
         lock (gate)
         {
+            completedTurns.RemoveWhere(key => key.ConnectionGeneration == connectionGeneration);
+            completedTurnOrder.Remove(connectionGeneration);
+
             activeTurns.RemoveWhere(key => key.ConnectionGeneration == connectionGeneration);
             startedMcpItems.RemoveWhere(key => key.Turn.ConnectionGeneration == connectionGeneration);
             discardedItems.RemoveWhere(key => key.Turn.ConnectionGeneration == connectionGeneration);
@@ -265,6 +292,24 @@ internal sealed class McpToolCallProgressTracker
             ItemKey oldest = earlyItems.MinBy(key => latestProgress[key].Sequence);
             latestProgress.Remove(oldest);
             earlyItems = earlyItems.Where(key => key != oldest).ToArray();
+        }
+    }
+
+    private void TrimCompletedTurns(long connectionGeneration)
+    {
+        if (!completedTurnOrder.TryGetValue(connectionGeneration, out Queue<TurnKey>? order))
+        {
+            return;
+        }
+
+        while (completedTurns.Count(key => key.ConnectionGeneration == connectionGeneration) > MaximumCompletedTurnsPerConnection)
+        {
+            completedTurns.Remove(order.Dequeue());
+        }
+
+        if (order.Count == 0)
+        {
+            completedTurnOrder.Remove(connectionGeneration);
         }
     }
 

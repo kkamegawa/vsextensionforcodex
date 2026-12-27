@@ -309,42 +309,73 @@ internal static class DeliveredPromptHistoryProjectionReader
 
     private static bool ContainsDistinctiveMetadata(string text)
     {
-        bool hasAutomationId = text.Contains("Automation ID:", StringComparison.Ordinal);
-        bool hasAutomationMemory = text.Contains("Automation memory:", StringComparison.Ordinal);
-        bool hasAutomationHeader = text.Contains("Automation:", StringComparison.Ordinal);
-
-        return hasAutomationId
-            || hasAutomationMemory
-            || hasAutomationHeader
-            || ContainsLastRunTimestamp(text)
-            || text.Contains("<automation_id", StringComparison.Ordinal)
-            || text.Contains("<current_time_iso", StringComparison.Ordinal)
-            || text.Contains("<codex_delegation", StringComparison.Ordinal);
-    }
-
-    private static bool ContainsLastRunTimestamp(string text)
-    {
-        const string lastRunPrefix = "Last run:";
-        foreach (string line in text.Split('\n'))
+        foreach (string rawLine in text.Split('\n'))
         {
-            int prefixIndex = line.IndexOf(lastRunPrefix, StringComparison.Ordinal);
-            if (prefixIndex < 0)
+            ReadOnlySpan<char> line = rawLine.AsSpan().TrimStart().TrimEnd('\r');
+            while (true)
             {
-                continue;
+                if (line.StartsWith("…", StringComparison.Ordinal))
+                {
+                    line = line[1..].TrimStart();
+                }
+                else if (line.StartsWith("...", StringComparison.Ordinal))
+                {
+                    line = line[3..].TrimStart();
+                }
+                else
+                {
+                    break;
+                }
             }
 
-            string value = line[(prefixIndex + lastRunPrefix.Length)..].Trim().TrimEnd('\r', '…', '.');
-            if (DateTimeOffset.TryParse(
-                value,
-                System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
-                out _))
+            if (line.StartsWith("Automation ID:", StringComparison.Ordinal)
+                || line.StartsWith("Automation memory:", StringComparison.Ordinal)
+                || line.StartsWith("Automation:", StringComparison.Ordinal)
+                || line.StartsWith("<automation_id", StringComparison.Ordinal)
+                || line.StartsWith("<current_time_iso", StringComparison.Ordinal)
+                || line.StartsWith("<codex_delegation", StringComparison.Ordinal)
+                || IsLastRunTimestampLine(line)
+                || ContainsMultipleMetadataMarkers(line))
             {
                 return true;
             }
         }
 
         return false;
+    }
+
+    private static bool IsLastRunTimestampLine(ReadOnlySpan<char> line)
+    {
+        const string lastRunPrefix = "Last run:";
+        if (!line.StartsWith(lastRunPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        ReadOnlySpan<char> value = line[lastRunPrefix.Length..].Trim();
+        while (!value.IsEmpty && value[^1] is '…' or '.')
+        {
+            value = value[..^1];
+        }
+
+        return DateTimeOffset.TryParse(
+            value.ToString(),
+            System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+            out _);
+    }
+
+    private static bool ContainsMultipleMetadataMarkers(ReadOnlySpan<char> line)
+    {
+        int markerCount = 0;
+        markerCount += line.IndexOf("Automation ID:", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("Automation memory:", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("Automation:", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("Last run:", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("<automation_id", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("<current_time_iso", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("<codex_delegation", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        return markerCount >= 2;
     }
 
     private static string? ReadIdentity(JsonElement item, string propertyName)

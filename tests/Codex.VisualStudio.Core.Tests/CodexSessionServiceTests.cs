@@ -3041,6 +3041,45 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task TurnStartObserverFailureDoesNotDiscardAcceptedTurnResponse()
+    {
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) => method switch
+            {
+                "thread/start" => JsonSerializer.SerializeToElement(new
+                {
+                    thread = new { id = "thread-observer-failure" },
+                    approvalPolicy = "on-request",
+                    approvalsReviewer = "auto_review",
+                    sandbox = new { type = "workspaceWrite" },
+                }),
+                "turn/start" => JsonSerializer.SerializeToElement(new { turn = new { id = "turn-observer-failure" } }),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        await service.StartThreadAsync(CancellationToken.None);
+        service.EffectiveApprovalStateChanged += (state, _) => state.IsDispatchFence
+            ? Task.FromException(new InvalidOperationException("Observer failed."))
+            : Task.CompletedTask;
+
+        string turnId = await service.StartTurnAsync(new StartTurnRequest
+        {
+            ThreadId = "thread-observer-failure",
+            Text = "continue after observer failure",
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "user",
+            SandboxMode = "workspaceWrite",
+        }, CancellationToken.None);
+
+        Assert.AreEqual("turn-observer-failure", turnId);
+        Assert.AreEqual("turn-observer-failure", service.ActiveTurnId);
+        Assert.AreEqual(1, connection.Requests.Count(request => request.Method == "turn/start"));
+    }
+
+    [TestMethod]
     public async Task ExplicitTurnApprovalOverrideInvalidatesWorkerCacheAtDispatchBoundary()
     {
         var turnRequestSent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);

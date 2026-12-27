@@ -149,4 +149,38 @@ public sealed class McpToolCallProgressTrackerTests
         Assert.IsTrue(tracker.TryRecordProgress(7, 6, "thread", "turn", "item", "new connection", out bool shouldEmit));
         Assert.IsTrue(shouldEmit);
     }
+
+    [TestMethod]
+    public void CompletedTurnCannotBeReactivatedByStaleInProgressSnapshot()
+    {
+        var tracker = new McpToolCallProgressTracker();
+        tracker.OnTurnStarted(1, 2, "thread", "turn");
+        Assert.IsTrue(tracker.TryRecordProgress(1, 2, "thread", "turn", "item", "Running", out bool shouldEmit));
+        Assert.IsFalse(shouldEmit);
+
+        tracker.OnTurnCompleted(1, 2, "thread", "turn");
+        tracker.OnTurnStarted(1, 2, "thread", "turn");
+
+        Assert.IsFalse(tracker.TryRecordProgress(1, 2, "thread", "turn", "item", "Stale snapshot", out _));
+        Assert.IsFalse(tracker.TryRestoreActiveMcpToolCall(1, 2, "thread", "turn", "item", out _));
+    }
+
+    [TestMethod]
+    public void CompletedTurnTombstonesAreBoundedPerConnectionAndResettable()
+    {
+        var tracker = new McpToolCallProgressTracker();
+        tracker.OnTurnCompleted(1, 2, "thread", "turn-a");
+        tracker.OnTurnCompleted(3, 4, "thread", "turn-other-connection");
+        for (int index = 0; index < McpToolCallProgressTracker.MaximumCompletedTurnsPerConnection; index++)
+        {
+            tracker.OnTurnCompleted(1, 2, "thread", $"turn-{index}");
+        }
+
+        tracker.OnTurnStarted(1, 2, "thread", "turn-a");
+        Assert.IsTrue(tracker.TryRecordProgress(1, 2, "thread", "turn-a", "item", "eligible after bounded eviction", out _));
+        Assert.IsFalse(tracker.TryRecordProgress(3, 4, "thread", "turn-other-connection", "item", "still tombstoned", out _));
+        tracker.ResetConnection(3);
+        tracker.OnTurnStarted(3, 4, "thread", "turn-other-connection");
+        Assert.IsTrue(tracker.TryRecordProgress(3, 4, "thread", "turn-other-connection", "item", "new connection", out _));
+    }
 }
