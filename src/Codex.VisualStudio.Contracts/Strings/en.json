@@ -53,6 +53,7 @@
   "Diagnostics.TurnError.RateLimitExceeded": "The service rate limit was reached. Try again later.",
   "SlashCommand.ArgumentNoMatches": "No matching slash-command arguments.",
   "SlashCommand.ArgumentChanged": "The composer changed. Review the current text before selecting a completion.",
+  "SlashCommand.StatusDisplayed": "Status displayed in the conversation.",
   "ManagedStartup.SignInRequired": "Your organization's configuration service requires sign-in before Codex can start.",
   "ManagedStartup.SigningIn": "Waiting for browser sign-in to finish. You can cancel this sign-in.",
   "ManagedStartup.SignInCanceled": "Configuration service sign-in was canceled. Connect again to retry.",
