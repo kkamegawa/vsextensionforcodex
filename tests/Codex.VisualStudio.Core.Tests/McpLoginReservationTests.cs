@@ -166,6 +166,7 @@ public sealed partial class CodexSessionServiceTests
     [TestMethod]
     public async Task CanceledTurnStartIgnoresCompletionForPreviouslyKnownTurn()
     {
+        int startCount = 0;
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var response = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         var connection = new RecordingConnection
@@ -174,6 +175,11 @@ public sealed partial class CodexSessionServiceTests
             {
                 if (method == "turn/start")
                 {
+                    if (Interlocked.Increment(ref startCount) == 1)
+                    {
+                        return Task.FromResult(JsonSerializer.SerializeToElement(new { turn = new { id = "old-turn" } }));
+                    }
+
                     started.TrySetResult();
                     return response.Task.WaitAsync(token);
                 }
@@ -185,7 +191,7 @@ public sealed partial class CodexSessionServiceTests
         };
         await using var service = CreateService();
         await service.InitializeAsync(connection, Options(), CancellationToken.None);
-        await service.ResumeThreadAsync("thread-1", CancellationToken.None);
+        await service.StartTurnAsync(new StartTurnRequest { ThreadId = "thread-1", Text = "previous" }, CancellationToken.None);
         await connection.EmitNotificationAsync("turn/started", new { threadId = "thread-1", turn = new { id = "old-turn" } });
         using var cancellation = new CancellationTokenSource();
         Task<string> turn = service.StartTurnAsync(
@@ -365,7 +371,7 @@ public sealed partial class CodexSessionServiceTests
                 {
                     await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
                     {
-                        name = "docs", loginId = "login-a", success = false,
+                        name = "docs", threadId = "thread-1", environmentId = "env-a", loginId = "login-a", success = false,
                     });
                     return JsonSerializer.SerializeToElement(new
                     {
