@@ -8538,8 +8538,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         return new ThreadSummary
         {
             Id = threadId,
-            Name = DeliveredPromptHistoryProjectionReader.ProjectUnattributedText(
-                GetBoundedString(thread, "name", MaxThreadPreviewBytes)),
+            Name = GetBoundedString(thread, "name", MaxThreadPreviewBytes),
             Preview = preview,
             Cwd = DisplayThreadWorkingDirectory(GetString(thread, "cwd")),
             UpdatedAt = thread.TryGetProperty("updatedAt", out JsonElement updated) && updated.TryGetInt64(out long value) ? value : null,

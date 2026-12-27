@@ -309,42 +309,45 @@ internal static class DeliveredPromptHistoryProjectionReader
 
     private static bool ContainsDistinctiveMetadata(string text)
     {
-        bool hasAutomationId = text.Contains("Automation ID:", StringComparison.Ordinal);
-        bool hasAutomationMemory = text.Contains("Automation memory:", StringComparison.Ordinal);
-        bool hasAutomationHeader = text.Contains("Automation:", StringComparison.Ordinal);
-
-        return hasAutomationId
-            || hasAutomationMemory
-            || hasAutomationHeader
-            || ContainsLastRunTimestamp(text)
-            || text.Contains("<automation_id", StringComparison.Ordinal)
-            || text.Contains("<current_time_iso", StringComparison.Ordinal)
-            || text.Contains("<codex_delegation", StringComparison.Ordinal);
-    }
-
-    private static bool ContainsLastRunTimestamp(string text)
-    {
-        const string lastRunPrefix = "Last run:";
-        foreach (string line in text.Split('\n'))
+        foreach (string rawLine in text.Split('\n'))
         {
-            int prefixIndex = line.IndexOf(lastRunPrefix, StringComparison.Ordinal);
-            if (prefixIndex < 0)
+            string line = rawLine.TrimStart().TrimEnd('\r');
+            while (line.StartsWith('…') || line.StartsWith("...", StringComparison.Ordinal))
             {
-                continue;
+                line = line.StartsWith("...", StringComparison.Ordinal)
+                    ? line[3..].TrimStart()
+                    : line[1..].TrimStart();
             }
 
-            string value = line[(prefixIndex + lastRunPrefix.Length)..].Trim().TrimEnd('\r', '…', '.');
-            if (DateTimeOffset.TryParse(
-                value,
-                System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
-                out _))
+            if (line.StartsWith("Automation ID:", StringComparison.Ordinal)
+                || line.StartsWith("Automation memory:", StringComparison.Ordinal)
+                || line.StartsWith("Automation:", StringComparison.Ordinal)
+                || line.StartsWith("<automation_id", StringComparison.Ordinal)
+                || line.StartsWith("<current_time_iso", StringComparison.Ordinal)
+                || line.StartsWith("<codex_delegation", StringComparison.Ordinal)
+                || IsLastRunTimestampLine(line))
             {
                 return true;
             }
         }
 
         return false;
+    }
+
+    private static bool IsLastRunTimestampLine(string line)
+    {
+        const string lastRunPrefix = "Last run:";
+        if (!line.StartsWith(lastRunPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string value = line[lastRunPrefix.Length..].Trim().TrimEnd('…', '.');
+        return DateTimeOffset.TryParse(
+            value,
+            System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+            out _);
     }
 
     private static string? ReadIdentity(JsonElement item, string propertyName)
