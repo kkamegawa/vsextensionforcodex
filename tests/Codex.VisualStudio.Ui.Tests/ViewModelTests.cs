@@ -10511,6 +10511,7 @@ public sealed partial class ViewModelTests
             using var vm = new ChatViewModel(
                 bridge,
                 autoConnect: false,
+                settingsStore: new MemorySettingsStore(new ExtensionSettings { ApprovalModeId = "ask" }),
                 filePickerService: new FakeFilePickerService([filePath]),
                 protectedDirectoryPolicy: new ProtectedDirectoryPolicy([]));
             await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
