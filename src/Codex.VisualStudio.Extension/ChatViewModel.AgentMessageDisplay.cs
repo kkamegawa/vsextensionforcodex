@@ -619,6 +619,7 @@ public sealed partial class ChatViewModel
         try
         {
             DiscardPendingAgentRawText();
+            ClearQuestionCaptureState();
         }
         catch (Exception ex)
         {
