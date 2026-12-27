@@ -278,6 +278,12 @@ public sealed partial class ChatViewModel
                     }
                 }
 
+                // Keep the completion update above, then let errors reach the diagnostic path.
+                if (value.Kind == ConversationEventKind.Error || value.ErrorReason is not null)
+                {
+                    return false;
+                }
+
                 return true;
             }
 
