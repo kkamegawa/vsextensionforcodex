@@ -87,12 +87,14 @@ Both roots are required: local paths for the working directory and attachments a
 
 Codex CLI 0.180.0 is the app-server contract and CI schema target. We recommend 0.177.3 until all required automated and live checks pass.
 
+Feature availability is determined by the connected app-server CLI: local sessions use the local CLI, and remote sessions use the server's CLI. The recommended 0.177.3 may lack some 0.180.0 features. Updating the local CLI does not update a remote peer; its operator must update the CLI on the server host.
+
 - Choose who reviews approvals, or let the server select the default for an eligible Custom session.
 - Follow a long-running MCP task on its tool card.
 - Open file citations from a remote reply when they map to a trusted local file.
-- Dismiss a gateway announcement across clients that share a Codex home and scope.
+- Dismiss gateway announcements when the connected peer runs CLI 0.180.0 or later and has an enrolled gateway with the feature enabled; clients sharing that server's `CODEX_HOME` and scope see the dismissal on refresh.
 - Identify delegated prompts and scheduled runs in conversation history.
-- Preview generated images and open saved files inside the trusted workspace.
+- Preview generated images and open saved files inside the trusted workspace. The stable image item has no authoritative executor identity, so a matching path on another machine cannot prove that it is the same file.
 - Read the effective settings for reasoning summaries and Windows sandbox diagnostics without requesting their origin metadata on supported servers.
 
 See the detailed [Codex CLI setup and usage guide](doc/codex-cli-setup.md#cli-0180-support) for behavior, limitations and the acceptance checklist.
@@ -183,7 +185,11 @@ For CLI versions below 0.179.0 or with an unknown version, session approval warn
 Use `/mcp` to inspect status and `/mcp login` to choose a registration. You can also use `/mcp login <server>` when the name identifies a single registration. Sign-in starts only when no turn is active. Open the authorization page explicitly, or cancel the local wait. The CLI listener may remain active after cancellation. If it is busy, check status and retry manually later. See [slash commands](doc/slash-commands.md).
 
 **How are managed workspace announcements shown?**
-The conversation displays one announcement at a time. Use Next to cycle through them or Dismiss to hide the current one. Announcements are inert text. Gateway-backed account and workspace announcements are dismissed through the app server and the dismissal is stored under its `CODEX_HOME`, shared by clients using the same home and scope. The existing configuration-requirement announcements keep their refresh behavior. See [slash commands and session behavior](doc/slash-commands.md) and the [Codex CLI setup guide](doc/codex-cli-setup.md#cli-0180-support).
+The conversation displays one announcement at a time. Use Next to cycle through them or Dismiss to hide the current one. Announcement links are inert text.
+
+Existing configuration-requirement announcements store dismissals as hashes scoped to the endpoint, account and workspace when stable identity and settings storage are available; otherwise, a dismissal lasts only for the current connection. After a refresh failure, last-known announcements are marked stale and disappear after three consecutive failures or 15 minutes from the first failure. A successful read resets the failure period. Changed content can appear again.
+
+Gateway-backed account and workspace announcements require a connected peer running CLI 0.180.0 or later, an enrolled gateway, and the feature enabled. Dismissal is sent through the app server and stored under its `CODEX_HOME` and gateway scope. Other clients using the same home and scope see the dismissal after refresh; a new publication ID can appear again. See [slash commands and session behavior](doc/slash-commands.md) and the [Codex CLI setup guide](doc/codex-cli-setup.md#cli-0180-support).
 
 **How do I run one of my Codex skills?**
 Type `/` in the chat input. Built-in commands come first, then a `Skills` group listing the skills the
