@@ -88,6 +88,8 @@ internal sealed class BoundedOrderedSet<T>
 
     public int Count => map.Count;
 
+    public IEnumerable<T> Entries => map.Entries.Select(static entry => entry.Key);
+
     public bool Add(T item) => map.TryAdd(item, true);
 
     public bool Contains(T item) => map.ContainsKey(item);
