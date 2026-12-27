@@ -38,7 +38,11 @@ public sealed partial class CodexSessionService
 
     // Called under turnStateLock. A notification received after dispatch wins over the response.
     private EffectiveThreadPermissions CompleteThreadSelectionLocked(
-        ConnectionContext context, string threadId, System.Text.Json.JsonElement result, long revision)
+        ConnectionContext context,
+        string threadId,
+        System.Text.Json.JsonElement result,
+        long revision,
+        bool complete = true)
     {
         EnsureCurrent(context);
         if (context.ThreadSelectionRevision != revision)
@@ -46,9 +50,13 @@ public sealed partial class CodexSessionService
             throw new InvalidOperationException("The selected conversation changed while the operation was running.");
         }
 
-        context.ThreadSelectionPending = false;
         bool evicted = context.ThreadSelectionEvictionOverflow || context.ThreadSelectionEvictions.Contains(threadId);
-        context.ThreadSelectionEvictions.Clear();
+        if (complete)
+        {
+            context.ThreadSelectionPending = false;
+            context.ThreadSelectionEvictions.Clear();
+        }
+
         if (evicted)
         {
             throw new InvalidOperationException("The selected conversation permissions changed while the operation was running.");
@@ -60,8 +68,42 @@ public sealed partial class CodexSessionService
         }
 
         EffectiveThreadPermissions permissions = ReadEffectiveThreadPermissions(result, threadId);
-        StoreThreadPermissionsLocked(context, threadId, revision, permissions);
+        if (complete)
+        {
+            StoreThreadPermissionsLocked(context, threadId, revision, permissions);
+        }
+
         return permissions;
+    }
+
+    // A review can finish after a newer thread selection has superseded its permission lease.
+    // In that case callers must preserve the result without applying stale permission evidence.
+    private bool TryCompleteThreadSelectionLocked(
+        ConnectionContext context,
+        string threadId,
+        System.Text.Json.JsonElement result,
+        long revision,
+        out EffectiveThreadPermissions permissions,
+        bool complete = true)
+    {
+        if (context.ThreadSelectionRevision != revision
+            || context.ThreadSelectionEvictionOverflow
+            || context.ThreadSelectionEvictions.Contains(threadId))
+        {
+            permissions = new EffectiveThreadPermissions(UnknownThreadApprovalState(threadId), null, false, null);
+            return false;
+        }
+
+        try
+        {
+            permissions = CompleteThreadSelectionLocked(context, threadId, result, revision, complete);
+            return true;
+        }
+        catch (InvalidOperationException) when (context.ThreadSelectionRevision != revision)
+        {
+            permissions = new EffectiveThreadPermissions(UnknownThreadApprovalState(threadId), null, false, null);
+            return false;
+        }
     }
 
     private void StoreThreadPermissionsLocked(

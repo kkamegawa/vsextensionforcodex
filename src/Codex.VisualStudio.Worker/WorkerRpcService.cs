@@ -2705,8 +2705,22 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    public Task<ManagedWorkspaceAnnouncements> GetWorkspaceAnnouncementsAsync(GetWorkspaceAnnouncementsRequest request, CancellationToken cancellationToken)
-        => ExecuteOwnerScopedAsync(request, () => Task.FromResult(session.GetWorkspaceAnnouncements()), cancellationToken);
+    public async Task<ManagedWorkspaceAnnouncements> GetWorkspaceAnnouncementsAsync(GetWorkspaceAnnouncementsRequest request, CancellationToken cancellationToken)
+    {
+        // Keep the owner transition gate until the synchronous store snapshot is captured. If the
+        // gate is released after validation, a reconnect can swap the active session first and
+        // return another workspace's announcements for this request.
+        await connectionTransitionGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ValidateOwnerScope(request);
+            return session.GetWorkspaceAnnouncements();
+        }
+        finally
+        {
+            ReleaseTransitionGate();
+        }
+    }
 
     public Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
         => ExecuteOwnerScopedAsync(request, () => Task.FromResult(session.IsCurrentWorkspaceAnnouncement(request.ActionId)), cancellationToken);
@@ -3176,6 +3190,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         Message = accountStatus.Message,
         WorkspaceId = accountStatus.WorkspaceId,
         WorkspaceName = accountStatus.WorkspaceName,
+        RecoveryOwnerIdentity = accountStatus.RecoveryOwnerIdentity,
         SecuritySetupNotice = accountStatus.SecuritySetupNotice is { } notice
             ? new AccountSecuritySetupNotice
             {
