@@ -44,9 +44,10 @@ foreach ($version in $contractVersions) {
 $pinned = @($manifest.releases.psobject.Properties.Name)
 $boundary = $manifest.minimumBoundary
 Assert-Contract ($null -ne $boundary) 'minimumBoundary is required.'
-Assert-Contract ([string]$manifest.ciMaximumVersion -eq '0.179.0') 'CI maximum validation version must remain 0.179.0.'
+Assert-Contract ([string]$manifest.ciMaximumVersion -eq '0.180.0') 'CI maximum validation version must remain 0.180.0.'
 Assert-Contract ([string]$manifest.recommendedVersion -eq '0.177.3') 'Recommended version must remain 0.177.3.'
 [void](ConvertTo-StableVersion ([string]$manifest.ciMaximumVersion) 'ciMaximumVersion')
+Assert-Contract ([string]$manifest.ciMaximumVersion -eq [string]$manifest.targetVersion) 'ciMaximumVersion must equal targetVersion.'
 Assert-Contract ([string]$boundary.version -eq [string]$manifest.minimumVersion) 'minimumBoundary.version must equal minimumVersion.'
 Assert-Contract ($boundary.version -eq '0.171.0') 'minimumBoundary must remain the independently accepted 0.171.0 release.'
 [void](ConvertTo-StableVersion ([string]$boundary.version) 'minimumBoundary.version')
@@ -72,7 +73,7 @@ foreach ($version in $pinned) {
     $release = Get-CodexReleaseDefinition -Manifest $manifest -Version $version
     Assert-Contract ($null -ne $release) "Release metadata for $version is missing."
     Assert-Contract ([string]$release.tag -eq "rust-v$version") "Release tag for $version must be rust-v$version."
-    Assert-Contract (-not [string]::IsNullOrWhiteSpace([string]$release.asset)) "Release asset for $version is missing."
+    Assert-Contract ([string]$release.asset -eq 'codex-x86_64-pc-windows-msvc.exe') "Release asset for $version must be the pinned Windows x64 executable."
     Assert-Contract ([string]$release.sha256 -match '^[0-9a-f]{64}$') "Release SHA-256 for $version must be 64 lowercase hex characters."
     Assert-Contract ([string]$release.packageAsset -eq 'codex-package-x86_64-pc-windows-msvc.tar.gz') "Complete package asset for $version is missing or incorrect."
     Assert-Contract ([string]$release.packageSha256 -match '^[0-9a-f]{64}$') "Complete package SHA-256 for $version must be 64 lowercase hex characters."

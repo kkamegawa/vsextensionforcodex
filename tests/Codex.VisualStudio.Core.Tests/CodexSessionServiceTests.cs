@@ -324,6 +324,11 @@ public sealed partial class CodexSessionServiceTests
     [DataRow("0.174.1", CodexFeatureTier.Tier174, false)]
     [DataRow("0.175.0", CodexFeatureTier.Tier175, false)]
     [DataRow("0.175.1", CodexFeatureTier.Tier175, false)]
+    [DataRow("0.179.0", CodexFeatureTier.Tier175, false)]
+    [DataRow("0.180.0-alpha.1", CodexFeatureTier.Tier175, false)]
+    [DataRow("0.180.0", CodexFeatureTier.Tier180, false)]
+    [DataRow("0.180.1", CodexFeatureTier.Tier180, true)]
+    [DataRow("0.181.0", CodexFeatureTier.Tier180, true)]
     public async Task InitializeAssignsTheFeatureTierOrRejectsTheServer(string version, CodexFeatureTier expected, bool newer)
     {
         var connection = new RecordingConnection
