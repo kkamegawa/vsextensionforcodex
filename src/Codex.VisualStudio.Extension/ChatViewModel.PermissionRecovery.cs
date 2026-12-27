@@ -5,7 +5,7 @@ namespace Codex.VisualStudio.Extension;
 
 public sealed partial class ChatViewModel
 {
-    private readonly object permissionRecoveryGate = new();
+    private object permissionRecoveryGate => threadApprovalSelectionGate;
     private PermissionRecoveryState permissionRecovery = new();
     private PermissionRecoverySnapshot? permissionRecoverySnapshot;
     private string? lastConfirmedRecoveryOwner;
@@ -300,14 +300,55 @@ public sealed partial class ChatViewModel
         return allowed;
     }
 
+    private sealed record ReportedPermissionConfirmation(
+        string? Scope, string? Policy, string? PolicyDetails, string? Reviewer,
+        string? Sandbox, string? SandboxDetails, string? Profile)
+    {
+        internal static ReportedPermissionConfirmation From(EffectiveApprovalState state)
+            => new(state.ScopeFingerprint, state.ApprovalPolicy, state.ApprovalPolicyDetails, state.ApprovalsReviewer,
+                state.SandboxMode, state.SandboxPolicyDetails, state.ActivePermissionProfile);
+    }
+
+    private static bool RequiresReportedPermissionConfirmation(EffectiveApprovalState state)
+    {
+        bool knownProfile = string.IsNullOrWhiteSpace(state.ActivePermissionProfile)
+            || state.ActivePermissionProfile is ":workspace" or ":read-only";
+        bool knownPolicy = state.ApprovalPolicy is "untrusted" or "on-request" or "never" or "granular";
+        bool knownSandbox = state.SandboxMode is "readOnly" or "workspaceWrite" or "externalSandbox" or "dangerFullAccess";
+        return !knownProfile || !knownPolicy || !knownSandbox
+            || string.Equals(state.SandboxMode, "dangerFullAccess", StringComparison.OrdinalIgnoreCase)
+            || (string.Equals(state.SandboxMode, "externalSandbox", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(state.ApprovalPolicy, "never", StringComparison.OrdinalIgnoreCase));
+    }
+
     private async Task UseReportedPermissionsAsync()
     {
         ThreadSummary? thread;
         lock (permissionRecoveryGate)
         {
             thread = SelectedThread;
-            if (!CanUseReportedPermissions() || thread is null
-                || !permissionRecovery.UseReported(thread.Id, GetSelectedEffectivePermissions()))
+            if (thread is null)
+            {
+                return;
+            }
+
+            EffectiveApprovalState? effective = GetSelectedEffectivePermissions();
+            if (effective is null || string.IsNullOrWhiteSpace(effective.ScopeFingerprint) || !CanUseReportedPermissions())
+            {
+                return;
+            }
+
+            if (RequiresReportedPermissionConfirmation(effective))
+            {
+                threadApprovalSelectionRevision++;
+                ClearApprovalModeConfirmation();
+                pendingReportedPermissionConfirmation = ReportedPermissionConfirmation.From(effective);
+                BeginApprovalModeConfirmation(FindApprovalMode(ApprovalModeCatalog.FullAccessId)!, startsNewThread: false);
+                ApprovalModeConfirmationText = "The reported permissions may allow broad access or operations without approval prompts. Use these permissions?";
+                return;
+            }
+
+            if (!permissionRecovery.UseReported(thread.Id, effective))
             {
                 return;
             }

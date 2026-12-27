@@ -44,6 +44,7 @@ internal sealed class PendingInteractionEntry
         Method = method;
         OriginalRequestId = originalRequestId.Clone();
         Parameters = parameters.Clone();
+        ThreadId = ReadThreadId(parameters);
         TimeoutResponse = timeoutResponse.Clone();
         InteractionId = Guid.NewGuid().ToString("N");
     }
@@ -57,6 +58,8 @@ internal sealed class PendingInteractionEntry
     public JsonElement OriginalRequestId { get; }
 
     public JsonElement Parameters { get; }
+
+    public string? ThreadId { get; }
 
     public Task<PendingInteractionResult> Completion => completion.Task;
 
@@ -79,6 +82,19 @@ internal sealed class PendingInteractionEntry
     }
 
     internal void StopTimer() => Interlocked.Exchange(ref timeoutTimer, null)?.Dispose();
+
+    private static string? ReadThreadId(JsonElement parameters)
+    {
+        if (parameters.ValueKind != JsonValueKind.Object
+            || !parameters.TryGetProperty("threadId", out JsonElement threadId)
+            || threadId.ValueKind != JsonValueKind.String)
+        {
+            return null;
+        }
+
+        string? value = threadId.GetString();
+        return value is { Length: > 0 and <= 256 } && !string.IsNullOrWhiteSpace(value) ? value : null;
+    }
 }
 
 /// <summary>

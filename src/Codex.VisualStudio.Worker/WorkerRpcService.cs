@@ -1230,7 +1230,12 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     public Task<WorkerStatus> GetStatusAsync(CancellationToken cancellationToken) => Task.FromResult(CloneStatus());
 
     public Task<AccountStatus> GetAccountStatusAsync(CancellationToken cancellationToken)
-        => Task.FromResult(CloneAccountStatus());
+    {
+        lock (targetGate)
+        {
+            return Task.FromResult(CloneAccountStatus(accountStatus));
+        }
+    }
 
     public Task<StartAccountLoginResult> StartAccountLoginAsync(
         StartAccountLoginRequest request,
@@ -2394,6 +2399,13 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
 
     private WorkerNotification<T> Stamp<T>(T value) => Stamp(value, SnapshotTarget());
 
+    private WorkerNotification<string> Stamp(InteractionResolution resolution)
+    {
+        WorkerNotification<string> notification = Stamp(resolution.RequestId);
+        notification.ThreadId = resolution.ThreadId;
+        return notification;
+    }
+
     private bool IsCurrentEmission()
     {
         ConnectionTargetSnapshot snapshot = SnapshotTarget();
@@ -2576,7 +2588,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    private async Task PublishApprovalResolvedAsync(string requestId, CancellationToken cancellationToken)
+    private async Task PublishApprovalResolvedAsync(InteractionResolution resolution, CancellationToken cancellationToken)
     {
         if (!IsCurrentEmission())
         {
@@ -2586,7 +2598,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         await SetStatusAfterInteractionResolvedAsync(cancellationToken).ConfigureAwait(false);
         if (clientRpc is not null)
         {
-            await clientRpc.NotifyWithParameterObjectAsync("observer/approvalResolved", new { notification = Stamp(requestId) }).ConfigureAwait(false);
+            await clientRpc.NotifyWithParameterObjectAsync("observer/approvalResolved", new { notification = Stamp(resolution) }).ConfigureAwait(false);
         }
     }
 
@@ -2604,7 +2616,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    private async Task PublishUserInputResolvedAsync(string requestId, CancellationToken cancellationToken)
+    private async Task PublishUserInputResolvedAsync(InteractionResolution resolution, CancellationToken cancellationToken)
     {
         if (!IsCurrentEmission())
         {
@@ -2614,7 +2626,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         await SetStatusAfterInteractionResolvedAsync(cancellationToken).ConfigureAwait(false);
         if (clientRpc is not null)
         {
-            await clientRpc.NotifyWithParameterObjectAsync("observer/userInputResolved", new { notification = Stamp(requestId) }).ConfigureAwait(false);
+            await clientRpc.NotifyWithParameterObjectAsync("observer/userInputResolved", new { notification = Stamp(resolution) }).ConfigureAwait(false);
         }
     }
 
@@ -2639,7 +2651,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    private async Task PublishPermissionResolvedAsync(string requestId, CancellationToken cancellationToken)
+    private async Task PublishPermissionResolvedAsync(InteractionResolution resolution, CancellationToken cancellationToken)
     {
         if (!IsCurrentEmission())
         {
@@ -2649,7 +2661,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         await SetStatusAfterInteractionResolvedAsync(cancellationToken).ConfigureAwait(false);
         if (clientRpc is not null)
         {
-            await clientRpc.NotifyWithParameterObjectAsync("observer/permissionResolved", new { notification = Stamp(requestId) }).ConfigureAwait(false);
+            await clientRpc.NotifyWithParameterObjectAsync("observer/permissionResolved", new { notification = Stamp(resolution) }).ConfigureAwait(false);
         }
     }
 
@@ -2671,7 +2683,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    private async Task PublishMcpElicitationResolvedAsync(string requestId, CancellationToken cancellationToken)
+    private async Task PublishMcpElicitationResolvedAsync(InteractionResolution resolution, CancellationToken cancellationToken)
     {
         if (!IsCurrentEmission())
         {
@@ -2681,7 +2693,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         await SetStatusAfterInteractionResolvedAsync(cancellationToken).ConfigureAwait(false);
         if (clientRpc is not null)
         {
-            await clientRpc.NotifyWithParameterObjectAsync("observer/mcpElicitationResolved", new { notification = Stamp(requestId) }).ConfigureAwait(false);
+            await clientRpc.NotifyWithParameterObjectAsync("observer/mcpElicitationResolved", new { notification = Stamp(resolution) }).ConfigureAwait(false);
         }
     }
 
@@ -3182,16 +3194,16 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         }
     }
 
-    private AccountStatus CloneAccountStatus() => new()
+    private static AccountStatus CloneAccountStatus(AccountStatus snapshot) => new()
     {
-        State = accountStatus.State,
-        SnapshotRevision = accountStatus.SnapshotRevision,
-        PlanType = accountStatus.PlanType,
-        Message = accountStatus.Message,
-        WorkspaceId = accountStatus.WorkspaceId,
-        WorkspaceName = accountStatus.WorkspaceName,
-        RecoveryOwnerIdentity = accountStatus.RecoveryOwnerIdentity,
-        SecuritySetupNotice = accountStatus.SecuritySetupNotice is { } notice
+        State = snapshot.State,
+        SnapshotRevision = snapshot.SnapshotRevision,
+        PlanType = snapshot.PlanType,
+        Message = snapshot.Message,
+        WorkspaceId = snapshot.WorkspaceId,
+        WorkspaceName = snapshot.WorkspaceName,
+        RecoveryOwnerIdentity = snapshot.RecoveryOwnerIdentity,
+        SecuritySetupNotice = snapshot.SecuritySetupNotice is { } notice
             ? new AccountSecuritySetupNotice
             {
                 AccountId = notice.AccountId,

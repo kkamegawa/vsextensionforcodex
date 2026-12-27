@@ -82,7 +82,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly ConnectionHealthPresentationViewModel connectionHealth;
     private RemoteProfileViewModel? observedHealthProfile;
     private readonly Lock interactionPresentationGate = new();
-    private readonly Dictionary<string, InteractionCardViewModel> interactionCards = new(StringComparer.Ordinal);
+    private readonly Dictionary<InteractionCardKey, InteractionCardViewModel> interactionCards = new();
+    private readonly Dictionary<QuestionInteractionKey, InteractionCardViewModel> questionInteractions = new();
+    private readonly HashSet<InteractionCardKey> adoptedInteractionCards = [];
+    private readonly HashSet<QuestionInteractionKey> adoptedQuestionInteractions = [];
+    private readonly HashSet<InteractionCardKey> resolvedInteractionTombstones = [];
+    private readonly Queue<InteractionCardKey> resolvedInteractionTombstoneOrder = new();
+    private const int MaxResolvedInteractionTombstones = 512;
+    private long questionInteractionSequence;
     private readonly Dictionary<string, ThreadHistoryRowViewModel> threadRowsById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> threadReadStateSequences = new(StringComparer.Ordinal);
     private readonly Dictionary<string, long> threadReadStateRequestGenerations = new(StringComparer.Ordinal);
@@ -152,7 +159,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private string selectedReasoningEffortId = ReasoningEffortCatalog.DefaultId;
     private ApprovalModeOption? selectedApprovalMode;
     private ApprovalModeOption? pendingApprovalMode;
-    private string? approvalModeBeforeConfirmationId;
     private bool confirmationStartsNewThread;
     private string? workingDirectory;
     private readonly Dictionary<string, PendingReasoningOverride> pendingReasoningByThread = new(StringComparer.Ordinal);
@@ -243,7 +249,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         TimeProvider? timeProvider = null,
         Func<IWorkerBridge>? bridgeFactory = null,
         Func<Action, Task>? trackedMutationUiAsync = null,
-        Func<string, CancellationToken, Task<bool>>? deleteThreadConfirmationPrompt = null)
+        Func<string, CancellationToken, Task<bool>>? deleteThreadConfirmationPrompt = null,
+        IThreadApprovalSelectionStore? threadApprovalSelectionStore = null)
     {
         this.bridge = bridge;
         this.bridgeFactory = bridgeFactory ?? (() => new WorkerBridge(outputChannel));
@@ -263,6 +270,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             ?? new WorkspaceFileSearchService(extensibility, this.timeProvider);
         this.protectedDirectoryPolicy = protectedDirectoryPolicy ?? new ProtectedDirectoryPolicy();
         this.settingsStore = settingsStore ?? new FileExtensionSettingsStore();
+        this.threadApprovalSelectionStore = threadApprovalSelectionStore ?? new ThreadApprovalSelectionStore();
         this.externalLinkOpener = externalLinkOpener ?? new ExternalLinkOpener();
         InitializeConversationText();
         InitializeTranscriptSearch();
@@ -298,7 +306,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             LoadMoreAsync,
             () => initialized && nextCursor is not null && !IsThreadListRequestActive);
         LoadOlderHistoryCommand = new AsyncCommand(LoadOlderHistoryAsync, () => SelectedThread is not null && canLoadOlderHistory && !isHistoryLoading && !historyIsStale);
-        JoinThreadCommand = new AsyncCommand(JoinSelectedThreadAsync, () => SelectedThread is not null && !IsThreadJoined && !IsRecovering && Status.State == WorkerConnectionState.Ready);
+        JoinThreadCommand = new AsyncCommand(JoinSelectedThreadAsync, CanJoinSelectedThread);
         RefreshHistoryCommand = new AsyncCommand(RefreshSelectedHistoryAsync, () => SelectedThread is not null && historyIsStale && !isHistoryLoading && Status.State == WorkerConnectionState.Ready);
         MarkSelectedThreadReadCommand = new AsyncCommand(
             () => UpdateSelectedThreadReadStateAsync(markRead: true),
@@ -393,7 +401,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         ServiceTiers = [];
         RefreshServiceTiers();
 
-        ApprovalModes = ApprovalModeCatalog.CreateBuiltIns();
+        approvalModes = ApprovalModeCatalog.CreateBuiltIns();
         selectedApprovalMode = FindApprovalMode(ApprovalModeCatalog.CustomId);
         ApprovalModeOption? configuredApprovalMode = FindApprovalMode(settings.ApprovalModeId);
         bool isPendingPermissionProfile = settings.ApprovalModeId?.StartsWith("permission:", StringComparison.Ordinal) == true;
@@ -412,7 +420,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     null,
                     "Loading",
                     rawPermissionId);
-                ApprovalModes.Add(configuredApprovalMode);
+                approvalModes.Add(configuredApprovalMode);
             }
             else
             {
@@ -431,7 +439,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (string.Equals(desiredApprovalMode.Id, ApprovalModeCatalog.FullAccessId, StringComparison.Ordinal))
         {
             selectedApprovalMode = FindApprovalMode(ApprovalModeCatalog.CustomId);
-            approvalModeBeforeConfirmationId = ApprovalModeCatalog.CustomId;
             BeginApprovalModeConfirmation(desiredApprovalMode, startsNewThread: false);
         }
         else
@@ -855,8 +862,21 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 else if ((previousGeneration ?? 0) != currentGeneration
                     || value.State is WorkerConnectionState.Disconnected or WorkerConnectionState.Degraded)
                 {
+                    if ((previousGeneration ?? 0) != currentGeneration
+                        || (value.State == WorkerConnectionState.Disconnected && previousState != WorkerConnectionState.Disconnected))
+                    {
+                        ResetThreadApprovalSession();
+                        RefreshThreadApprovalSelection();
+                    }
                     ClearLocalTurnTracking();
                     ClearInteractionAuthConnectionState();
+                }
+
+                RefreshInteractionProjection();
+
+                if (IsConnectedState(value.State) && !IsConnectedState(previousState))
+                {
+                    OnThreadApprovalConnectionReady();
                 }
 
                 // Goal presentation changes notify interruptibility, so a reset already re-evaluated it.
@@ -942,7 +962,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
                 if (refreshAnnouncementAccount)
                 {
-                    _ = RefreshWorkspaceAnnouncementAccountAsync();
+                    _ = RefreshThreadApprovalAfterAnnouncementAsync();
                 }
             }
         }
@@ -1721,7 +1741,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string operationName,
         OwnerSnapshot owner,
         Func<Task> dispatch,
-        Func<Exception, bool>? isDefiniteFailure = null)
+        Func<Exception, bool>? isDefiniteFailure = null,
+        Action<bool>? reportFailureCertainty = null)
     {
         var operationRow = new ChatItemViewModel("Status", $"{operationName} request sent.", ConversationEventKind.ItemStarted)
         {
@@ -1753,6 +1774,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             bool definiteFailure = isDefiniteFailure?.Invoke(ex) == true;
+            reportFailureCertainty?.Invoke(definiteFailure);
             await OnUiAsync(() =>
             {
                 if (inFlightMutations.Remove(operationId))
@@ -1832,6 +1854,25 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string? StatePartitionFingerprint,
         long OwnerGeneration,
         long ConnectionGeneration);
+
+    private readonly record struct QuestionOwnerKey(string? StatePartitionFingerprint, long OwnerGeneration)
+    {
+        public static QuestionOwnerKey From(OwnerSnapshot owner)
+            => new(owner.StatePartitionFingerprint, owner.OwnerGeneration);
+    }
+
+    private readonly record struct InteractionCardKey(
+        QuestionOwnerKey Owner,
+        long ConnectionGeneration,
+        string ThreadId,
+        string Kind,
+        string RequestId);
+
+    private readonly record struct QuestionInteractionKey(
+        QuestionOwnerKey Owner,
+        long ConnectionGeneration,
+        string ThreadId,
+        string RequestId);
 
     private readonly record struct LocalTurnKey(OwnerSnapshot Owner, string ThreadId, string TurnId);
 
@@ -2150,29 +2191,25 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         lock (interactionPresentationGate)
         {
-            foreach (InteractionCardViewModel card in PendingInteractions.ToArray())
+            foreach (InteractionCardViewModel card in interactionCards.Values
+                .Concat(questionInteractions.Values)
+                .Distinct())
             {
                 card.MarkResolved();
             }
 
             interactionCards.Clear();
+            questionInteractions.Clear();
+            adoptedInteractionCards.Clear();
+            adoptedQuestionInteractions.Clear();
+            resolvedInteractionTombstones.Clear();
+            resolvedInteractionTombstoneOrder.Clear();
             PendingInteractions.Clear();
         }
         ClearInteractionAuthConnectionState();
 
-        ClearApprovalModeConfirmation();
-        for (int index = ApprovalModes.Count - 1; index >= 0; index--)
-        {
-            if (ApprovalModes[index].Source is "PermissionProfile" or "Loading")
-            {
-                ApprovalModes.RemoveAt(index);
-            }
-        }
-
-        if (settings.ApprovalModeId.StartsWith("permission:", StringComparison.Ordinal))
-        {
-            ApplyApprovalMode(FindApprovalMode(ApprovalModeCatalog.CustomId)!);
-        }
+        ResetThreadApprovalSession();
+        RefreshThreadApprovalSelection();
 
         IsHistoryOpen = false;
         IsUsageOpen = false;
@@ -2210,94 +2247,102 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         get => selectedThread;
         set
         {
-            string? previousModelProviderId = CurrentModelProviderId;
-            bool selectionChanged;
-            CancellationTokenSource? previousWorktreeRequest = null;
-            lock (worktreeChangesRequestGate)
+            lock (threadApprovalSelectionGate)
             {
-                lock (usageScopeGate)
+                string? previousModelProviderId = CurrentModelProviderId;
+                bool selectionChanged;
+                CancellationTokenSource? previousWorktreeRequest = null;
+                lock (worktreeChangesRequestGate)
                 {
-                    selectionChanged = SetProperty(ref selectedThread, value);
+                    lock (usageScopeGate)
+                    {
+                        selectionChanged = SetProperty(ref selectedThread, value);
+                        if (selectionChanged)
+                        {
+                            InvalidateUsageForSelectionCore();
+                        }
+                    }
+
                     if (selectionChanged)
                     {
-                        InvalidateUsageForSelectionCore();
+                        lock (threadHistoryStateGate)
+                        {
+                            selectedThreadGeneration++;
+                            if (value is not null)
+                            {
+                                // Selection keeps the row's last known read state; only a newer server
+                                // response replaces it.
+                                GetOrCreateThreadRow(value);
+                            }
+                        }
+
+                        previousWorktreeRequest = InvalidateWorktreeChangesForThreadChangeCore();
                     }
                 }
 
                 if (selectionChanged)
                 {
-                    lock (threadHistoryStateGate)
+                    // History selection never inherits the previous conversation's join.
+                    IsThreadJoined = false;
+                    InvalidateMcpCompletion();
+                    CloseMcpLoginSuggestions();
+                    InteractionAuthStatus?.InvalidateMcpLoginChoices(value?.Id ?? Status.ThreadId);
+                    CancelWorktreeChangesRequest(previousWorktreeRequest);
+                    historyRowSelectionCleared = false;
+                    OnManagedSelectedThreadChanged();
+                    ResetTranscriptSearchForThreadChange();
+                    OnSelectedThreadProviderChanged(previousModelProviderId);
+                    if (IsWorktreeChangesOpen)
                     {
-                        selectedThreadGeneration++;
-                        if (value is not null)
-                        {
-                            // Selection keeps the row's last known read state; only a newer server
-                            // response replaces it.
-                            GetOrCreateThreadRow(value);
-                        }
+                        _ = RefreshWorktreeChangesAsync();
                     }
 
-                    previousWorktreeRequest = InvalidateWorktreeChangesForThreadChangeCore();
-                }
-            }
-
-            if (selectionChanged)
-            {
-                InvalidateMcpCompletion();
-                CloseMcpLoginSuggestions();
-                InteractionAuthStatus?.InvalidateMcpLoginChoices(value?.Id ?? Status.ThreadId);
-                CancelWorktreeChangesRequest(previousWorktreeRequest);
-                historyRowSelectionCleared = false;
-                OnManagedSelectedThreadChanged();
-                ResetTranscriptSearchForThreadChange();
-                OnSelectedThreadProviderChanged(previousModelProviderId);
-                if (IsWorktreeChangesOpen)
-                {
-                    _ = RefreshWorktreeChangesAsync();
-                }
-
-                OnPropertyChanged(nameof(PlanModeEnabled));
-                ThreadReadStateStatusText = string.Empty;
-                NotifySelectedThreadReadStateChanged();
-                RemovePlanImplementationOffers();
-                OnDailyUseThreadChanged(value?.Id);
-                OnPropertyChanged(nameof(EffectiveApprovalModeText));
-                NotifyPermissionRecoveryChanged();
-                OnPropertyChanged(nameof(IsHistoryOnly));
-                OnPropertyChanged(nameof(HasHistoryNotice));
-                OnGoalThreadChanged(value?.Id);
-                NotifyInterruptibilityChanged();
-                usageThreadId = null;
-                Usage.UpdateThreadUsage(null);
-                if (IsUsageOpen)
-                {
-                    _ = RefreshUsageAsync(force: false);
-                }
-                if (value is not null)
-                {
-                    IsThreadJoined = false;
-                    Items.Clear();
-                    ThreadAttachments.Clear();
-                    ThreadAttachmentsStatusText = string.Empty;
-                    ThreadTurns.Clear();
-                    deletedAttachmentIds.Clear();
-                    IsHistoryStale = false;
-                    HistoryStatusText = "Loading read-only history…";
-                    CanLoadOlderHistory = false;
-                    historyItemKeys.Clear();
-                    historyBytes = 0;
-                    threadTurnsCursor = null;
-                    threadItemsCursor = null;
-                    _ = ReadSelectedThreadHistoryAsync(value);
-                    _ = DrainSlashQueuesAsync(value.Id);
-                }
-                else
-                {
-                    IsThreadJoined = false;
-                    Items.Clear();
-                    ThreadAttachments.Clear();
-                    ThreadAttachmentsStatusText = string.Empty;
-                    ThreadTurns.Clear();
+                    OnPropertyChanged(nameof(PlanModeEnabled));
+                    ThreadReadStateStatusText = string.Empty;
+                    NotifySelectedThreadReadStateChanged();
+                    if (value is not null)
+                    {
+                        AssignUnownedServerInteractionsToThread(value.Id);
+                    }
+                    RefreshInteractionProjection();
+                    OnDailyUseThreadChanged(value?.Id);
+                    OnPropertyChanged(nameof(EffectiveApprovalModeText));
+                    NotifyPermissionRecoveryChanged();
+                    OnPropertyChanged(nameof(IsHistoryOnly));
+                    OnPropertyChanged(nameof(HasHistoryNotice));
+                    OnGoalThreadChanged(value?.Id);
+                    NotifyInterruptibilityChanged();
+                    usageThreadId = null;
+                    Usage.UpdateThreadUsage(null);
+                    if (IsUsageOpen)
+                    {
+                        _ = RefreshUsageAsync(force: false);
+                    }
+                    if (value is not null)
+                    {
+                        Items.Clear();
+                        ThreadAttachments.Clear();
+                        ThreadAttachmentsStatusText = string.Empty;
+                        ThreadTurns.Clear();
+                        deletedAttachmentIds.Clear();
+                        IsHistoryStale = false;
+                        HistoryStatusText = "Loading read-only history…";
+                        CanLoadOlderHistory = false;
+                        historyItemKeys.Clear();
+                        historyBytes = 0;
+                        threadTurnsCursor = null;
+                        threadItemsCursor = null;
+                        _ = ReadSelectedThreadHistoryAsync(value);
+                        _ = DrainSlashQueuesAsync(value.Id);
+                    }
+                    else
+                    {
+                        Items.Clear();
+                        ThreadAttachments.Clear();
+                        ThreadAttachmentsStatusText = string.Empty;
+                        ThreadTurns.Clear();
+                    }
+                    RefreshThreadApprovalSelection();
                 }
             }
         }
@@ -2730,21 +2775,59 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     NotifyPermissionRecoveryChanged();
                 }
 
+                if (IsApprovalModeEnabled)
+                {
+                    EnsureCustomThreadConfirmation();
+                }
                 OnPropertyChanged(nameof(IsApprovalModeEnabled));
                 OnPropertyChanged(nameof(ApprovalModeHelpText));
             }
         }
     } = "Agent";
 
+    private readonly Lock approvalModesGate = new();
+    private ObservableCollection<ApprovalModeOption> approvalModes = [];
+
     [DataMember]
-    public ObservableCollection<ApprovalModeOption> ApprovalModes { get; }
+    public ObservableCollection<ApprovalModeOption> ApprovalModes => Volatile.Read(ref approvalModes);
+
+    // Published collections are never mutated. Remote UI receives a property change for each new snapshot.
+    private void UpdateApprovalModes(Action<List<ApprovalModeOption>> update)
+    {
+        bool changed = false;
+        lock (approvalModesGate)
+        {
+            ObservableCollection<ApprovalModeOption> previous = approvalModes;
+            List<ApprovalModeOption> next = previous.ToList();
+            update(next);
+            changed = PublishApprovalModesLocked(previous, next);
+        }
+        if (changed)
+        {
+            OnPropertyChanged(nameof(ApprovalModes));
+        }
+    }
+
+    private bool PublishApprovalModesLocked(ObservableCollection<ApprovalModeOption> previous, List<ApprovalModeOption> next)
+    {
+        bool changed = previous.Count != next.Count;
+        for (int index = 0; !changed && index < next.Count; index++)
+        {
+            changed = !ReferenceEquals(previous[index], next[index]);
+        }
+        if (changed)
+        {
+            Volatile.Write(ref approvalModes, new ObservableCollection<ApprovalModeOption>(next));
+        }
+        return changed;
+    }
 
     public ApprovalModeOption? SelectedApprovalMode
     {
         get => selectedApprovalMode;
         set
         {
-            if (value is null || ReferenceEquals(value, selectedApprovalMode) || !IsApprovalModeEnabled)
+            if (value is null || !IsApprovalModeEnabled)
             {
                 return;
             }
@@ -2756,11 +2839,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     [DataMember]
     public string SelectedApprovalModeId
     {
-        get => SelectedApprovalMode?.Id ?? ApprovalModeCatalog.CustomId;
+        get => SelectedApprovalMode?.Id ?? string.Empty;
         set
         {
+            // Remote UI can echo SelectedValue when ItemsSource is replaced.
+            if (string.Equals(value, selectedApprovalMode?.Id, StringComparison.Ordinal))
+            {
+                return;
+            }
             ApprovalModeOption? option = FindApprovalMode(value);
-            if (option is not null && !ReferenceEquals(option, selectedApprovalMode) && IsApprovalModeEnabled)
+            if (option is not null && IsApprovalModeEnabled)
             {
                 RequestApprovalMode(option);
             }
@@ -2771,19 +2859,22 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     public bool IsApprovalModeEnabled => string.Equals(SelectedMode, "Agent", StringComparison.Ordinal);
 
     [DataMember]
-    public string ApprovalModeHelpText => IsApprovalModeEnabled
-        ? SelectedApprovalMode?.Description ?? "Select the approval and sandbox policy used for Agent turns."
-        : "Approval mode is unavailable in Chat mode. Chat uses a read-only sandbox without approval prompts.";
+    public string ApprovalModeHelpText => !IsApprovalModeEnabled
+        ? "Approval mode is unavailable in Chat mode. Chat uses a read-only sandbox without approval prompts."
+        : string.Join(" ", new[] { SelectedApprovalMode?.Description ?? "Select a permission mode.", threadApprovalSelectionWarning }
+            .Where(static text => !string.IsNullOrWhiteSpace(text)));
 
     [DataMember]
     public bool HasApprovalModeConfirmation => pendingApprovalMode is not null;
 
+    private string approvalModeConfirmationText = string.Empty;
+
     [DataMember]
     public string ApprovalModeConfirmationText
     {
-        get => field;
-        private set => SetProperty(ref field, value);
-    } = string.Empty;
+        get => approvalModeConfirmationText;
+        private set => SetProperty(ref approvalModeConfirmationText, value);
+    }
 
     [DataMember]
     public AsyncCommand ConfirmApprovalModeCommand { get; }
@@ -2793,7 +2884,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     [DataMember]
     public string DesiredApprovalModeText
-        => FindApprovalMode(settings.ApprovalModeId)?.DisplayText ?? settings.ApprovalModeId;
+        => pendingApprovalMode?.DisplayText ?? selectedApprovalMode?.DisplayText ?? "Selection required";
 
     [DataMember]
     public string EffectiveApprovalModeText
@@ -2930,6 +3021,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref field, value))
             {
+                RefreshInteractionProjection();
                 OnPropertyChanged(nameof(IsHistoryOnly));
                 NotifyThreadManagementCanExecuteChanged();
                 NotifyInterruptibilityChanged();
@@ -3067,7 +3159,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         UnregisterWorkspaceAnnouncementResume();
         lock (interactionPresentationGate)
         {
-            foreach (InteractionCardViewModel card in PendingInteractions.ToArray())
+            foreach (InteractionCardViewModel card in interactionCards.Values
+                .Concat(questionInteractions.Values)
+                .Distinct())
             {
                 card.MarkResolved();
             }
@@ -3768,8 +3862,31 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private async Task NewThreadAsync()
     {
+        await CreateThreadAsync().ConfigureAwait(false);
+    }
+
+    private sealed record CreatedThreadApprovalContext(OwnerSnapshot Owner, string ThreadId, long Generation, long Revision);
+
+    private async Task<CreatedThreadApprovalContext?> CreateThreadAsync(
+        ApprovalModeOption? confirmedCustom = null,
+        ThreadApprovalConfirmationFence? expectedConfirmation = null,
+        Action<string>? onThreadCreated = null)
+    {
         // New conversations omit the provider so the app-server uses its effective Codex configuration.
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        long sourceGeneration;
+        long sourceUserApprovalSelectionRevision;
+        string? sourceThreadId;
+        lock (threadApprovalSelectionGate)
+        {
+            sourceGeneration = Interlocked.Read(ref selectedThreadGeneration);
+            sourceUserApprovalSelectionRevision = userThreadApprovalSelectionRevision;
+            sourceThreadId = SelectedThread?.Id;
+        }
+        bool adopted = false;
+        Task bindingOperation = Task.CompletedTask;
+        long adoptedGeneration = 0;
+        long adoptedApprovalRevision = 0;
         ModelProviderInfo? defaultProvider = ModelProviders.FirstOrDefault(static provider => provider.IsDefault);
         string? defaultProviderId = defaultProvider?.Id;
         string? defaultProviderName = defaultProvider?.Name;
@@ -3808,80 +3925,147 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }).ConfigureAwait(false);
             }
 
-            return;
+            return null;
         }
+
+        // Preserve the exact server-created id even if adoption fails because selection changed.
+        onThreadCreated?.Invoke(thread.Id);
 
         await OnUiAsync(() =>
         {
-            if (!IsCurrentOwner(owner))
+            lock (threadApprovalSelectionGate)
             {
-                return;
-            }
-
-            Threads.Insert(0, thread);
-            // The threadless Plan selection moves to the conversation created from it.
-            if (selectedThread is null && unassignedPlanModeEnabled)
-            {
-                planModeThreads.Add(thread.Id);
-                unassignedPlanModeEnabled = false;
-            }
-
-            RememberCreatedThreadProviderFallback(thread, defaultProviderId, defaultProviderName);
-
-            ResetTranscriptSearchForThreadChange();
-            string? previousProviderId = CurrentModelProviderId;
-            CancellationTokenSource? previousWorktreeRequest;
-            lock (worktreeChangesRequestGate)
-            {
-                lock (usageScopeGate)
+                if (!IsCurrentOwner(owner))
                 {
-                    lock (threadHistoryStateGate)
-                    {
-                        selectedThread = thread;
-                        selectedThreadGeneration++;
-                    }
-
-                    InvalidateUsageForSelectionCore();
+                    return;
                 }
 
-                previousWorktreeRequest = InvalidateWorktreeChangesForThreadChangeCore();
-            }
+                Threads.Insert(0, thread);
+                cleanApprovalThreads.Add(thread.Id);
+                if (sourceGeneration != Interlocked.Read(ref selectedThreadGeneration)
+                    || !string.Equals(sourceThreadId, SelectedThread?.Id, StringComparison.Ordinal)
+                    || sourceUserApprovalSelectionRevision != userThreadApprovalSelectionRevision
+                    || (expectedConfirmation is not null
+                        && (!ReferenceEquals(expectedConfirmation, threadApprovalConfirmationFence)
+                            || !IsThreadApprovalConfirmationCurrent())))
+                {
+                    return;
+                }
+                if (sourceThreadId is null)
+                {
+                    RemovePlanImplementationOffers(owner, string.Empty);
+                }
 
-            CancelWorktreeChangesRequest(previousWorktreeRequest);
-            OnSelectedThreadProviderChanged(previousProviderId);
-            if (IsWorktreeChangesOpen)
-            {
-                _ = RefreshWorktreeChangesAsync();
+                // The threadless Plan selection moves to the conversation created from it.
+                if (selectedThread is null && unassignedPlanModeEnabled)
+                {
+                    planModeThreads.Add(thread.Id);
+                    unassignedPlanModeEnabled = false;
+                }
+
+                RememberCreatedThreadProviderFallback(thread, defaultProviderId, defaultProviderName);
+
+                ResetTranscriptSearchForThreadChange();
+                string? previousProviderId = CurrentModelProviderId;
+                CancellationTokenSource? previousWorktreeRequest;
+                lock (worktreeChangesRequestGate)
+                {
+                    lock (usageScopeGate)
+                    {
+                        lock (threadHistoryStateGate)
+                        {
+                            selectedThread = thread;
+                            selectedThreadGeneration++;
+                        }
+
+                        InvalidateUsageForSelectionCore();
+                    }
+
+                    previousWorktreeRequest = InvalidateWorktreeChangesForThreadChangeCore();
+                }
+
+                CancelWorktreeChangesRequest(previousWorktreeRequest);
+                AssignUnownedServerInteractionsToThread(thread.Id);
+                RefreshInteractionProjection();
+                OnSelectedThreadProviderChanged(previousProviderId);
+                if (IsWorktreeChangesOpen)
+                {
+                    _ = RefreshWorktreeChangesAsync();
+                }
+                OnPropertyChanged(nameof(PlanModeEnabled));
+                OnGoalThreadChanged(thread.Id);
+                IsThreadJoined = true;
+                OnPropertyChanged(nameof(SelectedThread));
+                NotifyModelProviderPresentationChanged();
+                ThreadReadStateStatusText = string.Empty;
+                NotifySelectedThreadReadStateChanged();
+                OnPropertyChanged(nameof(IsHistoryOnly));
+                OnPropertyChanged(nameof(EffectiveApprovalModeText));
+                string? boundMode = confirmedCustom?.Id ?? (sourceThreadId is null ? threadlessApprovalSelection : null);
+                bool bindFull = boundMode == ApprovalModeCatalog.FullAccessId
+                    && confirmedFullApprovalThreads.Contains(string.Empty);
+                if (sourceThreadId is null)
+                {
+                    confirmedFullApprovalThreads.Remove(string.Empty);
+                    lastNonFullThreadApprovalSelections.Remove(string.Empty);
+                    threadlessApprovalSelection = null;
+                }
+                ResetSelectedHistoryState(thread);
+                RefreshThreadApprovalSelection(boundMode, bindFull, isNewThread: true);
+                adoptedGeneration = Interlocked.Read(ref selectedThreadGeneration);
+                adoptedApprovalRevision = threadApprovalSelectionRevision;
+                if (boundMode is not null)
+                {
+                    lock (threadApprovalOperationGate)
+                    {
+                        bindingOperation = threadApprovalOperationTail;
+                    }
+                }
+                adopted = true;
             }
-            OnPropertyChanged(nameof(PlanModeEnabled));
-            OnGoalThreadChanged(thread.Id);
-            IsThreadJoined = true;
-            OnPropertyChanged(nameof(SelectedThread));
-            NotifyModelProviderPresentationChanged();
-            ThreadReadStateStatusText = string.Empty;
-            NotifySelectedThreadReadStateChanged();
-            OnPropertyChanged(nameof(IsHistoryOnly));
-            OnPropertyChanged(nameof(EffectiveApprovalModeText));
-            ResetSelectedHistoryState(thread);
         }).ConfigureAwait(false);
 
-        await RefreshThreadReadStateAfterLifecycleAsync(thread.Id, owner).ConfigureAwait(false);
+        if (adopted)
+        {
+#pragma warning disable VSTHRD003 // This is the captured ordered selection operation.
+            await bindingOperation.ConfigureAwait(false);
+#pragma warning restore VSTHRD003
+            await RefreshThreadReadStateAfterLifecycleAsync(thread.Id, owner).ConfigureAwait(false);
+            CreatedThreadApprovalContext? result = null;
+            await OnUiAsync(() => result = ResolveCreatedThreadApprovalContext(
+                new CreatedThreadApprovalContext(owner, thread.Id, adoptedGeneration, adoptedApprovalRevision))).ConfigureAwait(false);
+            return result;
+        }
+        return null;
+    }
+
+    private bool CanJoinSelectedThread()
+    {
+        if (SelectedThread is not { } thread || IsThreadJoined || IsRecovering)
+        {
+            return false;
+        }
+
+        // A pending request can keep the active conversation busy until the user rejoins it.
+        bool sameThread = string.Equals(Status.ThreadId, thread.Id, StringComparison.Ordinal);
+        return Status.State switch
+        {
+            WorkerConnectionState.Ready => Status.TurnId is null || sameThread,
+            WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval => sameThread,
+            _ => false,
+        };
     }
 
     private async Task JoinSelectedThreadAsync()
     {
+        long selectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
         ThreadSummary? thread = SelectedThread;
-        if (thread is null || IsThreadJoined || IsRecovering)
+        if (thread is null || !CanJoinSelectedThread())
         {
             return;
         }
 
         OwnerSnapshot owner = CaptureOwnerSnapshot();
-        if (Status.TurnId is not null && !string.Equals(Status.ThreadId, thread.Id, StringComparison.Ordinal))
-        {
-            return;
-        }
-
         ThreadSummary? resumed = null;
         Exception? resumeRejection = null;
         bool joined = await RunTrackedMutationAsync("Join conversation", owner, async () =>
@@ -3911,7 +4095,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             // The history row is kept and the resume is not retried automatically.
             await OnUiAsync(() =>
             {
-                if (IsCurrentOwner(owner))
+                if (IsCurrentOwner(owner) && selectionGeneration == Interlocked.Read(ref selectedThreadGeneration))
                 {
                     if (providerErrorCode is not null
                         && string.Equals(SelectedThread?.Id, thread.Id, StringComparison.Ordinal))
@@ -3923,14 +4107,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     RaiseCommandStates();
                 }
             }).ConfigureAwait(false);
-            if (providerErrorCode is not null)
+            if (providerErrorCode is not null && selectionGeneration == Interlocked.Read(ref selectedThreadGeneration))
             {
                 await ReadSelectedThreadHistoryAsync(thread, recoveryText).ConfigureAwait(false);
             }
             return;
         }
 
-        if (!joined || resumed is null)
+        if (!joined || resumed is null || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration))
         {
             return;
         }
@@ -3938,6 +4122,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         await OnUiAsync(() =>
         {
             if (!IsCurrentOwner(owner)
+                || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration)
                 || !string.Equals(SelectedThread?.Id, thread.Id, StringComparison.Ordinal))
             {
                 return;
@@ -3975,6 +4160,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 ? "Conversation joined. Sending and turn controls are enabled."
                 : $"Conversation joined. Sending and turn controls are enabled. {settingsNotice}";
         }).ConfigureAwait(false);
+
+        if (selectionGeneration != Interlocked.Read(ref selectedThreadGeneration) || !IsCurrentOwner(owner))
+        {
+            return;
+        }
 
         await RefreshThreadReadStateAfterLifecycleAsync(thread.Id, owner).ConfigureAwait(false);
         if (IsPermissionRecoveryHeld(thread.Id))
@@ -5928,9 +6118,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         // Typing a normal message supersedes a still-pending prose-detected choice card (the user
         // chose to answer in their own words instead of picking an option).
-        if (ActiveUserInput?.IsSynthetic == true)
+        UserInputViewModel? activeUserInput = ActiveUserInput;
+        if (activeUserInput?.IsSynthetic == true)
         {
-            await OnUiAsync(() => RemoveUserInput(ActiveUserInput!.RequestId)).ConfigureAwait(false);
+            await OnUiAsync(() => RemoveUserInput(activeUserInput)).ConfigureAwait(false);
         }
 
         string composerSnapshot = ComposerText;
@@ -5978,26 +6169,44 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     // (clearComposer: false), which sends the picked option text as the next turn.
     private async Task SendMessageAsync(string text, bool clearComposer, OwnerSnapshot? expectedOwner = null)
     {
-        if (HasPermissionRecoveryHold || !await CanSendWithRecoveredPermissionsAsync(SelectedThread?.Id).ConfigureAwait(false))
+        _ = await SendMessageCoreAsync(text, clearComposer, expectedOwner, null, null).ConfigureAwait(false);
+    }
+
+    private async Task<bool?> SendMessageCoreAsync(string text, bool clearComposer, OwnerSnapshot? expectedOwner,
+        string? expectedThreadId, long? expectedSelectionGeneration, bool implementPlan = false, bool forceStartTurn = false,
+        Action<string>? onThreadCreated = null)
+    {
+        bool IsExpectedTargetCurrent() => expectedSelectionGeneration is null
+            ? expectedThreadId is null
+            : expectedSelectionGeneration == Interlocked.Read(ref selectedThreadGeneration)
+                && (expectedThreadId is null
+                    || string.Equals(SelectedThread?.Id ?? Status.ThreadId ?? string.Empty, expectedThreadId, StringComparison.Ordinal));
+
+        if (!IsExpectedTargetCurrent())
+        {
+            return false;
+        }
+
+        if (HasPermissionRecoveryHold || !await CanSendWithRecoveredPermissionsAsync(expectedThreadId ?? SelectedThread?.Id).ConfigureAwait(false))
         {
             await ShowSlashFailureAsync("Review the effective permissions before sending.").ConfigureAwait(false);
-            return;
+            return false;
         }
 
         OwnerSnapshot owner = expectedOwner ?? CaptureOwnerSnapshot();
-        if (!IsCurrentOwner(owner))
+        if (!IsCurrentOwner(owner) || !IsExpectedTargetCurrent())
         {
-            return;
+            return false;
         }
         if (SelectedThread is not null && !IsThreadJoined)
         {
             await ShowSlashFailureAsync("This conversation is read-only. Join it explicitly before sending.").ConfigureAwait(false);
-            return;
+            return false;
         }
         if (HasPendingSkill && Status.State is WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
         {
             await ShowSlashStatusAsync("A skill is pending. Wait for the current turn or remove the skill chip before sending.").ConfigureAwait(false);
-            return;
+            return false;
         }
 
         if (Status.State is not (WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval))
@@ -6009,40 +6218,54 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             bool connected = await ConnectAsync().ConfigureAwait(false);
             if (!connected)
             {
-                return;
+                return false;
             }
         }
 
         if (string.IsNullOrWhiteSpace(text)
             && (Status.TurnId is not null || (!HasPendingAttachments && !HasPendingSkill)))
         {
-            return;
+            return false;
         }
 
-        if (SelectedThread is null)
+        CreatedThreadApprovalContext? created = null;
+        if (expectedThreadId is null && SelectedThread is null)
         {
-            await NewThreadAsync().ConfigureAwait(false);
+            created = await CreateThreadAsync(onThreadCreated: onThreadCreated).ConfigureAwait(false);
+            if (created is null)
+            {
+                if (IsCurrentOwner(owner))
+                {
+                    await ShowSlashFailureAsync("The message was not sent because the new conversation could not be selected.").ConfigureAwait(false);
+                }
+                return false;
+            }
+
+            if (expectedSelectionGeneration is not null)
+            {
+                // Creating the requested new conversation intentionally changes selection once.
+                expectedSelectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
+            }
         }
 
-        if (SelectedThread is null)
+        string? targetThreadId = expectedThreadId ?? created?.ThreadId ?? SelectedThread?.Id;
+        if (targetThreadId is null || !IsExpectedTargetCurrent())
         {
-            return;
+            return false;
         }
-
-        string targetThreadId = SelectedThread.Id;
         IWorkerBridge turnBridge = bridge;
 
         if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
         {
-            return;
+            return false;
         }
 
-        if (Status.TurnId is null)
+        if (forceStartTurn || Status.TurnId is null)
         {
             if (GetCollaborationModeBlocker(targetThreadId, forcePlanMode: false) is { } blocker)
             {
                 await ShowSlashFailureAsync($"The message was not sent. {blocker}").ConfigureAwait(false);
-                return;
+                return false;
             }
 
             string displayText = string.IsNullOrWhiteSpace(text)
@@ -6066,10 +6289,30 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     Items.Add(optimisticItem);
                 }
             }).ConfigureAwait(false);
-            StartTurnRequest request = await CreateStartTurnRequestAsync(
+            (StartTurnRequest request, ThreadApprovalDispatchFence? approvalFence) = await CreateStartTurnRequestAsync(
                 targetThreadId,
                 text,
-                forcePlanMode: false).ConfigureAwait(false);
+                forcePlanMode: false, implementPlan: implementPlan).ConfigureAwait(false);
+            CreatedThreadApprovalContext? resolvedCreation = null;
+            if (created is not null)
+            {
+                CreatedThreadApprovalContext captured = created;
+                await OnUiAsync(() => resolvedCreation = ResolveCreatedThreadApprovalContext(captured)).ConfigureAwait(false);
+            }
+            if (created is not null && (resolvedCreation is null || approvalFence is null || approvalFence.Owner != resolvedCreation.Owner
+                || approvalFence.ThreadId != resolvedCreation.ThreadId || approvalFence.ThreadGeneration != resolvedCreation.Generation
+                || approvalFence.SelectionRevision != resolvedCreation.Revision))
+            {
+                if (optimisticItem is not null)
+                {
+                    await OnUiAsync(() => Items.Remove(optimisticItem)).ConfigureAwait(false);
+                }
+                if (IsCurrentOwner(owner))
+                {
+                    await ShowSlashFailureAsync("The message was not sent because the conversation or permission selection changed.").ConfigureAwait(false);
+                }
+                return false;
+            }
             if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
             {
                 if (optimisticItem is not null)
@@ -6077,7 +6320,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     await OnUiAsync(() => Items.Remove(optimisticItem)).ConfigureAwait(false);
                 }
 
-                return;
+                return false;
             }
 
             StampOwner(request, owner);
@@ -6091,6 +6334,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     {
                         if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge)
                             || modeRevision != Interlocked.Read(ref selectedModeRevision)
+                            || !IsExpectedTargetCurrent() || (forceStartTurn && Status.TurnId is not null)
+                            || approvalFence is null || !CanDispatchThreadApproval(approvalFence)
                             || !TryBeginPermissionRecovery(operationId, targetThreadId, request))
                         {
                             return;
@@ -6100,6 +6345,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         {
                             inFlightMutations[operationId] = optimisticItem;
                         }
+                        RecordThreadApprovalDispatch(request);
                         BeginLocalTurnStart(operationId, owner, targetThreadId);
                         dispatchAllowed = true;
                     }
@@ -6111,7 +6357,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         await OnUiAsync(() => Items.Remove(optimisticItem)).ConfigureAwait(false);
                     }
 
-                    return;
+                    await ShowThreadApprovalDispatchBlockedAsync(owner, targetThreadId).ConfigureAwait(false);
+                    return false;
                 }
 
                 string startedTurnId = await turnBridge.StartTurnAsync(request, lifetime.Token).ConfigureAwait(false);
@@ -6120,6 +6367,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     EndPermissionRecovery(operationId, outcomeUnknown: false);
                     if (IsCurrentOwner(owner))
                     {
+                        if (implementPlan)
+                        {
+                            SetPlanModeForThread(targetThreadId, false);
+                        }
                         RecordStartedTurnMode(request, startedTurnId);
                     }
 
@@ -6143,7 +6394,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 await OnUiAsync(() => inFlightMutations.Remove(operationId)).ConfigureAwait(false);
                 if (!IsCurrentOwner(owner))
                 {
-                    return;
+                    return false;
                 }
 
                 if (optimisticItem is not null)
@@ -6155,7 +6406,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 // mapped local root) before the turn starts, so nothing was sent. Show the reason
                 // and keep the chips so the user can remove or move the file.
                 await ShowSlashFailureAsync($"The message was not sent: {ex.Message}").ConfigureAwait(false);
-                return;
+                return false;
             }
             catch (StreamJsonRpc.RemoteInvocationException ex) when (ex.ErrorCode == WorkerErrorCodes.SkillRejected)
             {
@@ -6170,7 +6421,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     await ShowSlashFailureAsync($"The selected skill is no longer available: {ex.Message}").ConfigureAwait(false);
                 }
 
-                return;
+                return false;
             }
             catch (StreamJsonRpc.RemoteInvocationException ex) when (ex.ErrorCode is WorkerErrorCodes.ConnectionOperationRejected or WorkerErrorCodes.PreDispatchRejected)
             {
@@ -6185,7 +6436,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     await ShowSlashFailureAsync($"The message was rejected before it was sent: {ex.Message}").ConfigureAwait(false);
                 }
 
-                return;
+                return false;
             }
             catch (WorkerRpcUnavailableException)
             {
@@ -6203,32 +6454,22 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     await ShowSlashFailureAsync("The message was not sent because the Worker connection is restarting. Wait for it to reconnect, then try again.").ConfigureAwait(false);
                 }
 
-                return;
+                return false;
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException ex)
             {
-                await OnUiAsync(() => inFlightMutations.Remove(operationId)).ConfigureAwait(false);
-                if (optimisticItem is not null)
-                {
-                    await OnUiAsync(() => Items.Remove(optimisticItem)).ConfigureAwait(false);
-                }
-
-                if (IsCurrentOwner(owner))
-                {
-                    await ShowSlashStatusAsync("The send was cancelled before it completed.").ConfigureAwait(false);
-                }
-
-                return;
+                await ShowStartTurnOutcomeUnknownAsync(operationId, owner, ex).ConfigureAwait(false);
+                return null;
             }
             catch (StreamJsonRpc.RemoteInvocationException ex) when (ex.ErrorCode == WorkerErrorCodes.UpstreamOperationFailed)
             {
                 await ShowStartTurnOutcomeUnknownAsync(operationId, owner, ex).ConfigureAwait(false);
-                return;
+                return null;
             }
             catch (Exception ex)
             {
                 await ShowStartTurnOutcomeUnknownAsync(operationId, owner, ex).ConfigureAwait(false);
-                return;
+                return null;
             }
             finally
             {
@@ -6256,7 +6497,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             bool dispatchAllowed = false;
             var optimisticItem = new ChatItemViewModel("You", markdown.ToSafeText(text), ConversationEventKind.ItemStarted)
             {
-                ThreadId = SelectedThread.Id,
+                ThreadId = targetThreadId,
                 TurnId = Status.TurnId,
                 StatePartitionFingerprint = owner.StatePartitionFingerprint,
                 OwnerGeneration = owner.OwnerGeneration,
@@ -6265,7 +6506,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             Guid operationId = Guid.NewGuid();
             await OnUiAsync(() =>
             {
-                if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
+                if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge)
+                    || !IsExpectedTargetCurrent())
                 {
                     return;
                 }
@@ -6276,15 +6518,30 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }).ConfigureAwait(false);
             if (!dispatchAllowed)
             {
-                return;
+                return false;
             }
 
             try
             {
                 await turnBridge.SteerTurnAsync(
-                    StampOwner(new SteerTurnRequest { ThreadId = SelectedThread.Id, ExpectedTurnId = Status.TurnId, Text = text }, owner),
+                    StampOwner(new SteerTurnRequest { ThreadId = targetThreadId, ExpectedTurnId = Status.TurnId, Text = text }, owner),
                     lifetime.Token).ConfigureAwait(false);
                 await OnUiAsync(() => inFlightMutations.Remove(operationId)).ConfigureAwait(false);
+            }
+            catch (StreamJsonRpc.RemoteInvocationException ex) when (ex.ErrorCode is WorkerErrorCodes.ConnectionOperationRejected or WorkerErrorCodes.PreDispatchRejected)
+            {
+                await OnUiAsync(() =>
+                {
+                    inFlightMutations.Remove(operationId);
+                    Items.Remove(optimisticItem);
+                }).ConfigureAwait(false);
+
+                if (IsCurrentOwner(owner))
+                {
+                    await ShowSlashFailureAsync($"The message was rejected before it was sent: {ex.Message}").ConfigureAwait(false);
+                }
+
+                return false;
             }
             catch (WorkerRpcUnavailableException)
             {
@@ -6299,7 +6556,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     await ShowSlashFailureAsync("The message was not sent because the Worker connection is restarting. Wait for it to reconnect, then try again.").ConfigureAwait(false);
                 }
 
-                return;
+                return false;
             }
             catch (Exception ex)
             {
@@ -6312,7 +6569,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }).ConfigureAwait(false);
                 await ShowSlashFailureAsync("Delivery is unknown. The message was not retried. Review the transcript and composer before sending again.").ConfigureAwait(false);
                 ExtensionDiagnostics.Write("Turn steer outcome is unknown after dispatch", ex);
-                return;
+                return null;
             }
         }
 
@@ -6326,6 +6583,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
             }).ConfigureAwait(false);
         }
+
+        return true;
     }
 
     private async Task ShowStartTurnOutcomeUnknownAsync(Guid operationId, OwnerSnapshot owner, Exception exception)
@@ -6355,21 +6614,25 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         ExtensionDiagnostics.Write("Turn start outcome is unknown after dispatch", exception);
     }
 
-    private async Task<StartTurnRequest> CreateStartTurnRequestAsync(
+    private async Task<(StartTurnRequest Request, ThreadApprovalDispatchFence? Fence)> CreateStartTurnRequestAsync(
         string threadId,
         string text,
-        bool forcePlanMode)
+        bool forcePlanMode,
+        bool implementPlan = false)
     {
-        bool useReportedPermissions = false;
+        ThreadApprovalDispatchFence? fence = null;
+        ApprovalModeOption? approvalMode = null;
         await OnUiAsync(() =>
         {
-            lock (permissionRecoveryGate)
+            lock (threadApprovalSelectionGate)
             {
-                useReportedPermissions = !string.Equals(SelectedMode, "Chat", StringComparison.Ordinal)
-                    && permissionRecovery.UsesReported(threadId, GetSelectedEffectivePermissions());
+                fence = CaptureThreadApprovalDispatch(threadId);
+                approvalMode = selectedApprovalMode;
             }
         }).ConfigureAwait(false);
-        bool isPlanModeEnabled = forcePlanMode || GetPlanModeForThread(threadId);
+        bool useReportedPermissions = fence?.UsesReported == true;
+        bool isChat = fence?.IsChat == true;
+        bool isPlanModeEnabled = !implementPlan && (forcePlanMode || GetPlanModeForThread(threadId));
         string? model = SelectedModel;
         // Callers check GetCollaborationModeBlocker first, so a required mode always has a model
         // and Plan mode is only requested on a connection that negotiated experimentalApi.
@@ -6392,16 +6655,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string? modelProviderId = string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal)
             ? SelectedThread?.ModelProviderId
             : null;
-        return StampOwner(new StartTurnRequest
+        return (StampOwner(new StartTurnRequest
         {
             ThreadId = threadId,
             ModelProviderId = modelProviderId,
             Text = text,
             Model = model,
-            ApprovalPolicy = useReportedPermissions ? null : GetTurnApprovalPolicy(),
-            ApprovalsReviewer = useReportedPermissions ? null : GetTurnApprovalsReviewer(),
-            SandboxMode = useReportedPermissions ? null : GetTurnSandboxMode(),
-            Permissions = useReportedPermissions ? null : GetTurnPermissions(),
+            ApprovalPolicy = useReportedPermissions ? null : isChat ? "never" : approvalMode?.ApprovalPolicy,
+            ApprovalsReviewer = useReportedPermissions ? null : isChat ? "user" : approvalMode?.ApprovalsReviewer,
+            SandboxMode = useReportedPermissions ? null : isChat ? "readOnly" : approvalMode?.SandboxMode,
+            Permissions = useReportedPermissions || isChat ? null : approvalMode?.Permissions,
             HasEffort = reasoning.HasValue,
             Effort = reasoning.Value,
             HasServiceTier = serviceTier.HasValue,
@@ -6417,7 +6680,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             IdeContext = ideContext,
             Attachments = attachments,
             Skill = PendingSkills.FirstOrDefault()?.Invocation,
-        });
+        }), fence);
     }
 
     // A connection that negotiated experimentalApi sends an explicit collaboration mode on every
@@ -7064,7 +7327,23 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     internal async Task PopulatePermissionProfilesAsync()
     {
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
+        OwnerSnapshot owner;
+        CancellationTokenSource sessionSource;
+        CancellationToken session;
+        long requestSequence;
+        lock (approvalModesGate)
+        {
+            if (!IsThreadApprovalAccountResolved || !IsConnectedState(Status.State))
+            {
+                return;
+            }
+
+            owner = CaptureOwnerSnapshot();
+            sessionSource = threadApprovalSession;
+            session = sessionSource.Token;
+            requestSequence = Interlocked.Increment(ref permissionProfileCatalogRequestSequence);
+        }
+
         ListPermissionProfilesResult result;
         try
         {
@@ -7109,56 +7388,86 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         await OnUiAsync(() =>
         {
-            if (!IsCurrentOwner(owner))
+            lock (threadApprovalSelectionGate)
             {
-                return;
-            }
-
-            if (!IsCurrentOwner(owner))
-            {
-                return;
-            }
-
-            string savedId = settings.ApprovalModeId;
-            foreach (ApprovalModeOption option in discovered)
-            {
-                ApprovalModeOption? existing = FindApprovalMode(option.Id);
-                if (existing is null)
+                bool changed;
+                bool unavailableSelection = false;
+                bool notifyConfirmation = false;
+                lock (approvalModesGate)
                 {
-                    ApprovalModes.Add(option);
-                }
-                else if (string.Equals(existing.Source, "Loading", StringComparison.Ordinal))
-                {
-                    ApprovalModes.Insert(ApprovalModes.IndexOf(existing), option);
-                    if (string.Equals(savedId, option.Id, StringComparison.Ordinal))
+                    if (!ReferenceEquals(sessionSource, threadApprovalSession) || session.IsCancellationRequested
+                        || !IsCurrentOwner(owner) || !IsThreadApprovalAccountResolved
+                        || requestSequence <= acceptedPermissionProfileCatalogSequence)
                     {
-                        ApplyApprovalMode(option);
+                        return;
                     }
 
-                    ApprovalModes.Remove(existing);
+                    ObservableCollection<ApprovalModeOption> previous = approvalModes;
+                    List<ApprovalModeOption> next = previous.ToList();
+                    string? activeId = selectedApprovalMode?.Id;
+                    foreach (ApprovalModeOption option in discovered)
+                    {
+                        int index = next.FindIndex(candidate => string.Equals(candidate.Id, option.Id, StringComparison.Ordinal));
+                        if (index < 0)
+                        {
+                            next.Add(option);
+                        }
+                        else if (string.Equals(next[index].Source, "Loading", StringComparison.Ordinal))
+                        {
+                            if (ReferenceEquals(selectedApprovalMode, next[index]))
+                            {
+                                selectedApprovalMode = option;
+                            }
+                            next[index] = option;
+                        }
+                    }
+
+                    next.RemoveAll(option => (option.Source is "PermissionProfile" or "Loading")
+                        && !discovered.Any(candidate => string.Equals(candidate.Id, option.Id, StringComparison.Ordinal)));
+
+                    permissionProfileCatalogOwner = owner;
+                    confirmedPermissionProfileIds = new HashSet<string>(discovered.Select(static option => option.Id), StringComparer.Ordinal);
+                    acceptedPermissionProfileCatalogSequence = requestSequence;
+                    if (activeId?.StartsWith("permission:", StringComparison.Ordinal) == true
+                        && !discovered.Any(candidate => string.Equals(candidate.Id, activeId, StringComparison.Ordinal)))
+                    {
+                        selectedApprovalMode = null;
+                        threadApprovalSelectionRequiresChoice = true;
+                        threadApprovalSelectionWarning = "The saved permission profile is unavailable. Select an available permission mode.";
+                        unresolvedThreadApprovalModeId = activeId;
+                        if (pendingApprovalMode is null)
+                        {
+                            threadApprovalSelectionRevision++;
+                            ClearApprovalModeConfirmationState();
+                            notifyConfirmation = true;
+                        }
+                        unavailableSelection = true;
+                    }
+                    changed = PublishApprovalModesLocked(previous, next);
                 }
-            }
 
-            ApprovalModeOption? savedOption = FindApprovalMode(savedId);
-            if (savedOption is null && savedId.StartsWith("permission:", StringComparison.Ordinal))
-            {
-                // Move the selection and persistence first. Removing an active item first makes
-                // the Remote UI ComboBox write null back and can erase a newer stable selection.
-                ApplyApprovalMode(FindApprovalMode(ApprovalModeCatalog.CustomId)!);
-            }
-            else if (savedOption is not null)
-            {
-                ApplyApprovalMode(savedOption);
-            }
-
-            for (int index = ApprovalModes.Count - 1; index >= 0; index--)
-            {
-                ApprovalModeOption option = ApprovalModes[index];
-                if ((string.Equals(option.Source, "PermissionProfile", StringComparison.Ordinal)
-                        || string.Equals(option.Source, "Loading", StringComparison.Ordinal))
-                    && !discovered.Any(candidate => string.Equals(candidate.Id, option.Id, StringComparison.Ordinal)))
+                if (changed)
                 {
-                    ApprovalModes.RemoveAt(index);
+                    OnPropertyChanged(nameof(ApprovalModes));
+                }
+                if (notifyConfirmation)
+                {
+                    NotifyApprovalModeConfirmationChanged();
+                }
+                if (!ReferenceEquals(sessionSource, threadApprovalSession) || session.IsCancellationRequested || !IsCurrentOwner(owner)
+                    || requestSequence != Interlocked.Read(ref acceptedPermissionProfileCatalogSequence))
+                {
+                    return;
+                }
+                if (unavailableSelection)
+                {
+                    ShowSlashStatusOnUi("The saved permission profile is unavailable. Select an available permission mode.");
+                }
+                NotifyThreadApprovalPresentation();
+                if (pendingApprovalMode is null && unresolvedThreadApprovalModeId is { } unresolved
+                    && confirmedPermissionProfileIds?.Contains(unresolved) == true)
+                {
+                    RefreshThreadApprovalSelection();
                 }
             }
         }).ConfigureAwait(false);
@@ -7683,13 +7992,23 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         bool requiresThread = RequiresThread(invocation);
         if (requiresThread && targetThreadId is null)
         {
-            await NewThreadAsync().ConfigureAwait(false);
+            CreatedThreadApprovalContext? created = await CreateThreadAsync().ConfigureAwait(false);
             if (!IsCurrentOwner(owner))
             {
                 return false;
             }
 
-            targetThreadId = SelectedThread?.Id;
+            CreatedThreadApprovalContext? current = null;
+            if (created is not null)
+            {
+                await OnUiAsync(() => current = ResolveCreatedThreadApprovalContext(created)).ConfigureAwait(false);
+            }
+            if (current is null)
+            {
+                await ShowSlashFailureAsync("The slash command was not run because the new conversation could not be selected.").ConfigureAwait(false);
+                return false;
+            }
+            targetThreadId = current.ThreadId;
         }
 
         if (requiresThread && targetThreadId is null)
@@ -8422,6 +8741,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
 
             CancelWorktreeChangesRequest(previousWorktreeRequest);
+            RemovePlanImplementationOffers(owner, sourceThreadId);
+            RefreshInteractionProjection();
             OnSelectedThreadProviderChanged(previousProviderId);
             if (IsWorktreeChangesOpen)
             {
@@ -8437,6 +8758,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(IsHistoryOnly));
             OnPropertyChanged(nameof(EffectiveApprovalModeText));
             ResetSelectedHistoryState(thread);
+            RefreshThreadApprovalSelection();
             adopted = true;
         }).ConfigureAwait(false);
         if (!adopted)
@@ -8826,7 +9148,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         long modeRevision = Interlocked.Read(ref selectedModeRevision);
-        StartTurnRequest request = await CreateStartTurnRequestAsync(threadId, prompt, forcePlanMode: true).ConfigureAwait(false);
+        (StartTurnRequest request, ThreadApprovalDispatchFence? approvalFence) =
+            await CreateStartTurnRequestAsync(threadId, prompt, forcePlanMode: true).ConfigureAwait(false);
         if (!IsCurrentOwner(owner)
             || IsRecovering
             || !ReferenceEquals(bridge, turnBridge)
@@ -8852,7 +9175,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     return;
                 }
 
-                if (modeRevision != Interlocked.Read(ref selectedModeRevision))
+                if (approvalFence is null || !CanDispatchThreadApproval(approvalFence)
+                    || modeRevision != Interlocked.Read(ref selectedModeRevision))
                 {
                     restoreBeforeDispatch = true;
                     return;
@@ -8864,6 +9188,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     return;
                 }
 
+                RecordThreadApprovalDispatch(request);
                 BeginLocalTurnStart(operationId, owner, threadId);
                 dispatchAllowed = true;
             }
@@ -8887,7 +9212,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         : "Plan prompt held until the reported permissions are reviewed."
                     : "The Plan prompt was not dispatched because permissions changed, and the queue is full.").ConfigureAwait(false);
             }
-
+            else
+            {
+                await ShowThreadApprovalDispatchBlockedAsync(owner, threadId).ConfigureAwait(false);
+            }
             return false;
         }
 
@@ -9209,7 +9537,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         long goalFenceVersion = CaptureGoalStopFenceVersion();
         // A pending /permissions confirmation holds the queue: queued commands must not run under
         // the permissions the user is still deciding to change.
-        if ((SelectedThread is not null && !IsThreadJoined)
+        if ((SelectedThread is not null && (!IsThreadJoined || !IsThreadApprovalAccountResolved
+                || threadApprovalSelectionLoading || pendingThreadApprovalSave is not null))
             || IsGoalStopUnresolved
             || HasPermissionRecoverySnapshotOrHold(SelectedThread?.Id)
             || pendingApprovalMode is not null
@@ -9251,7 +9580,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     && !HasPermissionRecoverySnapshotOrHold(executionThreadId)
                     && await CanSendWithRecoveredPermissionsAsync(executionThreadId).ConfigureAwait(false)
                     && pendingApprovalMode is null
-                    && (SelectedThread is null || IsThreadJoined)
+                    && (SelectedThread is null || (IsThreadJoined && IsThreadApprovalAccountResolved
+                        && !threadApprovalSelectionLoading && pendingThreadApprovalSave is null))
                     && Status.TurnId is null
                     && slashCommandCoordinator.TryDequeue(queueKey, out SlashCommandInvocation? invocation)
                     && invocation is not null)
@@ -9292,29 +9622,29 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         => string.Equals(mode, "Chat", StringComparison.Ordinal) ? "readOnly" : null;
 
     private string? GetTurnApprovalPolicy()
-        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal)
-            ? "never"
-            : SelectedApprovalMode?.ApprovalPolicy;
+        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal) ? "never" : SelectedApprovalMode?.ApprovalPolicy;
 
     private string? GetTurnSandboxMode()
-        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal)
-            ? "readOnly"
-            : SelectedApprovalMode?.SandboxMode;
+        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal) ? "readOnly" : SelectedApprovalMode?.SandboxMode;
 
     private string? GetTurnApprovalsReviewer()
-        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal)
-            ? "user"
-            : SelectedApprovalMode?.ApprovalsReviewer;
+        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal) ? "user" : SelectedApprovalMode?.ApprovalsReviewer;
 
     private string? GetTurnPermissions()
-        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal)
-            ? null
-            : SelectedApprovalMode?.Permissions;
+        => string.Equals(SelectedMode, "Chat", StringComparison.Ordinal) ? null : SelectedApprovalMode?.Permissions;
 
     private ApprovalModeOption? FindApprovalMode(string? id)
         => ApprovalModes.FirstOrDefault(candidate => string.Equals(candidate.Id, id, StringComparison.Ordinal));
 
     private void RequestApprovalMode(ApprovalModeOption option)
+    {
+        lock (threadApprovalSelectionGate)
+        {
+            RequestApprovalModeCore(option);
+        }
+    }
+
+    private void RequestApprovalModeCore(ApprovalModeOption option)
     {
         if (HasPermissionRecoveryHold)
         {
@@ -9322,16 +9652,46 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return;
         }
 
-        bool requiresFullAccessConfirmation = string.Equals(option.Id, ApprovalModeCatalog.FullAccessId, StringComparison.Ordinal);
-        bool requiresNewThread = string.Equals(option.Id, ApprovalModeCatalog.CustomId, StringComparison.Ordinal)
-            && SelectedThread is not null
-            && HasPerTurnApprovalOverride(selectedApprovalMode);
+        if (SelectedThread is not null && !IsThreadApprovalAccountResolved)
+        {
+            _ = ShowSlashStatusAsync("Wait for the account to be verified before selecting permissions.");
+            return;
+        }
+
+        if (option.Source == "Loading" || (option.Source == "PermissionProfile" && !IsCurrentPermissionProfile(option.Id)))
+        {
+            _ = PopulatePermissionProfilesAsync();
+            _ = ShowSlashStatusAsync("Wait for the permission profile catalog to finish loading.");
+            return;
+        }
+
+        bool alreadyExplicit = SelectedThread is { } selected
+            ? explicitThreadApprovalSelections.TryGetValue(selected.Id, out string? explicitId) && explicitId == option.Id
+            : threadlessApprovalSelection == option.Id;
+        bool usesReported = SelectedThread is { } current
+            && permissionRecovery.UsesReported(current.Id, GetSelectedEffectivePermissions());
+        bool selectionConfirmed = option.Id != ApprovalModeCatalog.FullAccessId
+            || confirmedFullApprovalThreads.Contains(CurrentApprovalThreadKey);
+        bool customClean = option.Id != ApprovalModeCatalog.CustomId || SelectedThread is null
+            || cleanApprovalThreads.Contains(SelectedThread.Id);
+        if (selectedApprovalMode?.Id == option.Id && alreadyExplicit && !usesReported
+            && pendingApprovalMode is null && selectionConfirmed && customClean)
+        {
+            return;
+        }
+
+        userThreadApprovalSelectionRevision++;
+        threadApprovalSelectionRevision++;
+        threadApprovalSelectionLoading = false;
+        ClearApprovalModeConfirmation();
+        bool requiresFullAccessConfirmation = option.Id == ApprovalModeCatalog.FullAccessId
+            && !confirmedFullApprovalThreads.Contains(CurrentApprovalThreadKey);
+        bool requiresNewThread = option.Id == ApprovalModeCatalog.CustomId
+            && SelectedThread is { } thread && !cleanApprovalThreads.Contains(thread.Id);
         if (requiresFullAccessConfirmation || requiresNewThread)
         {
-            approvalModeBeforeConfirmationId = selectedApprovalMode?.Id ?? ApprovalModeCatalog.CustomId;
             BeginApprovalModeConfirmation(option, requiresNewThread);
-            OnPropertyChanged(nameof(SelectedApprovalMode));
-            OnPropertyChanged(nameof(SelectedApprovalModeId));
+            NotifyThreadApprovalPresentation();
             return;
         }
 
@@ -9342,6 +9702,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         pendingApprovalMode = option;
         confirmationStartsNewThread = startsNewThread;
+        threadApprovalConfirmationFence = new ThreadApprovalConfirmationFence(
+            CaptureOwnerSnapshot(), SelectedThread?.Id, Interlocked.Read(ref selectedThreadGeneration),
+            threadApprovalSelectionRevision);
         ApprovalModeConfirmationText = startsNewThread
             ? "Custom cannot reset approval overrides already applied to this thread. Start a new thread and use config.toml settings?"
             : "Full access disables the Codex sandbox and normal approval prompts. Operations may run without any request reaching the extension approval policy. Continue?";
@@ -9352,15 +9715,38 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private async Task ConfirmApprovalModeAsync()
     {
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
         ApprovalModeOption? option = pendingApprovalMode;
-        bool startNewThread = confirmationStartsNewThread;
-        if (option is null || !IsCurrentOwner(owner))
+        ThreadApprovalConfirmationFence? fence = threadApprovalConfirmationFence;
+        if (option is null || fence is null || !IsThreadApprovalConfirmationCurrent())
         {
             return;
         }
 
-        if (startNewThread)
+        if (pendingReportedPermissionConfirmation is { } reportedConfirmation)
+        {
+            await OnUiAsync(() =>
+            {
+                if (!ReferenceEquals(fence, threadApprovalConfirmationFence) || !IsThreadApprovalConfirmationCurrent())
+                {
+                    return;
+                }
+
+                EffectiveApprovalState? effective = GetSelectedEffectivePermissions();
+                if (CanUseReportedPermissions() && SelectedThread is { } thread && effective is not null
+                    && ReportedPermissionConfirmation.From(effective) == reportedConfirmation
+                    && permissionRecovery.UseReported(thread.Id, effective))
+                {
+                    ClearApprovalModeConfirmation();
+                    NotifyPermissionRecoveryChanged();
+                }
+                else
+                {
+                    ClearApprovalModeConfirmation();
+                    ShowSlashStatusOnUi("Reported permissions changed. Review them again before continuing.");
+                }
+            }).ConfigureAwait(false);
+        }
+        else if (confirmationStartsNewThread)
         {
             if (Status.State != WorkerConnectionState.Ready)
             {
@@ -9368,73 +9754,132 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            await NewThreadAsync().ConfigureAwait(false);
-            if (!IsCurrentOwner(owner) || !ReferenceEquals(pendingApprovalMode, option))
-            {
-                return;
-            }
+            await CreateThreadAsync(option, fence).ConfigureAwait(false);
         }
-
-        if (!IsCurrentOwner(owner) || !ReferenceEquals(pendingApprovalMode, option))
+        else
         {
-            return;
+            await OnUiAsync(() =>
+            {
+                if (ReferenceEquals(fence, threadApprovalConfirmationFence) && IsThreadApprovalConfirmationCurrent())
+                {
+                    ApplyApprovalMode(option, fullConfirmed: true);
+                }
+            }).ConfigureAwait(false);
         }
 
-        ClearApprovalModeConfirmation();
-        ApplyApprovalMode(option);
         await DrainSlashQueuesAsync(SelectedThread?.Id).ConfigureAwait(false);
     }
 
-    private static bool HasPerTurnApprovalOverride(ApprovalModeOption? option)
-        => option is not null
-            && (option.ApprovalPolicy is not null
-                || option.ApprovalsReviewer is not null
-                || option.SandboxMode is not null
-                || option.Permissions is not null);
-
     private Task CancelApprovalModeAsync()
     {
-        if (approvalModeBeforeConfirmationId is not null)
+        if (!IsThreadApprovalConfirmationCurrent())
         {
-            settings.ApprovalModeId = approvalModeBeforeConfirmationId;
-            settingsStore.Save(settings);
-            OnPropertyChanged(nameof(DesiredApprovalModeText));
+            ClearApprovalModeConfirmation();
+            RefreshThreadApprovalSelection();
+            return DrainSlashQueuesAsync(SelectedThread?.Id);
         }
 
-        ClearApprovalModeConfirmation();
-        OnPropertyChanged(nameof(SelectedApprovalMode));
-        OnPropertyChanged(nameof(SelectedApprovalModeId));
-        return DrainSlashQueuesAsync(SelectedThread?.Id);
-    }
-
-    private void ApplyApprovalMode(ApprovalModeOption option)
-    {
-        if (SelectedThread is { } thread)
+        if (pendingReportedPermissionConfirmation is not null)
         {
-            lock (permissionRecoveryGate)
+            threadApprovalSelectionRevision++;
+            ClearApprovalModeConfirmation();
+            return Task.CompletedTask;
+        }
+
+        // Keep the saved selection intact when a restored selection is cancelled.
+        if (selectedApprovalMode is { } active && ReferenceEquals(active, pendingApprovalMode))
+        {
+            if (lastNonFullThreadApprovalSelections.TryGetValue(CurrentApprovalThreadKey, out string? previous)
+                && FindApprovalMode(previous) is { } fallback
+                && fallback.Id != ApprovalModeCatalog.FullAccessId
+                && (fallback.Id != ApprovalModeCatalog.CustomId || SelectedThread is null || cleanApprovalThreads.Contains(SelectedThread.Id)))
             {
-                permissionRecovery.SelectMode(thread.Id);
+                selectedApprovalMode = fallback;
+                threadApprovalSelectionRequiresChoice = false;
+            }
+            else
+            {
+                selectedApprovalMode = null;
+                threadApprovalSelectionRequiresChoice = true;
+                threadApprovalSelectionWarning = "Select a permission mode before sending.";
             }
         }
 
-        settings.ApprovalModeId = option.Id;
-        settingsStore.Save(settings);
+        if (selectedApprovalMode is null)
+        {
+            threadApprovalSelectionRequiresChoice = true;
+            threadApprovalSelectionWarning = "Select a permission mode before sending.";
+        }
+        threadApprovalSelectionRevision++;
+        ClearApprovalModeConfirmation();
+        NotifyThreadApprovalPresentation();
+        return DrainSlashQueuesAsync(SelectedThread?.Id);
+    }
+
+    private void ApplyApprovalMode(ApprovalModeOption option, bool fullConfirmed = false)
+    {
+        lock (threadApprovalSelectionGate)
+        {
+            ApplyApprovalModeCore(option, fullConfirmed);
+        }
+    }
+
+    private void ApplyApprovalModeCore(ApprovalModeOption option, bool fullConfirmed = false)
+    {
+        string scope = CurrentApprovalThreadKey;
+        threadApprovalSelectionWarning = null;
+        unresolvedThreadApprovalModeId = null;
+        threadApprovalSelectionRevision++;
+        ClearApprovalModeConfirmation();
+        threadApprovalSelectionRequiresChoice = false;
+        threadApprovalSelectionLoading = false;
         selectedApprovalMode = option;
-        OnPropertyChanged(nameof(SelectedApprovalMode));
-        OnPropertyChanged(nameof(SelectedApprovalModeId));
-        OnPropertyChanged(nameof(ApprovalModeHelpText));
-        OnPropertyChanged(nameof(DesiredApprovalModeText));
+
+        if (option.Id == ApprovalModeCatalog.FullAccessId && fullConfirmed)
+        {
+            confirmedFullApprovalThreads.Add(scope);
+        }
+        else if (option.Id != ApprovalModeCatalog.FullAccessId)
+        {
+            confirmedFullApprovalThreads.Remove(scope);
+            lastNonFullThreadApprovalSelections[scope] = option.Id;
+        }
+
+        if (SelectedThread is { } thread)
+        {
+            permissionRecovery.SelectMode(thread.Id);
+            SaveThreadApprovalSelection(thread.Id, option.Id);
+            NotifyPermissionRecoveryChanged();
+        }
+        else
+        {
+            threadlessApprovalSelection = option.Id;
+        }
+
+        NotifyThreadApprovalPresentation();
+    }
+
+    private void ClearApprovalModeConfirmationState()
+    {
+        pendingApprovalMode = null;
+        confirmationStartsNewThread = false;
+        threadApprovalConfirmationFence = null;
+        pendingReportedPermissionConfirmation = null;
+        approvalModeConfirmationText = string.Empty;
+    }
+
+    private void NotifyApprovalModeConfirmationChanged()
+    {
+        OnPropertyChanged(nameof(ApprovalModeConfirmationText));
+        OnPropertyChanged(nameof(HasApprovalModeConfirmation));
+        ConfirmApprovalModeCommand.RaiseCanExecuteChanged();
+        CancelApprovalModeCommand.RaiseCanExecuteChanged();
     }
 
     private void ClearApprovalModeConfirmation()
     {
-        pendingApprovalMode = null;
-        confirmationStartsNewThread = false;
-        approvalModeBeforeConfirmationId = null;
-        ApprovalModeConfirmationText = string.Empty;
-        OnPropertyChanged(nameof(HasApprovalModeConfirmation));
-        ConfirmApprovalModeCommand.RaiseCanExecuteChanged();
-        CancelApprovalModeCommand.RaiseCanExecuteChanged();
+        ClearApprovalModeConfirmationState();
+        NotifyApprovalModeConfirmationChanged();
     }
 
     private async Task AttachAsync()
@@ -9951,13 +10396,24 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            OwnerSnapshot eventOwner = NotificationOwner(notification);
             if (isTurnCompleted)
             {
-                RetireCompletedLocalTurn(NotificationOwner(notification), value);
+                RetireCompletedLocalTurn(eventOwner, value);
             }
             else if (value.Kind == ConversationEventKind.TurnStarted)
             {
-                ObserveStartedTurn(NotificationOwner(notification), value);
+                ObserveStartedTurn(eventOwner, value);
+                string? startedThreadId = !string.IsNullOrWhiteSpace(value.ThreadId)
+                    ? value.ThreadId
+                    : !string.IsNullOrWhiteSpace(value.TurnId)
+                        && string.Equals(Status.TurnId, value.TurnId, StringComparison.Ordinal)
+                        ? Status.ThreadId
+                        : null;
+                if (!string.IsNullOrWhiteSpace(startedThreadId))
+                {
+                    RemoveSyntheticQuestionOffers(eventOwner, startedThreadId);
+                }
             }
 
             ObserveCompactionOutcome(value);
@@ -10097,7 +10553,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     pendingAgentRawKeys.Clear();
                     itemRawText.Clear();
                     lastAgentRawKey = null;
-                    RemovePlanImplementationOffers();
                     break;
                 case ConversationEventKind.AgentMessageDelta when !string.IsNullOrEmpty(value.Text):
                     AppendAgentRaw(GetAgentRawKey(value), value.Text);
@@ -10292,16 +10747,27 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
             OwnerSnapshot owner = NotificationOwner(notification);
             ApprovalRequest approval = notification.Value;
+            string? threadId = ResolveQuestionThreadId(approval.ThreadId, owner, approval.RequestId, "Approval");
+            if (threadId is null)
+            {
+                return;
+            }
+
+            var key = new InteractionCardKey(
+                QuestionOwnerKey.From(owner), owner.ConnectionGeneration, threadId, "Approval", approval.RequestId);
             _ = ExtensionDiagnostics.WriteOutputAsync(
                 outputChannel,
                 $"[AUDIT] Approval requested: {approval.Risk} — {approval.DisplayText}");
+            InteractionCardViewModel? card = null;
             var approvalViewModel = new ApprovalViewModel(
                 approval,
-                (requestId, decision, choiceId) => ResolveApprovalAsync(requestId, decision, choiceId, owner),
+                (requestId, decision, choiceId) => ResolveApprovalCardAsync(
+                    requestId, decision, choiceId, owner, key, card!),
                 markdown,
                 timeProvider);
-            AddPendingInteraction(new InteractionCardViewModel("Approval", approval.RequestId, approval: approvalViewModel,
-                selectGroup: card => OnUiAsync(() => SelectApprovalGroupCard(card))));
+            card = new InteractionCardViewModel("Approval", approval.RequestId, approval: approvalViewModel,
+                selectGroup: selected => OnUiAsync(() => SelectApprovalGroupCard(selected)));
+            AddPendingInteraction(owner, threadId, card);
         });
 
     private Task OnApprovalAuditReceivedAsync(WorkerNotification<ApprovalAuditRecord> notification)
@@ -10323,45 +10789,410 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (IsNotificationCurrent(notification))
             {
-                RemoveApproval(notification.Value);
+                RemoveApproval(notification.Value, NotificationOwner(notification), notification.ThreadId);
             }
         });
 
-    private void RemoveApproval(string requestId)
+    private void RemoveApproval(string requestId, OwnerSnapshot owner, string? threadId = null)
     {
-        RemovePendingInteraction(requestId, "Approval");
+        RemovePendingInteraction(owner, requestId, "Approval", threadId);
     }
 
-    private void AddPendingInteraction(InteractionCardViewModel card)
+    private void AddPendingInteraction(OwnerSnapshot owner, string threadId, InteractionCardViewModel card)
     {
+        var key = new InteractionCardKey(
+            QuestionOwnerKey.From(owner),
+            owner.ConnectionGeneration,
+            threadId,
+            card.Kind,
+            card.RequestId);
         lock (interactionPresentationGate)
         {
-            if (Volatile.Read(ref disposed) != 0)
+            card.ThreadId = threadId;
+            if (Volatile.Read(ref disposed) != 0 || !IsCurrentOwner(owner))
             {
                 card.MarkResolved();
                 return;
             }
 
-            if (interactionCards.TryGetValue(card.RequestId, out InteractionCardViewModel? previous))
+            if (interactionCards.TryGetValue(key, out InteractionCardViewModel? previous))
             {
-                previous.MarkResolved();
-                PendingInteractions.Remove(previous);
-            }
+                if (previous.Approval?.IsResolved == true
+                    || previous.Permission?.IsResolved == true
+                    || previous.Elicitation?.IsResolved == true)
+                {
+                    // A local resolve is already in flight (or its delivery is uncertain).
+                    // Replayed request notifications must not install a second answerable card.
+                    card.MarkResolved();
+                    return;
+                }
 
-            interactionCards[card.RequestId] = card;
-            var key = card.Approval?.GroupKey;
-            InteractionCardViewModel? last = key is null ? null
-                : PendingInteractions.LastOrDefault(item => item.Approval?.GroupKey == key);
-            if (last is null)
-            {
-                PendingInteractions.Add(card);
+                card.QuestionOrder = previous.QuestionOrder;
+                previous.MarkResolved();
             }
             else
             {
-                PendingInteractions.Insert(PendingInteractions.IndexOf(last) + 1, card);
+                card.QuestionOrder = ++questionInteractionSequence;
+            }
+
+            interactionCards[key] = card;
+            RefreshInteractionProjection();
+        }
+    }
+
+    private void AddPendingQuestionInteraction(OwnerSnapshot owner, UserInputViewModel userInput)
+    {
+        var key = new QuestionInteractionKey(
+            QuestionOwnerKey.From(owner), owner.ConnectionGeneration, userInput.ThreadId, userInput.RequestId);
+        var card = new InteractionCardViewModel("Question", userInput.RequestId, userInput: userInput);
+        lock (interactionPresentationGate)
+        {
+            if (Volatile.Read(ref disposed) != 0 || !IsCurrentOwner(owner))
+            {
+                card.MarkResolved();
+                return;
+            }
+
+            int previousIndex = -1;
+            if (questionInteractions.TryGetValue(key, out InteractionCardViewModel? previous))
+            {
+                if (previous.UserInput?.IsResolved == true)
+                {
+                    // A Submit/Cancel already owns this request's in-flight response. A duplicate
+                    // notification must not install a second answerable card under the same key.
+                    card.MarkResolved();
+                    return;
+                }
+
+                previousIndex = PendingInteractions.IndexOf(previous);
+                if (previousIndex >= 0)
+                {
+                    PendingInteractions.RemoveAt(previousIndex);
+                }
+                card.QuestionOrder = previous.QuestionOrder;
+                previous.MarkResolved();
+            }
+            else
+            {
+                card.QuestionOrder = ++questionInteractionSequence;
+            }
+
+            questionInteractions[key] = card;
+            if (IsQuestionConversationSelected(
+                QuestionOwnerKey.From(owner), userInput.ThreadId, allowUnassignedServerRequest: !userInput.IsSynthetic))
+            {
+                if (previousIndex >= 0)
+                {
+                    PendingInteractions.Insert(Math.Min(previousIndex, PendingInteractions.Count), card);
+                }
+                else
+                {
+                    PendingInteractions.Add(card);
+                }
+            }
+
+            RefreshInteractionProjection();
+        }
+    }
+
+    private void AssignUnownedServerInteractionsToThread(string threadId)
+    {
+        lock (interactionPresentationGate)
+        {
+            OwnerSnapshot currentOwner = CaptureOwnerSnapshot();
+            QuestionOwnerKey owner = QuestionOwnerKey.From(currentOwner);
+            long generation = currentOwner.ConnectionGeneration;
+            foreach (KeyValuePair<InteractionCardKey, InteractionCardViewModel> pair in interactionCards
+                .Where(pair => pair.Key.Owner == owner
+                    && pair.Key.ConnectionGeneration == generation
+                    && string.IsNullOrWhiteSpace(pair.Key.ThreadId))
+                .ToArray())
+            {
+                var destination = pair.Key with { ThreadId = threadId };
+                if (interactionCards.ContainsKey(destination))
+                {
+                    interactionCards.Remove(pair.Key);
+                    pair.Value.MarkResolved();
+                    continue;
+                }
+
+                interactionCards.Remove(pair.Key);
+                pair.Value.ThreadId = threadId;
+                interactionCards[destination] = pair.Value;
+                adoptedInteractionCards.Add(destination);
+            }
+
+            foreach (KeyValuePair<QuestionInteractionKey, InteractionCardViewModel> pair in questionInteractions
+                .Where(pair => pair.Key.Owner == owner
+                    && pair.Key.ConnectionGeneration == generation
+                    && string.IsNullOrWhiteSpace(pair.Key.ThreadId)
+                    && pair.Value.UserInput?.IsSynthetic != true)
+                .ToArray())
+            {
+                var destination = pair.Key with { ThreadId = threadId };
+                if (questionInteractions.ContainsKey(destination))
+                {
+                    questionInteractions.Remove(pair.Key);
+                    pair.Value.MarkResolved();
+                    continue;
+                }
+
+                questionInteractions.Remove(pair.Key);
+                pair.Value.UserInput!.ThreadId = threadId;
+                questionInteractions[destination] = pair.Value;
+                adoptedQuestionInteractions.Add(destination);
+            }
+        }
+    }
+
+    private void RefreshInteractionProjection()
+    {
+        lock (interactionPresentationGate)
+        {
+            PruneResolvedInteractionTombstones(key => !IsCurrentQuestionOwner(key.Owner)
+                || key.ConnectionGeneration != (Status.Target?.Generation ?? 0));
+
+            foreach (KeyValuePair<InteractionCardKey, InteractionCardViewModel> pair in interactionCards
+                .Where(pair => !IsCurrentQuestionOwner(pair.Key.Owner)
+                    || pair.Key.ConnectionGeneration != (Status.Target?.Generation ?? 0))
+                .ToArray())
+            {
+                interactionCards.Remove(pair.Key);
+                pair.Value.MarkResolved();
+            }
+
+            foreach (KeyValuePair<QuestionInteractionKey, InteractionCardViewModel> pair in questionInteractions
+                .Where(pair => !IsCurrentQuestionOwner(pair.Key.Owner)
+                    || (pair.Value.UserInput?.IsSynthetic != true
+                        && pair.Key.ConnectionGeneration != (Status.Target?.Generation ?? 0)))
+                .ToArray())
+            {
+                questionInteractions.Remove(pair.Key);
+                pair.Value.MarkResolved();
+            }
+
+            adoptedInteractionCards.RemoveWhere(key => !interactionCards.ContainsKey(key));
+            adoptedQuestionInteractions.RemoveWhere(key => !questionInteractions.ContainsKey(key));
+
+            InteractionCardViewModel[] visibleInteractions = interactionCards
+                .Where(pair => IsQuestionConversationSelected(
+                    pair.Key.Owner, pair.Key.ThreadId, allowUnassignedServerRequest: true))
+                .Select(pair => pair.Value)
+                .Concat(questionInteractions
+                    .Where(pair => IsQuestionConversationSelected(
+                        pair.Key.Owner,
+                        pair.Key.ThreadId,
+                        allowUnassignedServerRequest: pair.Value.UserInput?.IsSynthetic != true))
+                    .Select(pair => pair.Value))
+                .OrderBy(card => card.QuestionOrder)
+                .ToArray();
+            var orderedInteractions = new List<InteractionCardViewModel>(visibleInteractions.Length);
+            var projectedApprovalGroups = new HashSet<(string Thread, string Turn, string Item)>();
+            foreach (InteractionCardViewModel card in visibleInteractions)
+            {
+                (string Thread, string Turn, string Item)? groupKey = card.Approval?.GroupKey;
+                if (groupKey is null)
+                {
+                    orderedInteractions.Add(card);
+                }
+                else if (projectedApprovalGroups.Add(groupKey.Value))
+                {
+                    orderedInteractions.AddRange(visibleInteractions
+                        .Where(candidate => candidate.Approval?.GroupKey == groupKey)
+                        .OrderBy(candidate => candidate.QuestionOrder));
+                }
+            }
+
+            if (!PendingInteractions.SequenceEqual(orderedInteractions))
+            {
+                for (int index = 0; index < orderedInteractions.Count; index++)
+                {
+                    InteractionCardViewModel desired = orderedInteractions[index];
+                    if (index < PendingInteractions.Count && ReferenceEquals(PendingInteractions[index], desired))
+                    {
+                        continue;
+                    }
+
+                    int existingIndex = PendingInteractions.IndexOf(desired);
+                    if (existingIndex >= 0)
+                    {
+                        PendingInteractions.Move(existingIndex, index);
+                    }
+                    else
+                    {
+                        PendingInteractions.Insert(index, desired);
+                    }
+                }
+
+                while (PendingInteractions.Count > orderedInteractions.Count)
+                {
+                    PendingInteractions.RemoveAt(PendingInteractions.Count - 1);
+                }
             }
 
             RefreshApprovalGroups();
+        }
+    }
+
+    private bool IsCurrentQuestionOwner(QuestionOwnerKey owner)
+    {
+        ConnectionTargetSnapshot? target = Status.Target;
+        return owner.OwnerGeneration == (target?.OwnerGeneration ?? 0)
+            && string.Equals(owner.StatePartitionFingerprint, target?.StatePartitionFingerprint, StringComparison.Ordinal);
+    }
+
+    // Requests without a source conversation stay in the unassigned view only while no thread is
+    // selected. Local synthetic questions remain attached to the conversation that produced them.
+    private bool IsQuestionConversationSelected(
+        QuestionOwnerKey owner,
+        string threadId,
+        bool allowUnassignedServerRequest = false)
+        => IsCurrentQuestionOwner(owner)
+            && !IsHistoryOnly
+            && ((allowUnassignedServerRequest && selectedThread is null && string.IsNullOrWhiteSpace(threadId))
+                || string.Equals(CurrentInteractionThreadId, threadId, StringComparison.Ordinal));
+
+    private string CurrentInteractionThreadId
+        => selectedThread?.Id
+            ?? Status.ThreadId
+            ?? string.Empty;
+
+    private QuestionInteractionKey MoveQuestionInteractionToThread(
+        QuestionInteractionKey currentKey,
+        UserInputViewModel? expectedUserInput,
+        string threadId)
+    {
+        lock (interactionPresentationGate)
+        {
+            if (!questionInteractions.TryGetValue(currentKey, out InteractionCardViewModel? card)
+                || (expectedUserInput is not null && !ReferenceEquals(card.UserInput, expectedUserInput)))
+            {
+                return currentKey;
+            }
+
+            var newKey = new QuestionInteractionKey(
+                currentKey.Owner, currentKey.ConnectionGeneration, threadId, currentKey.RequestId);
+            if (questionInteractions.TryGetValue(newKey, out InteractionCardViewModel? existing)
+                && !ReferenceEquals(existing, card))
+            {
+                questionInteractions.Remove(newKey);
+                existing.MarkResolved();
+                PendingInteractions.Remove(existing);
+            }
+
+            questionInteractions.Remove(currentKey);
+            questionInteractions[newKey] = card;
+            if (card.UserInput is not null)
+            {
+                card.UserInput.ThreadId = threadId;
+            }
+
+            RefreshInteractionProjection();
+            return newKey;
+        }
+    }
+
+    private bool IsQuestionInteractionCurrent(QuestionInteractionKey key, UserInputViewModel? expectedUserInput)
+    {
+        if (!IsQuestionConversationSelected(
+            key.Owner, key.ThreadId, allowUnassignedServerRequest: expectedUserInput?.IsSynthetic != true))
+        {
+            return false;
+        }
+
+        lock (interactionPresentationGate)
+        {
+            return questionInteractions.TryGetValue(key, out InteractionCardViewModel? card)
+                && (expectedUserInput is null || ReferenceEquals(card.UserInput, expectedUserInput));
+        }
+    }
+
+    private void RestoreQuestionInteraction(QuestionInteractionKey key, UserInputViewModel? expectedUserInput)
+    {
+        lock (interactionPresentationGate)
+        {
+            if (!TryFindQuestionInteraction(expectedUserInput, key, out QuestionInteractionKey currentKey, out InteractionCardViewModel card))
+            {
+                return;
+            }
+
+            card.UserInput?.RestorePendingAfterRejectedResolve();
+            if (IsQuestionConversationSelected(
+                currentKey.Owner,
+                currentKey.ThreadId,
+                allowUnassignedServerRequest: card.UserInput?.IsSynthetic != true)
+                && !PendingInteractions.Contains(card))
+            {
+                PendingInteractions.Add(card);
+            }
+
+            RefreshApprovalGroups();
+        }
+    }
+
+    private void RemoveQuestionInteraction(QuestionInteractionKey key, UserInputViewModel? expectedUserInput)
+    {
+        lock (interactionPresentationGate)
+        {
+            if (!TryFindQuestionInteraction(expectedUserInput, key, out QuestionInteractionKey currentKey, out InteractionCardViewModel card))
+            {
+                return;
+            }
+
+            if (card.UserInput?.IsSynthetic != true)
+            {
+                RecordResolvedInteractionTombstone(
+                    new InteractionCardKey(
+                        currentKey.Owner,
+                        currentKey.ConnectionGeneration,
+                        currentKey.ThreadId,
+                        "Question",
+                        currentKey.RequestId));
+            }
+
+            questionInteractions.Remove(currentKey);
+            adoptedQuestionInteractions.Remove(currentKey);
+            card.MarkResolved();
+            PendingInteractions.Remove(card);
+            RefreshApprovalGroups();
+        }
+    }
+
+    private bool TryFindQuestionInteraction(
+        UserInputViewModel? expectedUserInput,
+        QuestionInteractionKey fallbackKey,
+        out QuestionInteractionKey currentKey,
+        out InteractionCardViewModel card)
+    {
+        lock (interactionPresentationGate)
+        {
+            if (expectedUserInput is null)
+            {
+                currentKey = fallbackKey;
+                if (questionInteractions.TryGetValue(currentKey, out InteractionCardViewModel? current))
+                {
+                    card = current;
+                    return true;
+                }
+
+                card = null!;
+                return false;
+            }
+
+            KeyValuePair<QuestionInteractionKey, InteractionCardViewModel>[] matches = questionInteractions
+                .Where(pair => ReferenceEquals(pair.Value.UserInput, expectedUserInput))
+                .Take(2)
+                .ToArray();
+            if (matches.Length == 1)
+            {
+                currentKey = matches[0].Key;
+                card = matches[0].Value;
+                return true;
+            }
+
+            currentKey = fallbackKey;
+            card = null!;
+            return false;
         }
     }
 
@@ -10398,20 +11229,146 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void RemovePendingInteraction(string requestId, string kind)
+    private bool IsPendingInteractionCurrent(InteractionCardKey key, InteractionCardViewModel expected)
     {
         lock (interactionPresentationGate)
         {
-            if (!interactionCards.TryGetValue(requestId, out InteractionCardViewModel? card)
-                || !string.Equals(card.Kind, kind, StringComparison.Ordinal))
+            KeyValuePair<InteractionCardKey, InteractionCardViewModel>[] matches = interactionCards
+                .Where(pair => ReferenceEquals(pair.Value, expected))
+                .Take(2)
+                .ToArray();
+            return matches.Length == 1
+                && IsCurrentQuestionOwner(matches[0].Key.Owner)
+                && matches[0].Key.ConnectionGeneration == (Status.Target?.Generation ?? 0)
+                && IsQuestionConversationSelected(
+                    matches[0].Key.Owner, matches[0].Key.ThreadId, allowUnassignedServerRequest: true);
+        }
+    }
+
+    private bool RemovePendingInteraction(InteractionCardKey key, InteractionCardViewModel expected)
+    {
+        lock (interactionPresentationGate)
+        {
+            KeyValuePair<InteractionCardKey, InteractionCardViewModel>[] matches = interactionCards
+                .Where(pair => ReferenceEquals(pair.Value, expected))
+                .Take(2)
+                .ToArray();
+            if (matches.Length != 1)
             {
-                return;
+                return false;
             }
 
-            card.MarkResolved();
-            interactionCards.Remove(requestId);
-            PendingInteractions.Remove(card);
-            RefreshApprovalGroups();
+            InteractionCardKey currentKey = matches[0].Key;
+            RecordResolvedInteractionTombstone(currentKey);
+            interactionCards.Remove(currentKey);
+            adoptedInteractionCards.Remove(currentKey);
+            matches[0].Value.MarkResolved();
+            RefreshInteractionProjection();
+            return true;
+        }
+    }
+
+    private void RestorePendingInteraction(InteractionCardKey key, InteractionCardViewModel expected)
+    {
+        lock (interactionPresentationGate)
+        {
+            KeyValuePair<InteractionCardKey, InteractionCardViewModel>[] matches = interactionCards
+                .Where(pair => ReferenceEquals(pair.Value, expected))
+                .Take(2)
+                .ToArray();
+            if (matches.Length == 1)
+            {
+                matches[0].Value.Approval?.RestorePendingAfterRejectedResolve();
+                matches[0].Value.Permission?.RestorePendingAfterRejectedResolve();
+                matches[0].Value.Elicitation?.RestorePendingAfterRejectedResolve();
+            }
+        }
+    }
+
+    private static bool IsDefinitelyRejectedInteractionResponse(Exception exception)
+        => exception is WorkerRpcUnavailableException
+            || exception is StreamJsonRpc.RemoteInvocationException
+            {
+                ErrorCode: WorkerErrorCodes.ConnectionOperationRejected or WorkerErrorCodes.PreDispatchRejected,
+            };
+
+    // Resolved notifications include the originating thread when available. Older or threadless
+    // notifications are applied only when the id maps to one pending card in this owner/connection.
+    private bool RemovePendingInteraction(OwnerSnapshot owner, string requestId, string kind, string? threadId = null)
+    {
+        lock (interactionPresentationGate)
+        {
+            bool usedUnassignedFallback = false;
+            IEnumerable<KeyValuePair<InteractionCardKey, InteractionCardViewModel>> candidates = interactionCards
+                .Where(pair => pair.Key.Owner == QuestionOwnerKey.From(owner)
+                    && pair.Key.ConnectionGeneration == owner.ConnectionGeneration
+                    && string.Equals(pair.Key.RequestId, requestId, StringComparison.Ordinal)
+                    && string.Equals(pair.Key.Kind, kind, StringComparison.Ordinal));
+            if (!string.IsNullOrWhiteSpace(threadId))
+            {
+                KeyValuePair<InteractionCardKey, InteractionCardViewModel>[] exactMatches = candidates
+                    .Where(pair => string.Equals(pair.Key.ThreadId, threadId, StringComparison.Ordinal))
+                    .ToArray();
+                candidates = exactMatches.Length > 0
+                    ? exactMatches
+                    : candidates.Where(pair => string.IsNullOrWhiteSpace(pair.Key.ThreadId)
+                        || adoptedInteractionCards.Contains(pair.Key));
+                usedUnassignedFallback = exactMatches.Length == 0;
+            }
+
+            KeyValuePair<InteractionCardKey, InteractionCardViewModel>[] matches = candidates.ToArray();
+            bool hasResolvedMatch = HasResolvedInteractionTombstone(
+                QuestionOwnerKey.From(owner), owner.ConnectionGeneration, requestId, kind, threadId, usedUnassignedFallback);
+            return matches.Length == 1
+                && !hasResolvedMatch
+                && RemovePendingInteraction(matches[0].Key, matches[0].Value);
+        }
+    }
+
+    private bool HasResolvedInteractionTombstone(
+        QuestionOwnerKey owner,
+        long connectionGeneration,
+        string requestId,
+        string kind,
+        string? threadId,
+        bool usedUnassignedFallback)
+        => resolvedInteractionTombstones.Any(key =>
+            key.Owner == owner
+            && key.ConnectionGeneration == connectionGeneration
+            && string.Equals(key.RequestId, requestId, StringComparison.Ordinal)
+            && string.Equals(key.Kind, kind, StringComparison.Ordinal)
+            && (string.IsNullOrWhiteSpace(threadId)
+                || string.IsNullOrWhiteSpace(key.ThreadId)
+                || usedUnassignedFallback
+                || string.Equals(key.ThreadId, threadId, StringComparison.Ordinal)));
+
+    private void RecordResolvedInteractionTombstone(InteractionCardKey key)
+    {
+        // Worker interaction ids are generated once per pending request. A resolved id stays
+        // fenced so delayed notifications cannot act on a later card that reuses the id.
+        if (resolvedInteractionTombstones.Add(key))
+        {
+            resolvedInteractionTombstoneOrder.Enqueue(key);
+        }
+
+        while (resolvedInteractionTombstoneOrder.Count > MaxResolvedInteractionTombstones)
+        {
+            resolvedInteractionTombstones.Remove(resolvedInteractionTombstoneOrder.Dequeue());
+        }
+    }
+
+    private void PruneResolvedInteractionTombstones(Predicate<InteractionCardKey> shouldRemove)
+    {
+        if (resolvedInteractionTombstones.RemoveWhere(shouldRemove) > 0)
+        {
+            InteractionCardKey[] retained = resolvedInteractionTombstoneOrder
+                .Where(resolvedInteractionTombstones.Contains)
+                .ToArray();
+            resolvedInteractionTombstoneOrder.Clear();
+            foreach (InteractionCardKey key in retained)
+            {
+                resolvedInteractionTombstoneOrder.Enqueue(key);
+            }
         }
     }
 
@@ -10425,22 +11382,86 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(UserInputQueueText));
     }
 
-    private async Task ResolveApprovalAsync(string requestId, ApprovalDecision decision, string? choiceId, OwnerSnapshot owner)
+    private Task ResolveApprovalAsync(string requestId, ApprovalDecision decision, string? choiceId, OwnerSnapshot owner)
     {
-        if (!IsCurrentOwner(owner))
+        KeyValuePair<InteractionCardKey, InteractionCardViewModel>[] matches;
+        lock (interactionPresentationGate)
         {
+            matches = interactionCards
+                .Where(pair => pair.Key.Owner == QuestionOwnerKey.From(owner)
+                    && pair.Key.ConnectionGeneration == owner.ConnectionGeneration
+                    && string.Equals(pair.Key.RequestId, requestId, StringComparison.Ordinal)
+                    && string.Equals(pair.Key.Kind, "Approval", StringComparison.Ordinal)
+                    && IsQuestionConversationSelected(
+                        pair.Key.Owner, pair.Key.ThreadId, allowUnassignedServerRequest: true))
+                .ToArray();
+        }
+
+        return matches.Length == 1
+            ? ResolveApprovalCardAsync(requestId, decision, choiceId, owner, matches[0].Key, matches[0].Value)
+            : Task.CompletedTask;
+    }
+
+    private async Task ResolveApprovalCardAsync(
+        string requestId,
+        ApprovalDecision decision,
+        string? choiceId,
+        OwnerSnapshot owner,
+        InteractionCardKey key,
+        InteractionCardViewModel card)
+    {
+        bool canResolve = false;
+        long selectedThreadAtStart = 0;
+        string interactionThreadIdAtStart = string.Empty;
+        await OnUiAsync(() =>
+        {
+            KeyValuePair<InteractionCardKey, InteractionCardViewModel>[] currentMatches;
+            lock (interactionPresentationGate)
+            {
+                currentMatches = interactionCards
+                    .Where(pair => ReferenceEquals(pair.Value, card))
+                    .Take(2)
+                    .ToArray();
+            }
+            if (currentMatches.Length == 1)
+            {
+                key = currentMatches[0].Key;
+            }
+
+            canResolve = IsPendingInteractionCurrent(key, card);
+            if (canResolve)
+            {
+                selectedThreadAtStart = Interlocked.Read(ref selectedThreadGeneration);
+                interactionThreadIdAtStart = CurrentInteractionThreadId;
+            }
+        }).ConfigureAwait(false);
+        if (!canResolve || !IsCurrentOwner(owner))
+        {
+            await OnUiAsync(() => RestorePendingInteraction(key, card)).ConfigureAwait(false);
             return;
         }
 
         _ = outputChannel?.WriteLineAsync($"[AUDIT] Approval resolved: {requestId} → {decision}");
-        // The DisplayText lookup must happen before the RPC call: a concurrent approvalResolved
-        // echo from the worker can remove the card from the queue while the RPC is in flight.
-        string summary = BuildDecisionSummary(requestId, decision);
+        string summary = BuildDecisionSummary(card.Approval, decision);
+        bool definitelyRejected = false;
         bool delivered = await RunTrackedMutationAsync("Approval response", owner, () => bridge.ResolveApprovalAsync(
             StampOwner(new ResolveApprovalRequest { RequestId = requestId, Decision = decision, ChoiceId = choiceId }, owner),
-            lifetime.Token)).ConfigureAwait(false);
+            lifetime.Token),
+            IsDefinitelyRejectedInteractionResponse,
+            certainty => definitelyRejected = certainty).ConfigureAwait(false);
         if (!delivered)
         {
+            await OnUiAsync(() =>
+            {
+                if (definitelyRejected)
+                {
+                    RestorePendingInteraction(key, card);
+                }
+                else
+                {
+                    card.Approval?.Dispose();
+                }
+            }).ConfigureAwait(false);
             return;
         }
         // Copilot Chat parity: the card disappears (via the worker's approvalResolved echo) and the
@@ -10449,7 +11470,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         // misleading "Accepted" line for a decision the worker never received.
         await OnUiAsync(() =>
         {
-            if (IsCurrentOwner(owner))
+            string resultThreadId = card.ThreadId;
+            RemovePendingInteraction(key, card);
+            if (IsCurrentOwner(owner)
+                && (string.IsNullOrWhiteSpace(resultThreadId)
+                    ? selectedThreadAtStart == Interlocked.Read(ref selectedThreadGeneration)
+                        && string.IsNullOrWhiteSpace(interactionThreadIdAtStart)
+                        && IsQuestionConversationSelected(key.Owner, resultThreadId, allowUnassignedServerRequest: true)
+                    : IsQuestionConversationSelected(key.Owner, resultThreadId)))
             {
                 AppendDecisionResultItem(summary);
             }
@@ -10462,7 +11490,15 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     // Internal: exercised directly by the UI test assembly (InternalsVisibleTo).
     internal string BuildDecisionSummary(string requestId, ApprovalDecision decision)
     {
-        ApprovalViewModel? approval = PendingInteractions.FirstOrDefault(card => card.RequestId == requestId)?.Approval;
+        ApprovalViewModel? approval = PendingInteractions
+            .FirstOrDefault(card => string.Equals(card.RequestId, requestId, StringComparison.Ordinal)
+                && card.Approval is not null)
+            ?.Approval;
+        return BuildDecisionSummary(approval, decision);
+    }
+
+    private static string BuildDecisionSummary(ApprovalViewModel? approval, ApprovalDecision decision)
+    {
         return approval is null
             ? DescribeDecision(decision)
             : string.Concat(DescribeDecision(decision), " — ", approval.DisplayText);
@@ -10493,11 +11529,21 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
 
             OwnerSnapshot owner = NotificationOwner(notification);
-            var userInput = new UserInputViewModel(
+            string? threadId = ResolveQuestionThreadId(
+                notification.Value.ThreadId, owner, notification.Value.RequestId, "Question");
+            if (threadId is null)
+            {
+                return;
+            }
+
+            UserInputViewModel? userInput = null;
+            userInput = new UserInputViewModel(
                 notification.Value,
-                (requestId, answers, action) => ResolveUserInputAsync(requestId, answers, action, owner),
-                markdown);
-            AddPendingInteraction(new InteractionCardViewModel("Question", notification.Value.RequestId, userInput: userInput));
+                (requestId, answers, action) => ResolveUserInputAsync(requestId, answers, action, owner, threadId, userInput),
+                markdown,
+                threadId,
+                owner.ConnectionGeneration);
+            AddPendingQuestionInteraction(owner, userInput);
         });
 
     private Task OnPermissionRequestedAsync(WorkerNotification<PermissionRequest> notification)
@@ -10509,11 +11555,23 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
 
             OwnerSnapshot owner = NotificationOwner(notification);
+            string? threadId = ResolveQuestionThreadId(
+                notification.Value.ThreadId, owner, notification.Value.RequestId, "Permission");
+            if (threadId is null)
+            {
+                return;
+            }
+
+            var key = new InteractionCardKey(
+                QuestionOwnerKey.From(owner), owner.ConnectionGeneration, threadId, "Permission", notification.Value.RequestId);
+            InteractionCardViewModel? card = null;
             var permission = new PermissionSelectionViewModel(
                 notification.Value,
-                (requestId, selectedPermissionIds, scope) => ResolvePermissionSelectionAsync(requestId, selectedPermissionIds, scope, owner),
+                (requestId, selectedPermissionIds, scope) => ResolvePermissionSelectionAsync(
+                    requestId, selectedPermissionIds, scope, owner, key, card!),
                 markdown);
-            AddPendingInteraction(new InteractionCardViewModel("Permission", notification.Value.RequestId, permission: permission));
+            card = new InteractionCardViewModel("Permission", notification.Value.RequestId, permission: permission);
+            AddPendingInteraction(owner, threadId, card);
         });
 
     private Task OnPermissionResolvedAsync(WorkerNotification<string> notification)
@@ -10521,7 +11579,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (IsNotificationCurrent(notification))
             {
-                RemovePendingInteraction(notification.Value, "Permission");
+                RemovePendingInteraction(NotificationOwner(notification), notification.Value, "Permission", notification.ThreadId);
             }
         });
 
@@ -10534,12 +11592,24 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
 
             OwnerSnapshot owner = NotificationOwner(notification);
+            string? threadId = ResolveQuestionThreadId(
+                notification.Value.ThreadId, owner, notification.Value.RequestId, "MCP input");
+            if (threadId is null)
+            {
+                return;
+            }
+
+            var key = new InteractionCardKey(
+                QuestionOwnerKey.From(owner), owner.ConnectionGeneration, threadId, "MCP input", notification.Value.RequestId);
+            InteractionCardViewModel? card = null;
             var elicitation = new McpElicitationViewModel(
                 notification.Value,
-                (requestId, action, values) => ResolveMcpElicitationAsync(requestId, action, values, owner),
+                (requestId, action, values) => ResolveMcpElicitationAsync(
+                    requestId, action, values, owner, key, card!),
                 markdown);
             elicitation.ConfigureOpenAuthorization(actionId => OpenAuthorizationUrlAsync(actionId, owner));
-            AddPendingInteraction(new InteractionCardViewModel("MCP input", notification.Value.RequestId, elicitation: elicitation));
+            card = new InteractionCardViewModel("MCP input", notification.Value.RequestId, elicitation: elicitation);
+            AddPendingInteraction(owner, threadId, card);
         });
 
     private Task OnMcpElicitationResolvedAsync(WorkerNotification<string> notification)
@@ -10547,7 +11617,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (IsNotificationCurrent(notification))
             {
-                RemovePendingInteraction(notification.Value, "MCP input");
+                RemovePendingInteraction(NotificationOwner(notification), notification.Value, "MCP input", notification.ThreadId);
             }
         });
 
@@ -10568,11 +11638,32 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 _ => "MCP input unavailable",
             };
             string noticeId = Guid.NewGuid().ToString("N");
-            AddPendingInteraction(new InteractionCardViewModel(
+            string? threadId = ResolveQuestionThreadId(
+                notice.ThreadId, NotificationOwner(notification), noticeId, title);
+            if (threadId is null)
+            {
+                return;
+            }
+
+            var key = new InteractionCardKey(
+                QuestionOwnerKey.From(NotificationOwner(notification)),
+                notification.ConnectionGeneration,
+                threadId,
+                title,
+                noticeId);
+            InteractionCardViewModel? card = null;
+            card = new InteractionCardViewModel(
                 title,
                 noticeId,
                 message: reason,
-                dismiss: () => OnUiAsync(() => RemovePendingInteraction(noticeId, title))));
+                dismiss: () => OnUiAsync(() =>
+                {
+                    if (IsPendingInteractionCurrent(key, card!))
+                    {
+                        RemovePendingInteraction(key, card!);
+                    }
+                }));
+            AddPendingInteraction(NotificationOwner(notification), threadId, card);
         });
 
     private Task OnInteractionAuthStatusChangedAsync(WorkerNotification<InteractionAuthStatus> notification)
@@ -11244,42 +12335,76 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string requestId,
         IReadOnlyList<string> selectedPermissionIds,
         PermissionScope scope,
-        OwnerSnapshot owner)
+        OwnerSnapshot owner,
+        InteractionCardKey key,
+        InteractionCardViewModel card)
     {
-        if (!IsCurrentOwner(owner))
+        bool canResolve = false;
+        await OnUiAsync(() => canResolve = IsCurrentOwner(owner) && IsPendingInteractionCurrent(key, card))
+            .ConfigureAwait(false);
+        if (!canResolve)
         {
+            await OnUiAsync(() => RestorePendingInteraction(key, card)).ConfigureAwait(false);
             return;
         }
 
-        await RunTrackedMutationAsync("Permission response", owner, () => bridge.ResolvePermissionSelectionAsync(
+        bool definitelyRejected = false;
+        bool delivered = await RunTrackedMutationAsync("Permission response", owner, () => bridge.ResolvePermissionSelectionAsync(
             StampOwner(new ResolvePermissionSelectionRequest
             {
                 RequestId = requestId,
                 SelectedPermissionIds = selectedPermissionIds,
                 Scope = scope,
             }, owner),
-            lifetime.Token)).ConfigureAwait(false);
+            lifetime.Token),
+            IsDefinitelyRejectedInteractionResponse,
+            certainty => definitelyRejected = certainty).ConfigureAwait(false);
+        if (delivered)
+        {
+            await OnUiAsync(() => RemovePendingInteraction(key, card)).ConfigureAwait(false);
+        }
+        else if (definitelyRejected)
+        {
+            await OnUiAsync(() => RestorePendingInteraction(key, card)).ConfigureAwait(false);
+        }
     }
 
     private async Task ResolveMcpElicitationAsync(
         string requestId,
         McpElicitationAction action,
         IReadOnlyList<McpElicitationValue> values,
-        OwnerSnapshot owner)
+        OwnerSnapshot owner,
+        InteractionCardKey key,
+        InteractionCardViewModel card)
     {
-        if (!IsCurrentOwner(owner))
+        bool canResolve = false;
+        await OnUiAsync(() => canResolve = IsCurrentOwner(owner) && IsPendingInteractionCurrent(key, card))
+            .ConfigureAwait(false);
+        if (!canResolve)
         {
+            await OnUiAsync(() => RestorePendingInteraction(key, card)).ConfigureAwait(false);
             return;
         }
 
-        await RunTrackedMutationAsync("MCP input response", owner, () => bridge.ResolveMcpElicitationAsync(
+        bool definitelyRejected = false;
+        bool delivered = await RunTrackedMutationAsync("MCP input response", owner, () => bridge.ResolveMcpElicitationAsync(
             StampOwner(new ResolveMcpElicitationRequest
             {
                 RequestId = requestId,
                 Action = action,
                 Values = values,
             }, owner),
-            lifetime.Token)).ConfigureAwait(false);
+            lifetime.Token),
+            IsDefinitelyRejectedInteractionResponse,
+            certainty => definitelyRejected = certainty).ConfigureAwait(false);
+        if (delivered)
+        {
+            await OnUiAsync(() => RemovePendingInteraction(key, card)).ConfigureAwait(false);
+        }
+        else if (definitelyRejected)
+        {
+            await OnUiAsync(() => RestorePendingInteraction(key, card)).ConfigureAwait(false);
+        }
     }
 
     private async Task OpenAuthorizationUrlAsync(string actionId, OwnerSnapshot owner)
@@ -11294,25 +12419,198 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             lifetime.Token)).ConfigureAwait(false);
     }
 
-    private void EnqueueUserInput(UserInputViewModel userInput)
-    {
-        AddPendingInteraction(new InteractionCardViewModel("Question", userInput.RequestId, userInput: userInput));
-    }
+    private void EnqueueUserInput(OwnerSnapshot owner, UserInputViewModel userInput)
+        => AddPendingQuestionInteraction(owner, userInput);
 
     private Task OnUserInputResolvedAsync(WorkerNotification<string> notification)
         => OnUiAsync(() =>
         {
             if (IsNotificationCurrent(notification))
             {
-                RemoveUserInput(notification.Value);
+                RemoveServerUserInput(notification.Value, NotificationOwner(notification), notification.ThreadId);
             }
         });
 
-    // Idempotent: the worker emits userInputResolved twice (from ResolveUserInputAsync and from the
-    // request handler after it returns), so a repeat call for an already-removed id is a no-op.
-    private void RemoveUserInput(string requestId)
+    // A resolved notification identifies a server request by owner, request id, and (when
+    // available) its source conversation. A threadless legacy notification must be unambiguous.
+    private void RemoveServerUserInput(string requestId, OwnerSnapshot owner, string? threadId = null)
     {
-        RemovePendingInteraction(requestId, "Question");
+        lock (interactionPresentationGate)
+        {
+            bool usedUnassignedFallback = false;
+            IEnumerable<KeyValuePair<QuestionInteractionKey, InteractionCardViewModel>> candidates = questionInteractions
+                .Where(pair => pair.Key.Owner == QuestionOwnerKey.From(owner)
+                    && pair.Key.ConnectionGeneration == owner.ConnectionGeneration
+                    && string.Equals(pair.Key.RequestId, requestId, StringComparison.Ordinal)
+                    && pair.Value.UserInput?.IsSynthetic != true);
+            if (!string.IsNullOrWhiteSpace(threadId))
+            {
+                KeyValuePair<QuestionInteractionKey, InteractionCardViewModel>[] exactMatches = candidates
+                    .Where(pair => string.Equals(pair.Key.ThreadId, threadId, StringComparison.Ordinal))
+                    .ToArray();
+                candidates = exactMatches.Length > 0
+                    ? exactMatches
+                    : candidates.Where(pair => string.IsNullOrWhiteSpace(pair.Key.ThreadId)
+                        || adoptedQuestionInteractions.Contains(pair.Key));
+                usedUnassignedFallback = exactMatches.Length == 0;
+            }
+
+            KeyValuePair<QuestionInteractionKey, InteractionCardViewModel>[] matches = candidates.ToArray();
+            bool hasResolvedMatch = HasResolvedInteractionTombstone(
+                QuestionOwnerKey.From(owner), owner.ConnectionGeneration, requestId, "Question", threadId, usedUnassignedFallback);
+            if (matches.Length == 1 && !hasResolvedMatch)
+            {
+                RecordResolvedInteractionTombstone(
+                    new InteractionCardKey(
+                        matches[0].Key.Owner,
+                        matches[0].Key.ConnectionGeneration,
+                        matches[0].Key.ThreadId,
+                        "Question",
+                        matches[0].Key.RequestId));
+                questionInteractions.Remove(matches[0].Key);
+                adoptedQuestionInteractions.Remove(matches[0].Key);
+                matches[0].Value.MarkResolved();
+            }
+
+            RefreshInteractionProjection();
+        }
+    }
+
+    // User edits and message-display decisions can supersede a synthetic card even when its
+    // conversation is hidden, so removal searches the conversation-owned store rather than the
+    // currently visible projection.
+    private void RemoveUserInput(UserInputViewModel expectedUserInput)
+    {
+        lock (interactionPresentationGate)
+        {
+            foreach (KeyValuePair<QuestionInteractionKey, InteractionCardViewModel> pair in questionInteractions
+                .Where(pair => ReferenceEquals(pair.Value.UserInput, expectedUserInput))
+                .ToArray())
+            {
+                questionInteractions.Remove(pair.Key);
+                pair.Value.MarkResolved();
+            }
+
+            RefreshInteractionProjection();
+        }
+    }
+
+    private void RemoveSyntheticUserInputForAgentMessage(OwnerSnapshot owner, string? threadId, string? turnId, string? itemId)
+    {
+        lock (interactionPresentationGate)
+        {
+            foreach (KeyValuePair<QuestionInteractionKey, InteractionCardViewModel> pair in questionInteractions
+                .Where(pair => pair.Key.Owner == QuestionOwnerKey.From(owner)
+                    && (string.IsNullOrWhiteSpace(threadId)
+                        || string.Equals(pair.Key.ThreadId, threadId, StringComparison.Ordinal))
+                    && pair.Value.UserInput is
+                    {
+                        IsSynthetic: true,
+                        SourceAgentMessageThreadId: var sourceThreadId,
+                        SourceAgentMessageTurnId: var sourceTurnId,
+                        SourceAgentMessageItemId: var sourceItemId,
+                    }
+                    && (string.IsNullOrWhiteSpace(threadId)
+                        || string.Equals(sourceThreadId, threadId, StringComparison.Ordinal))
+                    && (string.IsNullOrWhiteSpace(turnId)
+                        || string.Equals(sourceTurnId, turnId, StringComparison.Ordinal))
+                    && (string.IsNullOrWhiteSpace(itemId)
+                        || string.Equals(sourceItemId, itemId, StringComparison.Ordinal)))
+                .ToArray())
+            {
+                questionInteractions.Remove(pair.Key);
+                pair.Value.MarkResolved();
+                PendingInteractions.Remove(pair.Value);
+            }
+
+            RefreshApprovalGroups();
+        }
+    }
+
+    private void RemoveSyntheticUserInputsForOwner(OwnerSnapshot owner)
+    {
+        lock (interactionPresentationGate)
+        {
+            foreach (KeyValuePair<QuestionInteractionKey, InteractionCardViewModel> pair in questionInteractions
+                .Where(pair => pair.Key.Owner == QuestionOwnerKey.From(owner) && pair.Value.UserInput?.IsSynthetic == true)
+                .ToArray())
+            {
+                questionInteractions.Remove(pair.Key);
+                pair.Value.MarkResolved();
+                PendingInteractions.Remove(pair.Value);
+            }
+
+            RefreshApprovalGroups();
+        }
+    }
+
+    private string? ResolveQuestionThreadId(
+        string? requestedThreadId,
+        OwnerSnapshot owner,
+        string requestId,
+        string kind)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedThreadId))
+        {
+            return requestedThreadId;
+        }
+
+        // A repeated threadless notification for a known request must keep the original card's
+        // conversation. Otherwise, browsing another conversation could create a second card for
+        // the same pending request and leave it impossible to resolve from a threadless echo.
+        string[] knownThreadIds;
+        lock (interactionPresentationGate)
+        {
+            IEnumerable<string> knownQuestionThreadIds = kind == "Question"
+                ? questionInteractions
+                    .Where(pair => pair.Key.Owner == QuestionOwnerKey.From(owner)
+                        && pair.Key.ConnectionGeneration == owner.ConnectionGeneration
+                        && string.Equals(pair.Key.RequestId, requestId, StringComparison.Ordinal)
+                        && pair.Value.UserInput?.IsSynthetic != true)
+                    .Select(pair => pair.Key.ThreadId)
+                : Enumerable.Empty<string>();
+            knownThreadIds = interactionCards.Keys
+                .Where(key => key.Owner == QuestionOwnerKey.From(owner)
+                    && key.ConnectionGeneration == owner.ConnectionGeneration
+                    && string.Equals(key.Kind, kind, StringComparison.Ordinal)
+                    && string.Equals(key.RequestId, requestId, StringComparison.Ordinal))
+                .Select(key => key.ThreadId)
+                .Concat(knownQuestionThreadIds)
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+        }
+
+        if (knownThreadIds.Length == 1)
+        {
+            return knownThreadIds[0];
+        }
+
+        // A threadless event during an active turn belongs to that turn when it can disambiguate
+        // multiple same-id cards. If it cannot, ignore the ambiguous duplicate request.
+        bool activeTurnIsKnown = !string.IsNullOrWhiteSpace(Status.TurnId)
+            || pendingLocalTurnStarts.Entries.Any(entry => entry.Value.Owner == owner
+                && string.Equals(entry.Value.ThreadId, Status.ThreadId, StringComparison.Ordinal));
+        if ((Status.State is WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+            && activeTurnIsKnown
+            && !string.IsNullOrWhiteSpace(Status.ThreadId))
+        {
+            if (knownThreadIds.Length == 0 || knownThreadIds.Contains(Status.ThreadId!, StringComparer.Ordinal))
+            {
+                return Status.ThreadId!;
+            }
+        }
+
+        if (knownThreadIds.Length > 1)
+        {
+            return selectedThread is not null
+                && knownThreadIds.Contains(selectedThread.Id, StringComparer.Ordinal)
+                    ? selectedThread.Id
+                    : null;
+        }
+
+        // A threadless request outside an active turn belongs to the conversation the user is
+        // currently working in. Ready status can retain an older thread id, so do not use it here.
+        return selectedThread?.Id ?? string.Empty;
     }
 
     // Structured answers may contain user-entered text, so the transcript records only that a
@@ -11321,36 +12619,100 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string requestId,
         IReadOnlyDictionary<string, UserInputAnswer> answers,
         UserInputAction action,
-        OwnerSnapshot owner)
+        OwnerSnapshot owner,
+        string threadId,
+        UserInputViewModel? expectedUserInput)
     {
-        if (!IsCurrentOwner(owner))
+        var key = new QuestionInteractionKey(
+            QuestionOwnerKey.From(owner), owner.ConnectionGeneration, threadId, requestId);
+        OwnerSnapshot? responseOwner = null;
+        bool canResolve = false;
+        await OnUiAsync(() =>
+        {
+            if (expectedUserInput is not null)
+            {
+                lock (interactionPresentationGate)
+                {
+                    QuestionInteractionKey[] currentKeys = questionInteractions
+                        .Where(pair => ReferenceEquals(pair.Value.UserInput, expectedUserInput))
+                        .Select(pair => pair.Key)
+                        .Take(2)
+                        .ToArray();
+                    if (currentKeys.Length == 1)
+                    {
+                        key = currentKeys[0];
+                    }
+                }
+            }
+
+            canResolve = IsQuestionInteractionCurrent(key, expectedUserInput);
+            if (canResolve)
+            {
+                responseOwner = CaptureOwnerSnapshot();
+            }
+            else
+            {
+                RestoreQuestionInteraction(key, expectedUserInput);
+            }
+        }).ConfigureAwait(false);
+        if (!canResolve || responseOwner is not { } currentOwner)
         {
             return;
         }
 
-        bool delivered = await RunTrackedMutationAsync("Choice response", owner, () => bridge.ResolveUserInputAsync(
-            StampOwner(new ResolveUserInputRequest
-            {
-                RequestId = requestId,
-                Action = action,
-                Answers = answers.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal),
-            }, owner),
-            lifetime.Token)).ConfigureAwait(false);
+        bool definitelyRejected = false;
+        bool dispatchInvoked = false;
+        bool delivered = await RunTrackedMutationAsync("Choice response", currentOwner, () =>
+        {
+            Task response = bridge.ResolveUserInputAsync(
+                StampOwner(new ResolveUserInputRequest
+                {
+                    RequestId = requestId,
+                    Action = action,
+                    Answers = answers.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal),
+                }, currentOwner),
+                lifetime.Token);
+            dispatchInvoked = true;
+            return response;
+        },
+            isDefiniteFailure: IsDefinitelyRejectedInteractionResponse,
+            reportFailureCertainty: definite => definitelyRejected = definite).ConfigureAwait(false);
         if (!delivered)
         {
+            await OnUiAsync(() =>
+            {
+                if (definitelyRejected || !dispatchInvoked)
+                {
+                    RestoreQuestionInteraction(key, expectedUserInput);
+                }
+                else
+                {
+                    RemoveQuestionInteraction(key, expectedUserInput);
+                }
+            }).ConfigureAwait(false);
             return;
         }
-        // Appended only after the RPC succeeds, so a failed resolve doesn't leave a result line
-        // for a selection the worker never received.
+
+        // The request id is routed by the app-server to its original conversation. Avoid appending
+        // a result line to a different conversation if the user navigated while the RPC completed.
         await OnUiAsync(() =>
         {
-            if (IsCurrentOwner(owner))
+            string resultThreadId = expectedUserInput?.ThreadId ?? key.ThreadId;
+            if (TryFindQuestionInteraction(
+                expectedUserInput, key, out QuestionInteractionKey currentKey, out _))
+            {
+                key = currentKey;
+                resultThreadId = currentKey.ThreadId;
+            }
+
+            RemoveQuestionInteraction(key, expectedUserInput);
+            if (IsCurrentQuestionOwner(key.Owner)
+                && string.Equals(CurrentInteractionThreadId, resultThreadId, StringComparison.Ordinal))
             {
                 AppendUserInputResultItem(answers);
             }
         }).ConfigureAwait(false);
     }
-
     // Internal: exercised directly by the UI test assembly (InternalsVisibleTo).
     internal void AppendUserInputResultItem(IReadOnlyDictionary<string, UserInputAnswer> answers)
     {
@@ -11369,27 +12731,63 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string requestId,
         IReadOnlyDictionary<string, UserInputAnswer> answers,
         UserInputAction action,
-        OwnerSnapshot owner)
+        OwnerSnapshot owner,
+        UserInputViewModel? expectedUserInput)
     {
-        if (!IsCurrentOwner(owner))
+        string threadId = expectedUserInput?.ThreadId ?? request.ThreadId;
+        var key = new QuestionInteractionKey(
+            QuestionOwnerKey.From(owner), owner.ConnectionGeneration, threadId, requestId);
+        OwnerSnapshot? sendOwner = null;
+        long selectionGeneration = 0;
+        bool canResolve = false;
+        await OnUiAsync(() =>
+        {
+            canResolve = IsQuestionInteractionCurrent(key, expectedUserInput);
+            if (canResolve)
+            {
+                sendOwner = CaptureOwnerSnapshot();
+                selectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
+            }
+            else
+            {
+                RestoreQuestionInteraction(key, expectedUserInput);
+            }
+        }).ConfigureAwait(false);
+        if (!canResolve || sendOwner is not { } currentOwner)
         {
             return;
         }
 
         string? choice = FormatSyntheticAnswers(request, answers);
-        await OnUiAsync(() =>
-        {
-            if (IsCurrentOwner(owner))
-            {
-                RemoveUserInput(requestId);
-            }
-        }).ConfigureAwait(false);
         if (action == UserInputAction.Submit && !string.IsNullOrWhiteSpace(choice))
         {
-            await SendMessageAsync(choice!, clearComposer: false, expectedOwner: owner).ConfigureAwait(false);
-        }
-    }
+            string? expectedThreadId = string.IsNullOrWhiteSpace(threadId) ? null : threadId;
+            string? createdThreadId = null;
+            bool? sent = await SendMessageCoreAsync(
+                choice!,
+                clearComposer: false,
+                currentOwner,
+                expectedThreadId,
+                selectionGeneration,
+                onThreadCreated: threadId => createdThreadId = threadId)
+                .ConfigureAwait(false);
+            if (sent == false)
+            {
+                await OnUiAsync(() =>
+                {
+                    if (string.IsNullOrWhiteSpace(threadId) && !string.IsNullOrWhiteSpace(createdThreadId))
+                    {
+                        key = MoveQuestionInteractionToThread(key, expectedUserInput, createdThreadId);
+                    }
 
+                    RestoreQuestionInteraction(key, expectedUserInput);
+                }).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        await OnUiAsync(() => RemoveQuestionInteraction(key, expectedUserInput)).ConfigureAwait(false);
+    }
     // A single prose question echoes the chosen option as the reply. Several questions reply with each
     // answered question followed by its answer, in the order codex asked them.
     private static string? FormatSyntheticAnswers(UserInputRequest request, IReadOnlyDictionary<string, UserInputAnswer> answers)
@@ -11487,16 +12885,20 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             synthesized.ThreadId = threadId ?? string.Empty;
             synthesized.TurnId = turnId ?? string.Empty;
             synthesized.ItemId = sourceItemId;
-            EnqueueUserInput(new UserInputViewModel(
+            UserInputViewModel? synthesizedInput = null;
+            synthesizedInput = new UserInputViewModel(
                 synthesized,
-                (requestId, answers, action) => ResolveSyntheticUserInputAsync(synthesized, requestId, answers, action, owner),
-                markdown)
+                (requestId, answers, action) => ResolveSyntheticUserInputAsync(synthesized, requestId, answers, action, owner, synthesizedInput),
+                markdown,
+                threadId,
+                owner.ConnectionGeneration)
             {
                 IsSynthetic = true,
                 SourceAgentMessageThreadId = threadId,
                 SourceAgentMessageTurnId = turnId,
                 SourceAgentMessageItemId = sourceItemId,
-            });
+            };
+            EnqueueUserInput(owner, synthesizedInput);
         }
     }
 
@@ -11549,39 +12951,72 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 },
             ],
         };
-        EnqueueUserInput(new UserInputViewModel(
+        UserInputViewModel? userInput = null;
+        userInput = new UserInputViewModel(
             request,
-            (requestId, answers, action) => ResolvePlanImplementationAsync(requestId, threadId, answers, action, owner),
-            markdown) { IsSynthetic = true });
+            (requestId, answers, action) => ResolvePlanImplementationAsync(
+                requestId, userInput, threadId, answers, action, owner),
+            markdown,
+            threadId,
+            owner.ConnectionGeneration) { IsSynthetic = true };
+        EnqueueUserInput(owner, userInput);
     }
 
     private async Task ResolvePlanImplementationAsync(
         string requestId,
+        UserInputViewModel? userInput,
         string threadId,
         IReadOnlyDictionary<string, UserInputAnswer> answers,
         UserInputAction action,
         OwnerSnapshot owner)
     {
+        var key = new QuestionInteractionKey(
+            QuestionOwnerKey.From(owner), owner.ConnectionGeneration, threadId, requestId);
         bool implement = action == UserInputAction.Submit
             && answers.Values.Any(answer => answer.OptionIds.Contains(ImplementPlanOptionId, StringComparer.Ordinal));
-        bool start = false;
+        OwnerSnapshot? sendOwner = null;
+        long selectionGeneration = 0;
+        bool canResolve = false;
         await OnUiAsync(() =>
         {
-            RemoveUserInput(requestId);
-            if (implement
-                && IsCurrentOwner(owner)
-                && string.Equals(selectedThread?.Id, threadId, StringComparison.Ordinal))
+            canResolve = IsQuestionInteractionCurrent(key, userInput);
+            if (canResolve)
             {
-                SetPlanModeForThread(threadId, false);
-                start = true;
+                sendOwner = CaptureOwnerSnapshot();
+                if (implement)
+                {
+                    selectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
+                }
+            }
+            else
+            {
+                RestoreQuestionInteraction(key, userInput);
             }
         }).ConfigureAwait(false);
-        if (start)
+        if (!canResolve || sendOwner is not { } currentOwner)
         {
-            await SendMessageAsync(ImplementPlanPrompt, clearComposer: false, expectedOwner: owner).ConfigureAwait(false);
+            return;
         }
-    }
 
+        if (implement)
+        {
+            bool? sent = await SendMessageCoreAsync(
+                ImplementPlanPrompt,
+                clearComposer: false,
+                currentOwner,
+                threadId,
+                selectionGeneration,
+                implementPlan: true,
+                forceStartTurn: true).ConfigureAwait(false);
+            if (sent == false)
+            {
+                await OnUiAsync(() => RestoreQuestionInteraction(key, userInput)).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        await OnUiAsync(() => RemoveQuestionInteraction(key, userInput)).ConfigureAwait(false);
+    }
     private void RecordStartedTurnMode(StartTurnRequest request, string turnId)
     {
         if (string.Equals(request.CollaborationMode?.Mode, "plan", StringComparison.Ordinal)
@@ -11591,16 +13026,41 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void RemovePlanImplementationOffers()
+    private void RemoveSyntheticQuestionOffers(OwnerSnapshot owner, string threadId)
     {
         lock (interactionPresentationGate)
         {
-            foreach (string requestId in interactionCards.Keys
-                .Where(static id => id.StartsWith(ImplementPlanRequestPrefix, StringComparison.Ordinal))
+            foreach (KeyValuePair<QuestionInteractionKey, InteractionCardViewModel> pair in questionInteractions
+                .Where(pair => pair.Key.Owner == QuestionOwnerKey.From(owner)
+                    && string.Equals(pair.Key.ThreadId, threadId, StringComparison.Ordinal)
+                    && pair.Value.UserInput?.IsSynthetic == true)
                 .ToArray())
             {
-                RemoveUserInput(requestId);
+                questionInteractions.Remove(pair.Key);
+                pair.Value.MarkResolved();
+                PendingInteractions.Remove(pair.Value);
             }
+
+            RefreshApprovalGroups();
+        }
+    }
+
+    private void RemovePlanImplementationOffers(OwnerSnapshot owner, string threadId)
+    {
+        lock (interactionPresentationGate)
+        {
+            foreach (KeyValuePair<QuestionInteractionKey, InteractionCardViewModel> pair in questionInteractions
+                .Where(pair => pair.Key.Owner == QuestionOwnerKey.From(owner)
+                    && string.Equals(pair.Key.ThreadId, threadId, StringComparison.Ordinal)
+                    && pair.Value.UserInput?.IsSynthetic == true
+                    && pair.Key.RequestId.StartsWith(ImplementPlanRequestPrefix, StringComparison.Ordinal))
+                .ToArray())
+            {
+                questionInteractions.Remove(pair.Key);
+                pair.Value.MarkResolved();
+            }
+
+            RefreshInteractionProjection();
         }
     }
 
@@ -12205,6 +13665,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         // The workspace name comes from the app-server and is shown in the account header.
         // Sanitize a copy once here; readers use Account.WorkspaceName as is.
         TryRestorePermissionRecovery(value);
+        OnThreadApprovalAccountChanged(value);
         Account.Update(new AccountStatus
         {
             State = value.State,
@@ -13579,6 +15040,12 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
         IsResolved = true;
     }
 
+    internal void RestorePendingAfterRejectedResolve()
+    {
+        Interlocked.Exchange(ref resolving, 0);
+        IsResolved = false;
+    }
+
     public void Dispose()
     {
         int previous = Interlocked.Exchange(ref deadlineState, DeadlineStopped);
@@ -13600,7 +15067,9 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
             return;
         }
 
-        MarkResolved();
+        // Keep the expiry timer alive until the Worker confirms delivery. A rejected response
+        // can then restore this card to its pending state without losing the deadline.
+        IsResolved = true;
         await resolver(RequestId, decision, choiceId).ConfigureAwait(false);
     }
 }
@@ -13619,10 +15088,14 @@ public sealed class UserInputViewModel : ObservableObject
     public UserInputViewModel(
         UserInputRequest request,
         Func<string, IReadOnlyDictionary<string, UserInputAnswer>, UserInputAction, Task> resolver,
-        SafeMarkdownService markdown)
+        SafeMarkdownService markdown,
+        string? threadId = null,
+        long? connectionGeneration = null)
     {
         this.resolver = resolver;
         RequestId = request.RequestId;
+        ThreadId = threadId ?? request.ThreadId;
+        ConnectionGeneration = connectionGeneration;
         IsBlocking = request.IsBlocking;
         Questions = new ObservableCollection<UserInputQuestionViewModel>(
             request.Questions.Select(question => new UserInputQuestionViewModel(question, markdown)));
@@ -13642,6 +15115,10 @@ public sealed class UserInputViewModel : ObservableObject
     }
 
     public string RequestId { get; }
+
+    internal string ThreadId { get; set; }
+
+    internal long? ConnectionGeneration { get; }
 
     // True when synthesized from a detected prose choice (no pending server request); drives
     // ChatViewModel's "send the picked option as the next turn" resolution path.
@@ -13716,6 +15193,17 @@ public sealed class UserInputViewModel : ObservableObject
     public bool CanSubmit => !IsResolved && (!IsBlocking || Questions.All(question => question.CreateAnswer() is not null));
 
     public void MarkResolved() => IsResolved = true;
+
+    internal void RestorePendingAfterRejectedResolve()
+    {
+        if (!IsResolved)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref resolving, 0);
+        IsResolved = false;
+    }
 
     private async Task SubmitOnceAsync()
     {

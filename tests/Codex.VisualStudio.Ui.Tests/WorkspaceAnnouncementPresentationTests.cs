@@ -9,7 +9,7 @@ public sealed partial class ViewModelTests
     public async Task WorkspaceAnnouncements_WrapSanitizeAndPersistDismissals()
     {
         var settings = new MemorySettingsStore(new ExtensionSettings());
-        var bridge = new FakeWorkerBridge();
+        var bridge = new FakeWorkerBridge { UseLegacyApprovalFixture = false };
         using (var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: settings))
         {
             await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
@@ -31,7 +31,7 @@ public sealed partial class ViewModelTests
             Assert.IsFalse(settings.Settings.DismissedWorkspaceAnnouncementKeys[0].Contains("first", StringComparison.Ordinal));
         }
 
-        var nextBridge = new FakeWorkerBridge();
+        var nextBridge = new FakeWorkerBridge { UseLegacyApprovalFixture = false };
         using var next = new ChatViewModel(nextBridge, autoConnect: false, settingsStore: settings);
         await nextBridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
         await nextBridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
@@ -71,7 +71,7 @@ public sealed partial class ViewModelTests
     public async Task WorkspaceAnnouncements_StorageFailureKeepsDismissalForThisSession()
     {
         var settings = new FailingAnnouncementSettingsStore();
-        var bridge = new FakeWorkerBridge();
+        var bridge = new FakeWorkerBridge { UseLegacyApprovalFixture = false };
         using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: settings);
         await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
@@ -91,13 +91,17 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task WorkspaceAnnouncements_RequireSignInAndRecoverTheSameScope()
     {
-        var bridge = new FakeWorkerBridge();
+        var bridge = new FakeWorkerBridge
+        {
+            AccountStatusResult = new AccountStatus { State = AccountState.Checking },
+        };
         using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
         await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope", "first"));
         Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
 
-        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        bridge.AccountStatusResult = new AccountStatus { State = AccountState.SignedIn };
+        await bridge.PublishAccountAsync(bridge.AccountStatusResult);
         await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(2, "scope", "first"));
         Assert.IsTrue(viewModel.HasWorkspaceAnnouncement);
         await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.Checking });
@@ -106,7 +110,8 @@ public sealed partial class ViewModelTests
 #pragma warning disable VSTHRD003 // The test controls the simulated Worker response.
         bridge.GetWorkspaceAnnouncementsHandler = (_, _) => verified.Task;
 #pragma warning restore VSTHRD003
-        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        bridge.AccountStatusResult = new AccountStatus { State = AccountState.SignedIn };
+        await bridge.PublishAccountAsync(bridge.AccountStatusResult);
         verified.SetResult(Snapshot(3, "scope", "first"));
         await WaitForAnnouncementAsync(() => viewModel.HasWorkspaceAnnouncement);
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Degraded });
@@ -121,7 +126,8 @@ public sealed partial class ViewModelTests
 #pragma warning disable VSTHRD003 // The test controls the simulated Worker response.
         bridge.GetWorkspaceAnnouncementsHandler = (_, _) => newAccount.Task;
 #pragma warning restore VSTHRD003
-        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        bridge.AccountStatusResult = new AccountStatus { State = AccountState.SignedIn };
+        await bridge.PublishAccountAsync(bridge.AccountStatusResult);
         await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(4, "scope", "old"));
         Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
         newAccount.SetResult(Snapshot(5, "new-scope", "new"));
@@ -162,7 +168,7 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task WorkspaceAnnouncements_EmptyReadCannotOverrideANewerNotification()
     {
-        var bridge = new FakeWorkerBridge();
+        var bridge = new FakeWorkerBridge { UseLegacyApprovalFixture = false };
         using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
@@ -191,7 +197,7 @@ public sealed partial class ViewModelTests
         {
             DismissedWorkspaceAnnouncementKeys = Enumerable.Range(0, 1024).Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToList(),
         });
-        var bridge = new FakeWorkerBridge();
+        var bridge = new FakeWorkerBridge { UseLegacyApprovalFixture = false };
         using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: settings);
         await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });

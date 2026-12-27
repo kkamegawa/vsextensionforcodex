@@ -82,7 +82,11 @@ public sealed class InteractionCardViewModel : ObservableObject
     [DataMember]
     public string Kind { get; }
 
+    internal string ThreadId { get; set; } = string.Empty;
+
     public string RequestId { get; }
+
+    internal long QuestionOrder { get; set; }
 
     [DataMember]
     public ApprovalViewModel? Approval { get; }
@@ -255,6 +259,14 @@ public sealed class PermissionSelectionViewModel : ObservableObject
 
     public void MarkResolved() => IsResolved = true;
 
+    internal void RestorePendingAfterRejectedResolve()
+    {
+        if (IsResolved)
+        {
+            IsResolved = false;
+        }
+    }
+
     private async Task ResolveAsync(bool decline)
     {
         if (!CanResolve)
@@ -418,6 +430,14 @@ public sealed class McpElicitationViewModel : ObservableObject
     }
 
     public void MarkResolved() => IsResolved = true;
+
+    internal void RestorePendingAfterRejectedResolve()
+    {
+        if (IsResolved)
+        {
+            IsResolved = false;
+        }
+    }
 
     private async Task ResolveAsync(McpElicitationAction action)
     {

@@ -35,10 +35,12 @@ public sealed partial class ViewModelTests
 
     private static async Task<ChatViewModel> CreateModelCommandViewModelAsync(FakeWorkerBridge bridge, ExtensionSettings? settings = null)
     {
+        settings ??= new ExtensionSettings();
+        settings.ApprovalModeId = "ask";
         var vm = new ChatViewModel(
             bridge,
             autoConnect: false,
-            settingsStore: new MemorySettingsStore(settings ?? new ExtensionSettings()));
+            settingsStore: new MemorySettingsStore(settings));
         await vm.PopulateModelsAsync();
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "thread-1" });
         vm.SelectedThread = new ThreadSummary { Id = "thread-1" };

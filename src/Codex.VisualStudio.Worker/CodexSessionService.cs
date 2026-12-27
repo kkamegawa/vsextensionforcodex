@@ -61,7 +61,7 @@ public partial interface ICodexSessionService : IAsyncDisposable
 
     event Func<ApprovalRequest, CancellationToken, Task>? ApprovalRequested;
 
-    event Func<string, CancellationToken, Task>? ApprovalResolved;
+    event Func<InteractionResolution, CancellationToken, Task>? ApprovalResolved;
 
     event Func<AccountStatus, CancellationToken, Task>? AccountStatusChanged;
 
@@ -69,7 +69,7 @@ public partial interface ICodexSessionService : IAsyncDisposable
 
     event Func<UserInputRequest, CancellationToken, Task>? UserInputRequested;
 
-    event Func<string, CancellationToken, Task>? UserInputResolved;
+    event Func<InteractionResolution, CancellationToken, Task>? UserInputResolved;
 
     event Func<PermissionRequest, CancellationToken, Task>? PermissionRequested
     {
@@ -77,7 +77,7 @@ public partial interface ICodexSessionService : IAsyncDisposable
         remove { }
     }
 
-    event Func<string, CancellationToken, Task>? PermissionResolved
+    event Func<InteractionResolution, CancellationToken, Task>? PermissionResolved
     {
         add { }
         remove { }
@@ -89,7 +89,7 @@ public partial interface ICodexSessionService : IAsyncDisposable
         remove { }
     }
 
-    event Func<string, CancellationToken, Task>? McpElicitationResolved
+    event Func<InteractionResolution, CancellationToken, Task>? McpElicitationResolved
     {
         add { }
         remove { }
@@ -525,7 +525,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
     public event Func<ApprovalRequest, CancellationToken, Task>? ApprovalRequested;
 
-    public event Func<string, CancellationToken, Task>? ApprovalResolved;
+    public event Func<InteractionResolution, CancellationToken, Task>? ApprovalResolved;
 
     public event Func<AccountStatus, CancellationToken, Task>? AccountStatusChanged;
 
@@ -533,15 +533,15 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
     public event Func<UserInputRequest, CancellationToken, Task>? UserInputRequested;
 
-    public event Func<string, CancellationToken, Task>? UserInputResolved;
+    public event Func<InteractionResolution, CancellationToken, Task>? UserInputResolved;
 
     public event Func<PermissionRequest, CancellationToken, Task>? PermissionRequested;
 
-    public event Func<string, CancellationToken, Task>? PermissionResolved;
+    public event Func<InteractionResolution, CancellationToken, Task>? PermissionResolved;
 
     public event Func<McpElicitationRequest, CancellationToken, Task>? McpElicitationRequested;
 
-    public event Func<string, CancellationToken, Task>? McpElicitationResolved;
+    public event Func<InteractionResolution, CancellationToken, Task>? McpElicitationResolved;
 
     public event Func<UnsupportedInteractionNotice, CancellationToken, Task>? UnsupportedInteraction;
 
@@ -4407,7 +4407,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         RevokeAuthorizationActionsForOwner(context, entry.InteractionId);
         if (ShouldNotifyPendingResolution(context))
         {
-            await EmitUserInputResolvedAsync(entry.InteractionId, CancellationToken.None).ConfigureAwait(false);
+            await EmitUserInputResolvedAsync(entry, CancellationToken.None).ConfigureAwait(false);
         }
 
         if (result.Kind is PendingInteractionCompletionKind.ExternallyResolved or PendingInteractionCompletionKind.GenerationRetired)
@@ -4474,7 +4474,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         context.PermissionSelections.TryRemove(entry.InteractionId, out _);
         if (ShouldNotifyPendingResolution(context))
         {
-            await EmitPermissionResolvedAsync(entry.InteractionId, CancellationToken.None).ConfigureAwait(false);
+            await EmitPermissionResolvedAsync(entry, CancellationToken.None).ConfigureAwait(false);
         }
 
         if (result.Kind is PendingInteractionCompletionKind.ExternallyResolved or PendingInteractionCompletionKind.GenerationRetired)
@@ -4582,7 +4582,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         RevokeAuthorizationActionsForOwner(context, entry.InteractionId);
         if (ShouldNotifyPendingResolution(context))
         {
-            await EmitMcpElicitationResolvedAsync(entry.InteractionId, CancellationToken.None).ConfigureAwait(false);
+            await EmitMcpElicitationResolvedAsync(entry, CancellationToken.None).ConfigureAwait(false);
         }
 
         if (result.Kind is PendingInteractionCompletionKind.ExternallyResolved or PendingInteractionCompletionKind.GenerationRetired)
@@ -5280,7 +5280,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
         if (ShouldNotifyPendingResolution(context))
         {
-            await EmitApprovalResolvedAsync(entry.InteractionId, CancellationToken.None).ConfigureAwait(false);
+            await EmitApprovalResolvedAsync(entry, CancellationToken.None).ConfigureAwait(false);
         }
 
         if (result.Kind == PendingInteractionCompletionKind.InvalidRequest)
@@ -7424,17 +7424,20 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private Task EmitAsync(ConversationEvent value, CancellationToken cancellationToken)
         => ConversationEventReceived?.Invoke(value, cancellationToken) ?? Task.CompletedTask;
 
-    private Task EmitApprovalResolvedAsync(string requestId, CancellationToken cancellationToken)
-        => ApprovalResolved?.Invoke(requestId, cancellationToken) ?? Task.CompletedTask;
+    private static InteractionResolution ToInteractionResolution(PendingInteractionEntry entry)
+        => new() { RequestId = entry.InteractionId, ThreadId = entry.ThreadId };
 
-    private Task EmitUserInputResolvedAsync(string requestId, CancellationToken cancellationToken)
-        => UserInputResolved?.Invoke(requestId, cancellationToken) ?? Task.CompletedTask;
+    private Task EmitApprovalResolvedAsync(PendingInteractionEntry entry, CancellationToken cancellationToken)
+        => ApprovalResolved?.Invoke(ToInteractionResolution(entry), cancellationToken) ?? Task.CompletedTask;
 
-    private Task EmitPermissionResolvedAsync(string requestId, CancellationToken cancellationToken)
-        => PermissionResolved?.Invoke(requestId, cancellationToken) ?? Task.CompletedTask;
+    private Task EmitUserInputResolvedAsync(PendingInteractionEntry entry, CancellationToken cancellationToken)
+        => UserInputResolved?.Invoke(ToInteractionResolution(entry), cancellationToken) ?? Task.CompletedTask;
 
-    private Task EmitMcpElicitationResolvedAsync(string requestId, CancellationToken cancellationToken)
-        => McpElicitationResolved?.Invoke(requestId, cancellationToken) ?? Task.CompletedTask;
+    private Task EmitPermissionResolvedAsync(PendingInteractionEntry entry, CancellationToken cancellationToken)
+        => PermissionResolved?.Invoke(ToInteractionResolution(entry), cancellationToken) ?? Task.CompletedTask;
+
+    private Task EmitMcpElicitationResolvedAsync(PendingInteractionEntry entry, CancellationToken cancellationToken)
+        => McpElicitationResolved?.Invoke(ToInteractionResolution(entry), cancellationToken) ?? Task.CompletedTask;
 
     private Task EmitUnsupportedInteractionAsync(UnsupportedInteractionNotice notice, CancellationToken cancellationToken)
         => UnsupportedInteraction?.Invoke(notice, cancellationToken) ?? Task.CompletedTask;
@@ -7442,10 +7445,10 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private Task EmitInteractionResolvedAsync(PendingInteractionEntry entry, CancellationToken cancellationToken)
         => entry.Method switch
         {
-            "item/tool/requestUserInput" => EmitUserInputResolvedAsync(entry.InteractionId, cancellationToken),
-            "item/permissions/requestApproval" => EmitPermissionResolvedAsync(entry.InteractionId, cancellationToken),
-            "mcpServer/elicitation/request" => EmitMcpElicitationResolvedAsync(entry.InteractionId, cancellationToken),
-            _ => EmitApprovalResolvedAsync(entry.InteractionId, cancellationToken),
+            "item/tool/requestUserInput" => EmitUserInputResolvedAsync(entry, cancellationToken),
+            "item/permissions/requestApproval" => EmitPermissionResolvedAsync(entry, cancellationToken),
+            "mcpServer/elicitation/request" => EmitMcpElicitationResolvedAsync(entry, cancellationToken),
+            _ => EmitApprovalResolvedAsync(entry, cancellationToken),
         };
 
     private Task EmitContextCompactedAsync(ContextCompactionEvent value, CancellationToken cancellationToken)

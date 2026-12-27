@@ -6498,14 +6498,16 @@ public sealed partial class CodexSessionServiceTests
         var requested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var service = CreateService();
         int resolved = 0;
+        string? resolvedThreadId = null;
         service.ApprovalRequested += (_, _) =>
         {
             requested.TrySetResult();
             return Task.CompletedTask;
         };
-        service.ApprovalResolved += (_, _) =>
+        service.ApprovalResolved += (resolution, _) =>
         {
             resolved++;
+            resolvedThreadId = resolution.ThreadId;
             return Task.CompletedTask;
         };
         await service.InitializeAsync(connection, Options(), CancellationToken.None);
@@ -6519,6 +6521,8 @@ public sealed partial class CodexSessionServiceTests
 
         await Assert.ThrowsExactlyAsync<JsonRpcRequestResolvedException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.AreEqual(1, resolved);
+        Assert.AreEqual("thread-1", resolvedThreadId,
+            "The resolved event preserves the source conversation for UI card scoping.");
     }
 
     [TestMethod]
