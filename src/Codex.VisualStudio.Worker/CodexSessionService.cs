@@ -2779,8 +2779,14 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 cancellationToken);
             if (invalidatedPermissions is not null && EffectiveApprovalStateChanged is not null)
             {
-                await EffectiveApprovalStateChanged(invalidatedPermissions, cancellationToken).ConfigureAwait(false);
-                EnsureCurrent(context);
+                try
+                {
+                    await EffectiveApprovalStateChanged(invalidatedPermissions, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception exception)
+                {
+                    WorkerDiagnostics.Write("effective approval invalidation observer failed after turn dispatch", exception);
+                }
             }
 
             JsonElement result = await responseTask.ConfigureAwait(false);

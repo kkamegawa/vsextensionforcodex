@@ -82,5 +82,6 @@
   "WorkspaceAnnouncement.Stale": "Previously received announcement",
   "McpTool.Role": "MCP tool",
   "McpTool.Started": "MCP tool call started.",
-  "McpTool.ProgressLabel": "MCP tool progress"
+  "McpTool.ProgressLabel": "MCP tool progress",
+  "Approval.UnconfirmedByAppServer": "Unconfirmed by the app-server"
 }
