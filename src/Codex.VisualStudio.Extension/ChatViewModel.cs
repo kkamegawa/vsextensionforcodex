@@ -113,6 +113,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private readonly BoundedOrderedMap<string, StringBuilder> agentRawText = new(MaximumEarlierAgentMessages + 1, StringComparer.Ordinal);
     private readonly Dictionary<string, StringBuilder> itemRawText = new(StringComparer.Ordinal);
     private InteractionAuthStatus? interactionAuthStatus;
+    private readonly object interactionAuthSnapshotGate = new();
     private long lastGatewayAuthSnapshotRevision;
     private long lastMcpAuthSnapshotRevision;
     private string? lastAgentRawKey;
@@ -5867,7 +5868,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         string composerSnapshot = ComposerText;
-        string text = UnescapeFinalFileToken(composerSnapshot);
+        string text = IsMcpArgumentDraft(composerSnapshot)
+            ? composerSnapshot
+            : UnescapeFinalFileToken(composerSnapshot);
         SlashCommandParseResult parseResult = slashCommandParser.Parse(text);
         switch (parseResult.Kind)
         {
@@ -10398,53 +10401,61 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void SetInteractionAuthStatus(InteractionAuthStatus status, OwnerSnapshot owner)
     {
-        if (status.SnapshotRevision > 0)
+        lock (interactionAuthSnapshotGate)
         {
-            bool gatewayCurrent = status.SnapshotRevision >= lastGatewayAuthSnapshotRevision;
-            bool mcpCurrent = status.SnapshotRevision >= lastMcpAuthSnapshotRevision;
-            if (!gatewayCurrent && !mcpCurrent)
+            if (!IsCurrentOwner(owner))
             {
                 return;
             }
 
-            if (gatewayCurrent)
+            if (status.SnapshotRevision > 0)
             {
-                lastGatewayAuthSnapshotRevision = status.SnapshotRevision;
+                bool gatewayCurrent = status.SnapshotRevision >= lastGatewayAuthSnapshotRevision;
+                bool mcpCurrent = status.SnapshotRevision >= lastMcpAuthSnapshotRevision;
+                if (!gatewayCurrent && !mcpCurrent)
+                {
+                    return;
+                }
+
+                if (gatewayCurrent)
+                {
+                    lastGatewayAuthSnapshotRevision = status.SnapshotRevision;
+                }
+
+                if (mcpCurrent)
+                {
+                    lastMcpAuthSnapshotRevision = status.SnapshotRevision;
+                }
+
+                if (interactionAuthStatus is { } current && (!gatewayCurrent || !mcpCurrent))
+                {
+                    status = CombineInteractionAuthStatus(gatewayCurrent ? status : current, mcpCurrent ? status : current);
+                }
             }
 
-            if (mcpCurrent)
+            interactionAuthStatus = status;
+            if (InteractionAuthStatus is null)
             {
-                lastMcpAuthSnapshotRevision = status.SnapshotRevision;
+                InteractionAuthStatus = new InteractionAuthStatusPresentationViewModel(
+                    status,
+                    markdown,
+                    server => StartMcpOAuthLoginAsync(server, owner),
+                    operationId => DismissMcpOAuthLoginAsync(operationId, owner),
+                    actionId => OpenAuthorizationUrlAsync(actionId, owner),
+                    threadId => IsCurrentMcpThread(threadId, owner));
+            }
+            else
+            {
+                InteractionAuthStatus.Update(status);
             }
 
-            if (interactionAuthStatus is { } current && (!gatewayCurrent || !mcpCurrent))
-            {
-                status = CombineInteractionAuthStatus(gatewayCurrent ? status : current, mcpCurrent ? status : current);
-            }
+            OnPropertyChanged(nameof(InteractionAuthStatus));
+            OnPropertyChanged(nameof(HasInteractionAuthStatus));
+            ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
+            LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
+            CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
+            OpenGatewayAuthorizationCommand.RaiseCanExecuteChanged();
         }
-
-        interactionAuthStatus = status;
-        if (InteractionAuthStatus is null)
-        {
-            InteractionAuthStatus = new InteractionAuthStatusPresentationViewModel(
-                status,
-                markdown,
-                server => StartMcpOAuthLoginAsync(server, owner),
-                operationId => DismissMcpOAuthLoginAsync(operationId, owner),
-                actionId => OpenAuthorizationUrlAsync(actionId, owner),
-                threadId => IsCurrentMcpThread(threadId, owner));
-        }
-        else
-        {
-            InteractionAuthStatus.Update(status);
-        }
-
-        OnPropertyChanged(nameof(InteractionAuthStatus));
-        OnPropertyChanged(nameof(HasInteractionAuthStatus));
-        ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
-        LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
-        CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
-        OpenGatewayAuthorizationCommand.RaiseCanExecuteChanged();
     }
 
     private bool CanReadGatewayOAuth()
@@ -10820,31 +10831,39 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void SetGatewayOAuthStatusPreservingMcpRows(InteractionAuthStatus gatewayStatus, OwnerSnapshot owner)
     {
-        if (gatewayStatus.SnapshotRevision > 0)
+        lock (interactionAuthSnapshotGate)
         {
-            if (gatewayStatus.SnapshotRevision < lastGatewayAuthSnapshotRevision)
+            if (!IsCurrentOwner(owner))
             {
                 return;
             }
 
-            lastGatewayAuthSnapshotRevision = gatewayStatus.SnapshotRevision;
-        }
+            if (gatewayStatus.SnapshotRevision > 0)
+            {
+                if (gatewayStatus.SnapshotRevision < lastGatewayAuthSnapshotRevision)
+                {
+                    return;
+                }
 
-        InteractionAuthStatus merged = CombineInteractionAuthStatus(gatewayStatus, interactionAuthStatus ?? gatewayStatus);
-        interactionAuthStatus = merged;
-        if (InteractionAuthStatus is null)
-        {
-            SetInteractionAuthStatus(merged, owner);
-            return;
-        }
+                lastGatewayAuthSnapshotRevision = gatewayStatus.SnapshotRevision;
+            }
 
-        InteractionAuthStatus.UpdateGatewayStatus(merged);
-        OnPropertyChanged(nameof(InteractionAuthStatus));
-        OnPropertyChanged(nameof(HasInteractionAuthStatus));
-        ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
-        LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
-        CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
-        OpenGatewayAuthorizationCommand.RaiseCanExecuteChanged();
+            InteractionAuthStatus merged = CombineInteractionAuthStatus(gatewayStatus, interactionAuthStatus ?? gatewayStatus);
+            interactionAuthStatus = merged;
+            if (InteractionAuthStatus is null)
+            {
+                SetInteractionAuthStatus(merged, owner);
+                return;
+            }
+
+            InteractionAuthStatus.UpdateGatewayStatus(merged);
+            OnPropertyChanged(nameof(InteractionAuthStatus));
+            OnPropertyChanged(nameof(HasInteractionAuthStatus));
+            ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
+            LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
+            CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
+            OpenGatewayAuthorizationCommand.RaiseCanExecuteChanged();
+        }
     }
 
     private Task OpenGatewayAuthorizationAsync()
@@ -10885,6 +10904,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 if (IsCurrentMcpThread(expectedThreadId, owner) && CanStartMcpLogin()
                     && selectionGeneration == Interlocked.Read(ref selectedThreadGeneration))
                 {
+                    // The Worker notification may beat the RPC response. Expand before
+                    // dispatch so an early status update cannot leave its action hidden.
+                    IsInteractionAuthStatusExpanded = true;
                     login = bridge.StartMcpOAuthLoginAsync(
                         StampOwner(new StartMcpOAuthLoginRequest
                         {

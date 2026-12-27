@@ -435,6 +435,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     // Thread whose turn/start request is in flight. Its turn notifications can arrive before the
     // response updates ActiveThreadId, so they must not be treated as another thread's events.
     private string? pendingTurnThreadId;
+    private bool pendingTurnCompletionObserved;
+    private bool pendingTurnStartsWithUnconfirmedTurn;
+    private readonly HashSet<BusyTurnIdentity> pendingTurnPreexistingBusyTurns = [];
     // A turn/start whose outcome is unknown (for example a timeout) may still have started a
     // server turn whose turn/started notification has not arrived. Kept until a definitive
     // turn/started or turn/completed for that thread, so Goal Stop never reports "no turn".
@@ -712,6 +715,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             knownBusyTurnsByThread.Clear();
             knownBusyThreadIds.Clear();
             pendingTurnThreadId = null;
+            pendingTurnCompletionObserved = false;
+            pendingTurnStartsWithUnconfirmedTurn = false;
+            pendingTurnPreexistingBusyTurns.Clear();
             unconfirmedTurnThreadId = null;
             ActiveThreadId = null;
             ActiveTurnId = null;
@@ -2624,6 +2630,14 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             }
 
             pendingTurnThreadId = request.ThreadId;
+            pendingTurnCompletionObserved = false;
+            pendingTurnStartsWithUnconfirmedTurn = string.Equals(
+                unconfirmedTurnThreadId, request.ThreadId, StringComparison.Ordinal);
+            pendingTurnPreexistingBusyTurns.Clear();
+            if (knownBusyTurnsByThread.TryGetValue((context.Generation, request.ThreadId), out HashSet<BusyTurnIdentity>? knownBusyTurns))
+            {
+                pendingTurnPreexistingBusyTurns.UnionWith(knownBusyTurns);
+            }
         }
 
         string? startedTurnId;
@@ -2682,7 +2696,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 {
                     bool targetTurnIsActive = ActiveTurnId is not null
                         && string.Equals(ActiveThreadId, request.ThreadId, StringComparison.Ordinal);
-                    if (IsCurrent(context) && !targetTurnIsActive)
+                    bool completedDuringDispatch = pendingTurnCompletionObserved
+                        && string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal);
+                    if (IsCurrent(context) && !targetTurnIsActive && !completedDuringDispatch)
                     {
                         unconfirmedTurnThreadId = request.ThreadId;
                     }
@@ -2697,7 +2713,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             {
                 bool targetTurnIsActive = ActiveTurnId is not null
                     && string.Equals(ActiveThreadId, request.ThreadId, StringComparison.Ordinal);
-                if (IsCurrent(context) && !targetTurnIsActive)
+                bool completedDuringDispatch = pendingTurnCompletionObserved
+                    && string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal);
+                if (IsCurrent(context) && !targetTurnIsActive && !completedDuringDispatch)
                 {
                     unconfirmedTurnThreadId = request.ThreadId;
                 }
@@ -2712,6 +2730,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 if (IsCurrent(context) && string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
                 {
                     pendingTurnThreadId = null;
+                    pendingTurnCompletionObserved = false;
+                    pendingTurnStartsWithUnconfirmedTurn = false;
+                    pendingTurnPreexistingBusyTurns.Clear();
                 }
             }
         }
@@ -5079,6 +5100,12 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 completedThreadId = threadId
                     ?? (otherThread ? null : ActiveThreadId ?? pendingTurnThreadId ?? unconfirmedTurnThreadId);
                 completedId ??= otherThread ? null : ActiveTurnId;
+                bool completionWasAlreadyRecorded = completedId is not null
+                    && IsTurnCompletedLocked(context.Generation, completedThreadId, completedId, completedRootTurnId);
+                bool matchesPreexistingTurn = string.Equals(pendingTurnThreadId, completedThreadId, StringComparison.Ordinal)
+                    && (completedId is not null || completedRootTurnId is not null
+                        ? pendingTurnPreexistingBusyTurns.Any(turn => MatchesTurnIdentity(turn, completedId, completedRootTurnId))
+                        : pendingTurnPreexistingBusyTurns.Count > 0);
                 if (completedThreadId is not null)
                 {
                     CompleteKnownBusyTurnLocked(
@@ -5100,6 +5127,14 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
                 if (!otherThread)
                 {
+                    if (string.Equals(pendingTurnThreadId, completedThreadId, StringComparison.Ordinal)
+                        && !completionWasAlreadyRecorded
+                        && !matchesPreexistingTurn
+                        && !pendingTurnStartsWithUnconfirmedTurn)
+                    {
+                        pendingTurnCompletionObserved = true;
+                    }
+
                     ClearUnconfirmedTurnLocked(completedThreadId);
                 }
             }
@@ -5860,7 +5895,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 operation.HasRegistrationIdentity, operation.ThreadId);
         }
 
-        await EmitInteractionAuthStatusAsync(context, cancellationToken).ConfigureAwait(false);
+        await PublishMcpOAuthStatusAsync(context).ConfigureAwait(false);
     }
 
     private async Task HandleMcpStartupStatusAsync(
@@ -6538,6 +6573,14 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             unconfirmedTurnThreadId = null;
         }
     }
+
+    private static bool MatchesTurnIdentity(BusyTurnIdentity turn, string? completedTurnId, string? completedRootTurnId)
+        => (completedTurnId is not null
+            && (string.Equals(turn.TurnId, completedTurnId, StringComparison.Ordinal)
+                || string.Equals(turn.RootTurnId, completedTurnId, StringComparison.Ordinal)))
+            || (completedRootTurnId is not null
+                && (string.Equals(turn.TurnId, completedRootTurnId, StringComparison.Ordinal)
+                    || string.Equals(turn.RootTurnId, completedRootTurnId, StringComparison.Ordinal)));
 
     private async Task<JsonElement> SendAsync(
         string method,
