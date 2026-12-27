@@ -16,12 +16,12 @@ public sealed partial class ViewModelTests
         var recovery = GetPrivateField<PermissionRecoveryState>(vm, "permissionRecovery")!;
         recovery.Hold(thread.Id);
         var initial = new EffectiveApprovalState { ThreadId = thread.Id, ScopeFingerprint = "scope", Revision = 1, IsConfirmed = true };
-        apply.Invoke(vm, [thread, initial, false]);
-        apply.Invoke(vm, [thread, null, true]);
+        apply.Invoke(vm, [thread, initial, false, 0L]);
+        apply.Invoke(vm, [thread, null, true, 0L]);
         Assert.IsFalse(thread.EffectiveApprovalState!.IsConfirmed);
 
         var refreshed = new EffectiveApprovalState { ThreadId = thread.Id, ScopeFingerprint = "scope", Revision = 1, IsConfirmed = true };
-        apply.Invoke(vm, [thread, refreshed, true]);
+        apply.Invoke(vm, [thread, refreshed, true, 0L]);
         Assert.AreSame(refreshed, thread.EffectiveApprovalState);
         Assert.IsTrue(recovery.IsHeld(thread.Id));
         Assert.IsTrue(recovery.UseReported(thread.Id, refreshed));
@@ -34,7 +34,7 @@ public sealed partial class ViewModelTests
             settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         var thread = new ThreadSummary { Id = "thread-a" };
         MethodInfo apply = typeof(ChatViewModel).GetMethod("ApplyPermissionEvidence", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        apply.Invoke(vm, [thread, null, true]);
+        apply.Invoke(vm, [thread, null, true, 0L]);
         Assert.IsFalse(thread.EffectiveApprovalState!.IsConfirmed);
         Assert.IsFalse(GetPrivateField<PermissionRecoveryState>(vm, "permissionRecovery")!.IsHeld(thread.Id));
     }
@@ -76,18 +76,18 @@ public sealed partial class ViewModelTests
         MethodInfo apply = typeof(ChatViewModel).GetMethod("ApplyPermissionEvidence", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var current = new EffectiveApprovalState { ThreadId = thread.Id, ScopeFingerprint = "new", Revision = 8, IsConfirmed = true };
         var older = new EffectiveApprovalState { ThreadId = thread.Id, ScopeFingerprint = "old", Revision = 7, IsConfirmed = true };
-        apply.Invoke(vm, [thread, current, false]);
-        apply.Invoke(vm, [thread, older, true]);
+        apply.Invoke(vm, [thread, current, false, 0L]);
+        apply.Invoke(vm, [thread, older, true, 0L]);
         Assert.AreSame(current, thread.EffectiveApprovalState);
 
         var conflicting = new EffectiveApprovalState { ThreadId = thread.Id, ScopeFingerprint = "other", Revision = 8, IsConfirmed = true };
-        apply.Invoke(vm, [thread, conflicting, true]);
+        apply.Invoke(vm, [thread, conflicting, true, 0L]);
         Assert.IsFalse(thread.EffectiveApprovalState!.IsConfirmed);
         Assert.IsTrue(GetPrivateField<PermissionRecoveryState>(vm, "permissionRecovery")!.IsHeld(thread.Id));
 
         await bridge.PublishStateAsync(OwnerStatus("owner-b", 2, 5));
         var nextOwner = new EffectiveApprovalState { ThreadId = thread.Id, ScopeFingerprint = "next", Revision = 1, IsConfirmed = true };
-        apply.Invoke(vm, [thread, nextOwner, false]);
+        apply.Invoke(vm, [thread, nextOwner, false, 0L]);
         Assert.AreSame(nextOwner, thread.EffectiveApprovalState);
     }
 
@@ -129,10 +129,10 @@ public sealed partial class ViewModelTests
         var first = new EffectiveApprovalState { ThreadId = thread.Id, ScopeFingerprint = "first", IsConfirmed = true };
         var second = new EffectiveApprovalState { ThreadId = thread.Id, ScopeFingerprint = "second", IsConfirmed = true };
 
-        apply.Invoke(vm, [thread, first, false]);
-        apply.Invoke(vm, [thread, second, false]);
+        apply.Invoke(vm, [thread, first, false, 0L]);
+        apply.Invoke(vm, [thread, second, false, 0L]);
         Assert.IsFalse(thread.EffectiveApprovalState!.IsConfirmed);
-        apply.Invoke(vm, [thread, second, true]);
+        apply.Invoke(vm, [thread, second, true, 0L]);
         Assert.AreSame(second, thread.EffectiveApprovalState);
         Assert.IsTrue(GetPrivateField<PermissionRecoveryState>(vm, "permissionRecovery")!.IsHeld(thread.Id));
     }
@@ -148,9 +148,9 @@ public sealed partial class ViewModelTests
         var unversioned = new EffectiveApprovalState { ThreadId = thread.Id, ScopeFingerprint = "current", IsConfirmed = true };
         var older = new EffectiveApprovalState { ThreadId = thread.Id, ScopeFingerprint = "older", Revision = 7, IsConfirmed = true };
 
-        apply.Invoke(vm, [thread, current, false]);
-        apply.Invoke(vm, [thread, unversioned, true]);
-        apply.Invoke(vm, [thread, older, false]);
+        apply.Invoke(vm, [thread, current, false, 0L]);
+        apply.Invoke(vm, [thread, unversioned, true, 0L]);
+        apply.Invoke(vm, [thread, older, false, 0L]);
         Assert.AreSame(current, thread.EffectiveApprovalState);
     }
 
@@ -215,7 +215,7 @@ public sealed partial class ViewModelTests
         MethodInfo apply = typeof(ChatViewModel).GetMethod("ApplyPermissionEvidence", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var other = new ThreadSummary { Id = "thread-b" };
         var evidence = new EffectiveApprovalState { ThreadId = other.Id, ScopeFingerprint = "scope-b", IsConfirmed = true };
-        apply.Invoke(vm, [other, evidence, false]);
+        apply.Invoke(vm, [other, evidence, false, 0L]);
 
         MethodInfo discard = typeof(ChatViewModel).GetMethod("DiscardPermissionRecoveryAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         await (Task)discard.Invoke(vm, null)!;
