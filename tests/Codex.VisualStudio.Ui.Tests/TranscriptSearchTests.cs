@@ -1,5 +1,6 @@
 ﻿using Codex.VisualStudio.Contracts;
 using Codex.VisualStudio.Extension;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 
@@ -282,7 +283,9 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task TranscriptSearchUsesOnlyTheDeliveredPromptProjection()
+    [DataRow("en-US", "Scheduled task")]
+    [DataRow("ja-JP", "定期タスク")]
+    public async Task TranscriptSearchUsesOnlyTheDeliveredPromptProjection(string cultureName, string expectedRole)
     {
         var bridge = new FakeWorkerBridge
         {
@@ -310,12 +313,12 @@ public sealed partial class ViewModelTests
                 ],
             }),
         };
-        using ChatViewModel vm = await CreateJoinedViewModelAsync(bridge);
+        using ChatViewModel vm = await CreateLocalizedPromptViewModelAsync(bridge, cultureName);
 
         vm.TranscriptSearchText = "Refresh the report";
         await RunCommandAsync(vm.SearchTranscriptCommand);
         Assert.AreEqual(1, vm.TranscriptSearchResults.Count);
-        Assert.AreEqual("定期タスク", vm.TranscriptSearchResults.Single().Role);
+        Assert.AreEqual(expectedRole, vm.TranscriptSearchResults.Single().Role);
         Assert.AreEqual("Refresh the report.", vm.TranscriptSearchResults.Single().Text.TrimEnd());
 
         vm.TranscriptSearchText = "private-memory-sentinel";
@@ -328,10 +331,12 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
-    public async Task LiveMalformedScheduledPromptShowsOnlyItsLocalizedSourceLabel()
+    [DataRow("en-US", "Scheduled task")]
+    [DataRow("ja-JP", "定期タスク")]
+    public async Task LiveMalformedScheduledPromptShowsOnlyItsLocalizedSourceLabel(string cultureName, string expectedRole)
     {
         var bridge = new FakeWorkerBridge();
-        using ChatViewModel vm = await CreateJoinedViewModelAsync(bridge);
+        using ChatViewModel vm = await CreateLocalizedPromptViewModelAsync(bridge, cultureName);
         var value = new ConversationEvent
         {
             Kind = ConversationEventKind.ItemCompleted,
@@ -349,11 +354,25 @@ public sealed partial class ViewModelTests
         await (Task)eventHandler.Invoke(vm, [Notification(value, vm.Status)])!;
 
         ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "malformed-scheduled-live");
-        Assert.AreEqual("定期タスク", item.Role);
+        Assert.AreEqual(expectedRole, item.Role);
         Assert.IsTrue(string.IsNullOrWhiteSpace(item.Text));
         Assert.AreEqual("turn-live", item.TurnId, "Steered prompts remain attached to the active turn.");
         Assert.IsTrue(item.IsHistoryCompleted);
         Assert.IsNotNull(item.HistoryKey);
+    }
+
+    private static async Task<ChatViewModel> CreateLocalizedPromptViewModelAsync(FakeWorkerBridge bridge, string cultureName)
+    {
+        CultureInfo previousCulture = CultureInfo.CurrentUICulture;
+        try
+        {
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(cultureName);
+            return await CreateJoinedViewModelAsync(bridge);
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = previousCulture;
+        }
     }
 
     [TestMethod]
