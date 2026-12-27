@@ -3467,44 +3467,54 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         CancellationToken cancellationToken)
     {
         bool environmentIdentityEnabled = IsMcpEnvironmentIdentityEnabled(context);
-        McpStatusReadOrder.Query query;
-        lock (context.McpOAuthCompletionLock)
-        {
-            query = context.McpStatusOrder.Begin(key =>
-                string.Equals(key.ThreadId, threadId, StringComparison.Ordinal)
-                && (serverName is null || !environmentIdentityEnabled || string.Equals(key.ServerName, serverName, StringComparison.Ordinal))
-                && (!markFailureUncertain || key.HasRegistrationIdentity == hasRegistrationIdentity)
-                && (!hasRegistrationIdentity || (key.HasRegistrationIdentity && string.Equals(key.EnvironmentId, environmentId, StringComparison.Ordinal))));
-        }
-
+        SemaphoreSlim readGate = context.GetMcpStatusReadGate(threadId);
+        await readGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await ReadAllMcpServersCoreAsync(
-                context, threadId, serverName, hasRegistrationIdentity, environmentId, query,
-                markFailureUncertain, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception) when (markFailureUncertain && IsCurrent(context) && !context.Lifetime.IsCancellationRequested)
-        {
-            if (serverName is not null)
+            McpStatusReadOrder.Query query;
+            lock (context.McpOAuthCompletionLock)
             {
-                McpRegistrationKey key = GetMcpRegistrationKey(serverName, threadId, hasRegistrationIdentity, environmentId);
-                lock (context.McpOAuthCompletionLock)
-                {
-                    if (context.McpStatusOrder.TryMarkQueryUncertain(query, key))
-                    {
-                        SetMcpStatusUncertainLocked(context, key);
-                    }
-                }
+                query = context.McpStatusOrder.Begin(key =>
+                    string.Equals(key.ThreadId, threadId, StringComparison.Ordinal)
+                    && (serverName is null || !environmentIdentityEnabled || string.Equals(key.ServerName, serverName, StringComparison.Ordinal))
+                    && (!markFailureUncertain || key.HasRegistrationIdentity == hasRegistrationIdentity)
+                    && (!hasRegistrationIdentity || (key.HasRegistrationIdentity && string.Equals(key.EnvironmentId, environmentId, StringComparison.Ordinal))));
             }
 
-            throw;
+            try
+            {
+                return await ReadAllMcpServersCoreAsync(
+                    context, threadId, serverName, hasRegistrationIdentity, environmentId, query,
+                    markFailureUncertain, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (markFailureUncertain && ex is not OperationCanceledException
+                && IsCurrent(context) && !context.Lifetime.IsCancellationRequested)
+            {
+                if (serverName is not null)
+                {
+                    McpRegistrationKey key = GetMcpRegistrationKey(serverName, threadId, hasRegistrationIdentity, environmentId);
+                    lock (context.McpOAuthCompletionLock)
+                    {
+                        if (context.McpStatusOrder.TryMarkQueryUncertain(query, key))
+                        {
+                            SetMcpStatusUncertainLocked(context, key);
+                        }
+                    }
+                }
+
+                throw;
+            }
+            finally
+            {
+                lock (context.McpOAuthCompletionLock)
+                {
+                    context.McpStatusOrder.Complete(query);
+                }
+            }
         }
         finally
         {
-            lock (context.McpOAuthCompletionLock)
-            {
-                context.McpStatusOrder.Complete(query);
-            }
+            readGate.Release();
         }
     }
 
@@ -8241,7 +8251,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 SandboxPolicyDetails = validSandbox ? ReadSandboxPolicyDetails(sandbox, sandboxMode) : null,
                 ScopeFingerprint = validSandbox && validRoots && workspaceRoot is not null
                     ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                        Encoding.UTF8.GetBytes(workspaceRoot.Length + ":" + workspaceRoot + sandbox.GetRawText())))
+                        Encoding.UTF8.GetBytes(workspaceRoot.Length + ":" + workspaceRoot + CanonicalizeJson(sandbox))))
                     : null,
                 ActivePermissionProfile = activePermissionProfile,
                 ApprovalPolicy = policy,
@@ -8251,6 +8261,72 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             hasSandbox ? sandbox.Clone() : null,
             malformedProfile,
             workspaceRoot);
+    }
+
+    private static string CanonicalizeJson(JsonElement value)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            WriteCanonicalJson(writer, value);
+        }
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    private static void WriteCanonicalJson(Utf8JsonWriter writer, JsonElement value)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (JsonProperty property in value.EnumerateObject().OrderBy(property => property.Name, StringComparer.Ordinal))
+                {
+                    writer.WritePropertyName(property.Name);
+                    WriteCanonicalJson(writer, property.Value);
+                }
+
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (JsonElement item in value.EnumerateArray())
+                {
+                    WriteCanonicalJson(writer, item);
+                }
+
+                writer.WriteEndArray();
+                break;
+            case JsonValueKind.String:
+                writer.WriteStringValue(value.GetString());
+                break;
+            case JsonValueKind.Number:
+                if (value.TryGetInt64(out long integer))
+                {
+                    writer.WriteNumberValue(integer);
+                }
+                else if (value.TryGetDecimal(out decimal decimalValue))
+                {
+                    writer.WriteNumberValue(decimalValue);
+                }
+                else
+                {
+                    writer.WriteNumberValue(value.GetDouble());
+                }
+
+                break;
+            case JsonValueKind.True:
+                writer.WriteBooleanValue(true);
+                break;
+            case JsonValueKind.False:
+                writer.WriteBooleanValue(false);
+                break;
+            case JsonValueKind.Null:
+                writer.WriteNullValue();
+                break;
+            default:
+                throw new InvalidOperationException("A validated sandbox value contained unsupported JSON.");
+        }
     }
 
     private static string? ReadSandboxPolicyDetails(JsonElement sandbox, string? mode)
@@ -9037,7 +9113,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             return;
         }
 
-        TryStoreMcpAuthStatus(context, key, new McpServerAuthStatus
+        var status = new McpServerAuthStatus
         {
             ServerName = key.ServerName,
             DisplayServerName = redactor.Redact(key.ServerName) ?? string.Empty,
@@ -9049,7 +9125,22 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             Message = state.Value == InteractionAuthState.ReauthenticationRequired
                 ? LocalizedStrings.Get("Diagnostics.McpStartup.ReauthenticationRequired")
                 : null,
-        });
+        };
+        // ReadMcpServers calls this while holding McpOAuthCompletionLock.
+        bool hasActiveAttempt = context.McpOAuthOperations.Values.Any(operation =>
+            operation.RegistrationKey == key && !operation.Completed && !operation.RequestCanceled);
+        if (context.McpAuthStatuses.TryGetValue(key, out McpServerAuthStatus? existing)
+            && existing.State == InteractionAuthState.LoginPending && hasActiveAttempt)
+        {
+            // Inventory can describe readiness while an OAuth attempt is still in flight.
+            // Keep its link and origin until the attempt's completion notification resolves it.
+            status.State = existing.State;
+            status.Message = existing.Message;
+            status.OriginDisplay = existing.OriginDisplay;
+            status.OpenAuthorizationActionId = existing.OpenAuthorizationActionId;
+        }
+
+        TryStoreMcpAuthStatus(context, key, status);
     }
 
     private static bool TryReadMcpEnvironmentId(JsonElement server, out string? environmentId)
@@ -10176,6 +10267,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public Lock InteractionAuthLock { get; } = new();
         public Lock McpOAuthCompletionLock { get; } = new();
         public McpStatusReadOrder McpStatusOrder { get; } = new();
+        private ConcurrentDictionary<string, SemaphoreSlim> McpStatusReadGates { get; } = new(StringComparer.Ordinal);
+        public SemaphoreSlim GetMcpStatusReadGate(string? threadId)
+            => McpStatusReadGates.GetOrAdd(threadId ?? string.Empty, static _ => new SemaphoreSlim(1, 1));
         public long PermissionRevision;
         public long ThreadSelectionRevision;
         public bool ThreadSelectionPending;

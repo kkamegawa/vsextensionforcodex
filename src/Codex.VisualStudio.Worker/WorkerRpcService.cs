@@ -3160,6 +3160,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         Message = accountStatus.Message,
         WorkspaceId = accountStatus.WorkspaceId,
         WorkspaceName = accountStatus.WorkspaceName,
+        RecoveryOwnerIdentity = accountStatus.RecoveryOwnerIdentity,
         SecuritySetupNotice = accountStatus.SecuritySetupNotice is { } notice
             ? new AccountSecuritySetupNotice
             {

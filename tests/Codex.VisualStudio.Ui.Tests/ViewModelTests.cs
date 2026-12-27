@@ -7149,7 +7149,7 @@ public sealed partial class ViewModelTests
     public async Task ChatViewModel_SendMessage_UsesAgentPresetForAgentMode()
     {
         var bridge = new FakeWorkerBridge();
-        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()))
         {
             SelectedThread = new ThreadSummary { Id = "thread-1" },
             SelectedModel = "gpt-5-codex",
@@ -10277,6 +10277,8 @@ public sealed partial class ViewModelTests
             Assert.IsTrue(unknown.IsDeliveryUnknown);
             StringAssert.Contains(unknown.DeliveryStatusText, "not retried");
 
+            Assert.IsTrue(vm.HasPermissionRecoveryHold, "An uncertain start must be reviewed before another send.");
+            await RunCommandAsync(vm.DiscardPermissionRecoveryCommand);
             bridge.StartTurnException = new StreamJsonRpc.RemoteInvocationException(
                 "The app-server returned an error while starting the turn.",
                 WorkerErrorCodes.UpstreamOperationFailed,
