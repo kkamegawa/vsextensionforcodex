@@ -1685,7 +1685,7 @@ public sealed class InteractionAuthenticationTests
     }
 
     [TestMethod]
-    public async Task McpInventory_PartialDoesNotUseAnObservationSupersededByANewerQuery()
+    public async Task McpInventory_RegistrationRefreshWaitsForPartialInventoryToFinish()
     {
         var clock = new InventoryTimeProvider();
         var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1748,13 +1748,14 @@ public sealed class InteractionAuthenticationTests
             ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
         }, cancellation.Token);
 #pragma warning disable VSTHRD003 // The test controls the newer query and inventory deadline.
-        await thirdStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(thirdStarted.Task.IsCompleted, "A matching registration must wait for the current inventory.");
         clock.Advance(TimeSpan.FromSeconds(1));
         McpServerListResult partial = await inventory.WaitAsync(TimeSpan.FromSeconds(5));
+        await thirdStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 #pragma warning restore VSTHRD003
         McpServerStatusInfo docs = partial.Servers.Single();
         Assert.IsTrue(partial.IsPartial);
-        Assert.AreEqual(McpRuntimeStatus.Unknown, docs.RuntimeStatus);
+        Assert.AreEqual(McpRuntimeStatus.Connected, docs.RuntimeStatus, "The ready notification is still current until the queued read starts.");
         Assert.IsFalse(docs.IsRuntimeStatusConfirmed);
         Assert.AreEqual(string.Empty, docs.AuthStatus);
         Assert.AreEqual(0, docs.ToolNames.Count);
