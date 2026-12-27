@@ -298,6 +298,76 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ThreadApproval_FirstSendCannotDispatchAfterPermissionSelectionChangesDuringCreation()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var creation = new TaskCompletionSource<ThreadSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // The fake deliberately delays the new-thread response.
+        var bridge = new FakeWorkerBridge { StartThreadHandler = (_, _) => creation.Task };
+#pragma warning restore VSTHRD003
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace);
+        await PublishApprovalOwnerAsync(bridge);
+
+        vm.ComposerText = "first message";
+        Task send = SendMessageAsync(vm, "first message", clearComposer: true);
+        try
+        {
+            await WaitForAsync(() => bridge.StartThreadCallCount == 1);
+            vm.SelectedApprovalModeId = "auto";
+            await AwaitApprovalOperationsAsync(vm);
+        }
+        finally
+        {
+            creation.TrySetResult(new ThreadSummary { Id = "permission-changed-thread" });
+        }
+
+        await send.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.IsNull(vm.SelectedThread,
+            "A completed creation must not adopt a thread after the requested permission mode changed.");
+        Assert.AreEqual("first message", vm.ComposerText, "The unsent draft must remain available.");
+        Assert.IsTrue(vm.Threads.Any(thread => thread.Id == "permission-changed-thread"),
+            "The created conversation remains available in history.");
+        Assert.AreEqual(0, bridge.StartTurnCallCount,
+            "The first message cannot dispatch with the permission mode selected after creation began.");
+    }
+
+    [TestMethod]
+    public async Task ThreadApproval_PassiveSelectionRestoreDoesNotInvalidatePendingCreation()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var store = new FailingApprovalSelectionStore(workspace.StoreDirectory) { DelayFirstLoad = true };
+        var creation = new TaskCompletionSource<ThreadSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // The fake deliberately delays the new-thread response.
+        var bridge = new FakeWorkerBridge { StartThreadHandler = (_, _) => creation.Task };
+#pragma warning restore VSTHRD003
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace, selectionStore: store);
+        await PublishApprovalOwnerAsync(bridge);
+        vm.SelectedThread = new ThreadSummary { Id = "restore-source-thread" };
+        try
+        {
+            await WaitForAsync(() => store.LoadCalls == 1);
+            Task create = RunCommandAsync(vm.NewThreadCommand);
+            await WaitForAsync(() => bridge.StartThreadCallCount == 1);
+            store.CompleteDelayedLoad(new ThreadApprovalSelectionResult("auto", ThreadApprovalSelectionStatus.Available));
+            await AwaitApprovalOperationsAsync(vm);
+            Assert.AreEqual("auto", vm.SelectedApprovalModeId,
+                "The passive restore is applied while the source conversation is still selected.");
+            creation.TrySetResult(new ThreadSummary { Id = "passive-restore-created-thread" });
+            await create.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            creation.TrySetResult(new ThreadSummary { Id = "passive-restore-created-thread" });
+            store.CompleteDelayedLoad(new ThreadApprovalSelectionResult("auto", ThreadApprovalSelectionStatus.Available));
+        }
+
+        Assert.AreEqual("passive-restore-created-thread", vm.SelectedThread?.Id,
+            "A passive store restore cannot invalidate a new conversation that is already being created.");
+        Assert.AreEqual("ask", vm.SelectedApprovalModeId,
+            "Permission selection remains scoped to its source conversation; the new conversation starts with the default mode.");
+    }
+
+    [TestMethod]
     public async Task ThreadApproval_FirstSendOnNewThreadDoesNotLoadAnExistingSelection()
     {
         using var workspace = new ApprovalSelectionWorkspace();

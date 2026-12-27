@@ -5,6 +5,7 @@ namespace Codex.VisualStudio.Extension;
 public sealed partial class ChatViewModel
 {
     private readonly IThreadApprovalSelectionStore threadApprovalSelectionStore;
+    private readonly object threadApprovalSelectionGate = new();
     private readonly Lock threadApprovalOperationGate = new();
     private readonly Dictionary<string, string> explicitThreadApprovalSelections = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> lastNonFullThreadApprovalSelections = new(StringComparer.Ordinal);
@@ -30,6 +31,7 @@ public sealed partial class ChatViewModel
     private long acceptedPermissionProfileCatalogSequence;
     private long threadApprovalAccountRefreshSequence;
     private long threadApprovalSelectionRevision;
+    private long userThreadApprovalSelectionRevision;
     private long threadApprovalSaveSequence;
     private long? pendingThreadApprovalSave;
     private bool threadApprovalSelectionLoading;
@@ -109,6 +111,14 @@ public sealed partial class ChatViewModel
     }
 
     private void ResetThreadApprovalSession(bool discardPendingDeletions = false)
+    {
+        lock (threadApprovalSelectionGate)
+        {
+            ResetThreadApprovalSessionCore(discardPendingDeletions);
+        }
+    }
+
+    private void ResetThreadApprovalSessionCore(bool discardPendingDeletions)
     {
         CancellationTokenSource previous;
         bool modesChanged;
@@ -315,6 +325,14 @@ public sealed partial class ChatViewModel
     }
     private void OnThreadApprovalAccountChanged(AccountStatus account)
     {
+        lock (threadApprovalSelectionGate)
+        {
+            OnThreadApprovalAccountChangedCore(account);
+        }
+    }
+
+    private void OnThreadApprovalAccountChangedCore(AccountStatus account)
+    {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         if (!IsConnectedState(Status.State))
         {
@@ -432,7 +450,35 @@ public sealed partial class ChatViewModel
         return null;
     }
 
+    private bool TryApplyRestoredThreadApprovalSelection(
+        OwnerSnapshot owner,
+        string threadId,
+        long generation,
+        long revision,
+        ThreadApprovalSelectionResult result)
+    {
+        lock (threadApprovalSelectionGate)
+        {
+            if (!IsThreadApprovalContextCurrent(owner, threadId, generation, revision))
+            {
+                return false;
+            }
+
+            RefreshThreadApprovalSelectionCore(restored: result);
+            return true;
+        }
+    }
+
     private void RefreshThreadApprovalSelection(
+        string? boundModeId = null, bool boundFullConfirmed = false, ThreadApprovalSelectionResult? restored = null, bool isNewThread = false)
+    {
+        lock (threadApprovalSelectionGate)
+        {
+            RefreshThreadApprovalSelectionCore(boundModeId, boundFullConfirmed, restored, isNewThread);
+        }
+    }
+
+    private void RefreshThreadApprovalSelectionCore(
         string? boundModeId = null, bool boundFullConfirmed = false, ThreadApprovalSelectionResult? restored = null, bool isNewThread = false)
     {
         threadApprovalSelectionRevision++;
@@ -497,14 +543,8 @@ public sealed partial class ChatViewModel
                             result = new(null, ThreadApprovalSelectionStatus.StorageUnavailable);
                         }
                         bool applied = false;
-                        await OnUiAsync(() =>
-                        {
-                            if (IsThreadApprovalContextCurrent(owner, threadId, generation, revision))
-                            {
-                                RefreshThreadApprovalSelection(restored: result);
-                                applied = true;
-                            }
-                        }).ConfigureAwait(false);
+                        await OnUiAsync(() => applied = TryApplyRestoredThreadApprovalSelection(
+                            owner, threadId, generation, revision, result)).ConfigureAwait(false);
                         if (applied)
                         {
                             _ = DrainSlashQueuesAsync(threadId);
@@ -679,44 +719,47 @@ public sealed partial class ChatViewModel
             bool applied = false;
             await OnUiAsync(() =>
             {
-                if (!IsCurrentOwner(owner) || generation != Interlocked.Read(ref selectedThreadGeneration)
-                    || !string.Equals(threadId, SelectedThread?.Id, StringComparison.Ordinal)
-                    || pendingThreadApprovalSave != sequence)
+                lock (threadApprovalSelectionGate)
                 {
-                    return;
+                    if (!IsCurrentOwner(owner) || generation != Interlocked.Read(ref selectedThreadGeneration)
+                        || !string.Equals(threadId, SelectedThread?.Id, StringComparison.Ordinal)
+                        || pendingThreadApprovalSave != sequence)
+                    {
+                        return;
+                    }
+                    pendingThreadApprovalSave = null;
+                    if (result.Status == ThreadApprovalSelectionStatus.Deleted)
+                    {
+                        deletedApprovalThreads.Add(threadId);
+                        explicitThreadApprovalSelections.Remove(threadId);
+                        selectedApprovalMode = null;
+                        threadApprovalSelectionRequiresChoice = true;
+                        threadApprovalSelectionRevision++;
+                        ClearApprovalModeConfirmation();
+                        threadApprovalSelectionWarning = "This conversation's permission selection was deleted.";
+                        ShowSlashStatusOnUi(threadApprovalSelectionWarning);
+                    }
+                    else if (result.Status == ThreadApprovalSelectionStatus.InvalidSelection || result.ApprovalModeId is null)
+                    {
+                        explicitThreadApprovalSelections.Remove(threadId);
+                        selectedApprovalMode = null;
+                        threadApprovalSelectionRequiresChoice = true;
+                        threadApprovalSelectionRevision++;
+                        ClearApprovalModeConfirmation();
+                        threadApprovalSelectionWarning = result.Status == ThreadApprovalSelectionStatus.InvalidSelection
+                            ? "Select a valid permission mode before sending."
+                            : "The permission selection could not be verified. Select a mode to retry.";
+                        ShowSlashStatusOnUi(threadApprovalSelectionWarning);
+                    }
+                    else if (result.Status is not (ThreadApprovalSelectionStatus.Available or ThreadApprovalSelectionStatus.SessionOnly))
+                    {
+                        threadApprovalSelectionWarning = "The permission selection could not be saved and will apply only in this session.";
+                        ShowSlashStatusOnUi(threadApprovalSelectionWarning);
+                    }
+                    NotifyThreadApprovalPresentation();
+                    RaiseCommandStates();
+                    applied = true;
                 }
-                pendingThreadApprovalSave = null;
-                if (result.Status == ThreadApprovalSelectionStatus.Deleted)
-                {
-                    deletedApprovalThreads.Add(threadId);
-                    explicitThreadApprovalSelections.Remove(threadId);
-                    selectedApprovalMode = null;
-                    threadApprovalSelectionRequiresChoice = true;
-                    threadApprovalSelectionRevision++;
-                    ClearApprovalModeConfirmation();
-                    threadApprovalSelectionWarning = "This conversation's permission selection was deleted.";
-                    ShowSlashStatusOnUi(threadApprovalSelectionWarning);
-                }
-                else if (result.Status == ThreadApprovalSelectionStatus.InvalidSelection || result.ApprovalModeId is null)
-                {
-                    explicitThreadApprovalSelections.Remove(threadId);
-                    selectedApprovalMode = null;
-                    threadApprovalSelectionRequiresChoice = true;
-                    threadApprovalSelectionRevision++;
-                    ClearApprovalModeConfirmation();
-                    threadApprovalSelectionWarning = result.Status == ThreadApprovalSelectionStatus.InvalidSelection
-                        ? "Select a valid permission mode before sending."
-                        : "The permission selection could not be verified. Select a mode to retry.";
-                    ShowSlashStatusOnUi(threadApprovalSelectionWarning);
-                }
-                else if (result.Status is not (ThreadApprovalSelectionStatus.Available or ThreadApprovalSelectionStatus.SessionOnly))
-                {
-                    threadApprovalSelectionWarning = "The permission selection could not be saved and will apply only in this session.";
-                    ShowSlashStatusOnUi(threadApprovalSelectionWarning);
-                }
-                NotifyThreadApprovalPresentation();
-                RaiseCommandStates();
-                applied = true;
             }).ConfigureAwait(false);
             if (applied)
             {
@@ -742,6 +785,14 @@ public sealed partial class ChatViewModel
 
     private bool CanDispatchThreadApproval(ThreadApprovalDispatchFence fence)
     {
+        lock (threadApprovalSelectionGate)
+        {
+            return CanDispatchThreadApprovalCore(fence);
+        }
+    }
+
+    private bool CanDispatchThreadApprovalCore(ThreadApprovalDispatchFence fence)
+    {
         bool isChat = string.Equals(SelectedMode, "Chat", StringComparison.Ordinal);
         bool usesReported = !isChat && permissionRecovery.UsesReported(fence.ThreadId, GetSelectedEffectivePermissions());
         return IsCurrentOwner(fence.Owner)
@@ -761,6 +812,14 @@ public sealed partial class ChatViewModel
 
     private ThreadApprovalDispatchFence? CaptureThreadApprovalDispatch(string threadId)
     {
+        lock (threadApprovalSelectionGate)
+        {
+            return CaptureThreadApprovalDispatchCore(threadId);
+        }
+    }
+
+    private ThreadApprovalDispatchFence? CaptureThreadApprovalDispatchCore(string threadId)
+    {
         if (string.Equals(SelectedThread?.Id, threadId, StringComparison.Ordinal))
         {
             EnsureCustomThreadConfirmation();
@@ -769,7 +828,7 @@ public sealed partial class ChatViewModel
         bool usesReported = !isChat && permissionRecovery.UsesReported(threadId, GetSelectedEffectivePermissions());
         var fence = new ThreadApprovalDispatchFence(CaptureOwnerSnapshot(), threadId,
             Interlocked.Read(ref selectedThreadGeneration), threadApprovalSelectionRevision, isChat, usesReported);
-        return CanDispatchThreadApproval(fence) ? fence : null;
+        return CanDispatchThreadApprovalCore(fence) ? fence : null;
     }
 
     private void EnsureCustomThreadConfirmation()
