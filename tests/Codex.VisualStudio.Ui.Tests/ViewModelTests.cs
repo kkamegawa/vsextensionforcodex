@@ -2127,6 +2127,7 @@ public sealed partial class ViewModelTests
         WorkerStatus owner = OwnerStatus("question-status-thread-owner", 1, 1);
         owner.State = WorkerConnectionState.WaitingForApproval;
         owner.ThreadId = "question-status-thread";
+        owner.TurnId = "question-status-turn";
         await bridge.PublishStateAsync(owner);
         MethodInfo requested = typeof(ChatViewModel).GetMethod(
             "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -2242,6 +2243,44 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(vm.HasActiveApproval);
         await (Task)resolved.Invoke(vm, [Notification("req-2")])!;
         Assert.IsFalse(vm.HasActiveApproval);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ConcurrentApprovalNotificationsDoNotSuppressAResponse()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "approval-enumeration-race-owner"));
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(MakeApprovalRequest("approval-race-target"), vm.Status)])!;
+        ApprovalViewModel approval = vm.ActiveApproval
+            ?? throw new AssertFailedException("The initial approval request should create a card.");
+
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task[] incomingRequests = Enumerable.Range(0, 512)
+            .Select(index => Task.Run(async () =>
+            {
+#pragma warning disable VSTHRD003 // This task is released by the test's concurrency barrier.
+                await start.Task;
+#pragma warning restore VSTHRD003
+                await (Task)requested.Invoke(vm, [Notification(
+                    MakeApprovalRequest($"approval-race-{index}"), vm.Status)])!;
+            }))
+            .ToArray();
+        Task resolution = Task.Run(async () =>
+        {
+#pragma warning disable VSTHRD003 // This task is released by the test's concurrency barrier.
+            await start.Task;
+#pragma warning restore VSTHRD003
+            await RunCommandAsync(approval.AcceptCommand);
+        });
+        start.SetResult();
+        await Task.WhenAll(incomingRequests.Append(resolution));
+
+        Assert.AreEqual(1, bridge.ResolveApprovalRequests.Count(request => request.RequestId == "approval-race-target"),
+            "Concurrent card additions cannot invalidate the response's current-card snapshot.");
+        Assert.IsTrue(approval.IsResolved);
     }
 
     [TestMethod]
@@ -2501,6 +2540,30 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(1, bridge.ResolvePermissionSelectionRequests.Count);
         Assert.AreEqual(1, bridge.ResolveMcpElicitationRequests.Count);
         Assert.AreEqual(0, vm.PendingInteractions.Count);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_NewConversationAdoptsThreadlessServerQuestions()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "first-conversation-question-owner"));
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(
+            MakeUserInputRequest("first-conversation-threadless-question", null), vm.Status)])!;
+        UserInputViewModel question = vm.ActiveUserInput
+            ?? throw new AssertFailedException("A threadless server question should be visible before the first conversation is created.");
+        Assert.AreEqual(string.Empty, question.ThreadId);
+
+        await RunCommandAsync(vm.NewThreadCommand);
+
+        ThreadSummary createdThread = vm.SelectedThread
+            ?? throw new AssertFailedException("New conversation should select its created thread.");
+        Assert.AreSame(question, vm.ActiveUserInput,
+            "The question received before the first conversation remains in the transcript after creation.");
+        Assert.AreEqual(createdThread.Id, question.ThreadId,
+            "Creation must adopt the threadless server question into the created conversation before projecting cards.");
     }
 
     [TestMethod]
@@ -3163,6 +3226,33 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_WaitingWithoutTurnIdUsesSelectedConversationForThreadlessQuestion()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "waiting-without-turn-question-owner"));
+        var threadA = new ThreadSummary { Id = "waiting-without-turn-status-thread" };
+        var threadB = new ThreadSummary { Id = "waiting-without-turn-selected-thread" };
+        vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.WaitingForApproval,
+            ThreadId = threadA.Id,
+            TurnId = null,
+            Target = vm.Status.Target?.Clone(),
+        });
+
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)requested.Invoke(vm, [Notification(
+            MakeUserInputRequest("waiting-without-turn-question", null), vm.Status)])!;
+
+        Assert.AreEqual(threadB.Id, vm.ActiveUserInput?.ThreadId,
+            "WaitingForApproval without a turn id is not enough to route a threadless request to a stale status thread.");
+    }
+
+    [TestMethod]
     public async Task McpElicitation_DefaultValuesArePrefilledButOnlySubmittedExplicitly()
     {
         McpElicitationRequest request = new()
@@ -3344,6 +3434,42 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(vm.CanDismiss);
         Assert.IsFalse(vm.DismissCommand.CanExecute);
         Assert.IsTrue(changedProperties.Contains(nameof(vm.CanDismiss), StringComparer.Ordinal));
+    }
+
+    [TestMethod]
+    public async Task McpAuthPresentation_PreservesLiveAuthorizationActionsAfterFailedStartResponse()
+    {
+        string? dismissedOperationId = null;
+        string? openedActionId = null;
+        var presentation = new McpServerAuthPresentationViewModel(
+            new McpServerAuthStatus { ServerName = "docs", State = InteractionAuthState.LoginPending },
+            new SafeMarkdownService(),
+            _ => Task.CompletedTask,
+            operationId =>
+            {
+                dismissedOperationId = operationId;
+                return Task.CompletedTask;
+            },
+            actionId =>
+            {
+                openedActionId = actionId;
+                return Task.CompletedTask;
+            });
+
+        presentation.Update(new McpOAuthLoginStatus
+        {
+            OperationId = "live-operation",
+            ServerName = "docs",
+            State = InteractionAuthState.Failed,
+            OpenAuthorizationActionId = "live-action",
+        }, new SafeMarkdownService());
+
+        Assert.IsTrue(presentation.CanDismiss);
+        Assert.IsTrue(presentation.CanOpenAuthorization);
+        await RunCommandAsync(presentation.OpenAuthorizationCommand);
+        await RunCommandAsync(presentation.DismissCommand);
+        Assert.AreEqual("live-action", openedActionId);
+        Assert.AreEqual("live-operation", dismissedOperationId);
     }
 
     [TestMethod]
@@ -5591,6 +5717,29 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_PlanDeltaWithErrorReasonKeepsPlanContent()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.PlanDelta,
+            ItemId = "error-reason-plan-item",
+            TurnId = "error-reason-plan-turn",
+            ErrorReason = "rateLimitExceeded",
+            PlanDelta = new TurnPlanDeltaEvent
+            {
+                ThreadId = "test-thread",
+                TurnId = "error-reason-plan-turn",
+                ItemId = "error-reason-plan-item",
+                Text = "Draft plan",
+            },
+        });
+
+        ChatItemViewModel plan = vm.Items.Single(item => item.ItemId == "error-reason-plan-item");
+        Assert.AreEqual("Draft plan", plan.PlanDeltaText);
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_FinalPlanReplacesProvisionalDeltaAndIgnoresLateDelta()
     {
         using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
@@ -5709,6 +5858,102 @@ public sealed partial class ViewModelTests
         StringAssert.Contains(item.Text, "streamed reasoning");
         Assert.AreEqual(0, item.ArtifactParts.Count);
         Assert.IsTrue(item.IsHistoryCompleted);
+    }
+
+    [TestMethod]
+    [DataRow(ConversationEventKind.Error)]
+    [DataRow(ConversationEventKind.TurnCompleted)]
+    public void ChatViewModel_ErrorReasonWithFallbackOnlyPartsBypassesArtifactHandling(ConversationEventKind kind)
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+        var value = new ConversationEvent
+        {
+            Kind = kind,
+            ItemId = "fallback-error-item",
+            ErrorReason = "rateLimitExceeded",
+            Parts = [new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Unsupported diagnostic placeholder." }],
+        };
+        MethodInfo method = typeof(ChatViewModel).GetMethod("ApplyDailyUseEvent", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        bool handledAsDailyUseArtifact = (bool)method.Invoke(vm, [value, Notification(value)])!;
+
+        Assert.IsFalse(handledAsDailyUseArtifact, "Error details must continue to the conversation diagnostic path.");
+        Assert.AreEqual(0, vm.Items.Count, "An error placeholder must not create a Result row.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_FallbackCompletionWithErrorReasonCompletesStreamedItemAndKeepsArtifacts()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ReasoningSummaryDelta,
+            ThreadId = "fallback-error-thread",
+            TurnId = "fallback-error-turn",
+            ItemId = "fallback-error-streamed-item",
+            Text = "streamed reasoning",
+        });
+
+        ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "fallback-error-streamed-item");
+        Assert.IsFalse(item.IsHistoryCompleted, "The streamed item should still be active before its fallback completion.");
+        item.ArtifactParts.Add(new ArtifactPartPresentationViewModel(
+            new ArtifactPart { Kind = ArtifactPartKind.File, DisplayName = "streamed-result.txt" },
+            new SafeMarkdownService(),
+            static (_, _) => Task.CompletedTask));
+
+        var diagnosticLines = new List<string>();
+        using (ExtensionDiagnostics.CaptureWrites(diagnosticLines.Add))
+        {
+            await RaiseConversationEventAsync(vm, new ConversationEvent
+            {
+                Kind = ConversationEventKind.ItemCompleted,
+                ThreadId = "fallback-error-thread",
+                TurnId = "fallback-error-turn",
+                ItemId = "fallback-error-streamed-item",
+                ErrorReason = "rateLimitExceeded",
+                Parts = [new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Unsupported completion details." }],
+            });
+        }
+
+        Assert.IsTrue(diagnosticLines.Any(line =>
+            line.Contains("[event] ItemCompleted", StringComparison.Ordinal)
+            && line.Contains("reason=rateLimitExceeded", StringComparison.Ordinal)));
+        Assert.IsTrue(item.IsHistoryCompleted);
+        StringAssert.Contains(item.Text, "streamed reasoning");
+        Assert.AreEqual(1, item.ArtifactParts.Count);
+        Assert.AreEqual("streamed-result.txt", item.ArtifactParts[0].DisplayName);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ErrorReasonWithMixedPartsRetainsSupportedArtifact()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ThreadId = "mixed-error-thread",
+            TurnId = "mixed-error-turn",
+            ItemId = "mixed-error-item",
+            Text = "Visible result",
+            ErrorReason = "rateLimitExceeded",
+            Parts =
+            [
+                new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Unsupported live item details." },
+                new ArtifactPart
+                {
+                    Kind = ArtifactPartKind.File,
+                    DisplayName = "result.txt",
+                    ActionId = "open-result",
+                    AllowedActions = [ArtifactActionKind.Open],
+                },
+            ],
+        });
+
+        ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "mixed-error-item");
+        Assert.AreEqual(1, item.ArtifactParts.Count);
+        Assert.AreEqual("File", item.ArtifactParts[0].KindText);
+        Assert.AreEqual("result.txt", item.ArtifactParts[0].DisplayName);
+        StringAssert.Contains(item.Text, "Visible result");
     }
 
     [TestMethod]
@@ -7448,6 +7693,34 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(line.Contains("boom", StringComparison.Ordinal));
         Assert.IsFalse(line.Contains('\n'), "A diagnostic must occupy a single Output line.");
         Assert.IsFalse(line.Contains('\r'), "A diagnostic must occupy a single Output line.");
+    }
+
+    [TestMethod]
+    public void ConversationEventPresentation_FormatDiagnostic_Error_IncludesReasonWhenTextIsMissing()
+    {
+        string line = ConversationEventPresentation.FormatDiagnostic(new ConversationEvent
+        {
+            Kind = ConversationEventKind.Error,
+            ErrorReason = "rateLimitExceeded",
+            Parts = [new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Unsupported diagnostic placeholder." }],
+        });
+
+        Assert.AreEqual("[codex-error] reason=rateLimitExceeded", line);
+    }
+
+    [TestMethod]
+    public void ConversationEventPresentation_FormatDiagnostic_ErrorReasonIsSanitizedBeforeOutput()
+    {
+        string line = ConversationEventPresentation.FormatDiagnostic(new ConversationEvent
+        {
+            Kind = ConversationEventKind.Error,
+            ErrorReason = "access_token=private-value",
+        });
+
+        string sanitized = ExtensionDiagnostics.Sanitize(line);
+
+        Assert.IsFalse(sanitized.Contains("private-value", StringComparison.Ordinal));
+        StringAssert.Contains(sanitized, "access_token=[REDACTED]");
     }
 
     [TestMethod]
@@ -12815,6 +13088,16 @@ public sealed partial class ViewModelTests
         return (Task)method.Invoke(viewModel, [new ConnectionRecoveryResult(outcome, 1, WorkerRecoveryFailureKind.None)])!;
     }
 
+    private static SlashCommandInvocation CreateTestPlanInvocation(string prompt)
+    {
+        if (!new SlashCommandCatalog().TryFind("plan", out SlashCommandDefinition? definition) || definition is null)
+        {
+            throw new InvalidOperationException("The Plan slash command definition is unavailable.");
+        }
+
+        return new SlashCommandInvocation(definition, prompt, $"/plan {prompt}");
+    }
+
     private static async Task<bool> InvokeExecutePlanAsync(ChatViewModel viewModel, string? threadId, string prompt)
     {
         await PrepareLegacyThreadApprovalAsync(viewModel);
@@ -12822,7 +13105,7 @@ public sealed partial class ViewModelTests
             ?? throw new InvalidOperationException("Could not find ExecutePlanAsync.");
         FieldInfo fence = typeof(ChatViewModel).GetField("goalStopFenceVersion", BindingFlags.NonPublic | BindingFlags.Instance)
             ?? throw new InvalidOperationException("Could not find goalStopFenceVersion.");
-        Task<bool> execution = (Task<bool>)method.Invoke(viewModel, [threadId, prompt, (long)fence.GetValue(viewModel)!])!;
+        Task<bool> execution = (Task<bool>)method.Invoke(viewModel, [threadId, CreateTestPlanInvocation(prompt), (long)fence.GetValue(viewModel)!])!;
         return await execution.ConfigureAwait(false);
     }
 
@@ -14199,12 +14482,12 @@ public sealed partial class ViewModelTests
 
         // A Stop that starts while /plan awaits its request advances the fence.
         fence.SetValue(vm, captured + 1);
-        bool staleStarted = await (Task<bool>)executePlan.Invoke(vm, [threadId, "plan the change", captured])!;
+        bool staleStarted = await (Task<bool>)executePlan.Invoke(vm, [threadId, CreateTestPlanInvocation("plan the change"), captured])!;
 
         Assert.IsFalse(staleStarted);
         Assert.AreEqual(0, bridge.StartTurnCallCount, "A dequeued /plan never starts a turn after a Stop began.");
 
-        bool currentStarted = await (Task<bool>)executePlan.Invoke(vm, [threadId, "plan the change", captured + 1])!;
+        bool currentStarted = await (Task<bool>)executePlan.Invoke(vm, [threadId, CreateTestPlanInvocation("plan the change"), captured + 1])!;
         Assert.IsTrue(currentStarted);
         Assert.AreEqual(1, bridge.StartTurnCallCount);
     }

@@ -6101,6 +6101,49 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task StartReviewNewThread_SelectionChangedAfterReviewStartPreservesStartedResult()
+    {
+        var reviewStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reviewResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection();
+        int threadStarts = 0;
+        await using CodexSessionService service = await StartSourceThreadForReviewAsync(
+            connection,
+            ReviewThreadResponse("thread-review"));
+        connection.AsyncHandler = (method, parameters, _) =>
+        {
+            if (method == "review/start")
+            {
+                reviewStarted.TrySetResult();
+                return reviewResponse.Task;
+            }
+
+            if (method == "thread/start" && Interlocked.Increment(ref threadStarts) > 1)
+            {
+                return Task.FromResult(ReviewThreadResponse("thread-new"));
+            }
+
+            return Task.FromResult(connection.Handler(method, parameters));
+        };
+
+        Task<StartReviewResult> review = service.StartReviewAsync(NewThreadReview(), CancellationToken.None);
+        await reviewStarted.Task;
+        ThreadSummary selected = await service.StartThreadAsync(CancellationToken.None);
+        reviewResponse.TrySetResult(JsonSerializer.SerializeToElement(new
+        {
+            turn = new { id = "review-turn" },
+        }));
+
+        StartReviewResult result = await review;
+        Assert.AreEqual("thread-new", selected.Id);
+        Assert.AreEqual("thread-new", service.ActiveThreadId);
+        Assert.AreEqual(ReviewStartOutcome.Started, result.Outcome);
+        Assert.AreEqual("thread-review", result.CreatedThread?.Id);
+        Assert.IsFalse(result.CreatedThread?.EffectiveApprovalState?.IsConfirmed ?? true,
+            "A stale review response must not publish permission evidence or replace the newer selection.");
+    }
+
+    [TestMethod]
     public async Task OldGenerationResponseAndNotificationCannotChangeCurrentState()
     {
         var requestStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
