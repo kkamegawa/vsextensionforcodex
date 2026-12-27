@@ -23,6 +23,7 @@ public sealed partial class ChatViewModel
     private readonly Dictionary<ChoicePromptTurnKey, ChoicePromptTurnCapture> choicePromptTurnCaptures = [];
     private readonly BoundedOrderedSet<ChoicePromptTurnKey> knownChoicePromptTurns = new(MaximumKnownChoicePromptTurns);
     private readonly BoundedOrderedSet<ChoicePromptTurnKey> activeChoicePromptTurns = new(MaximumTrackedChoicePromptTurns);
+    private readonly BoundedOrderedSet<ChoicePromptTurnKey> partiallyCompletedTurns = new(MaximumKnownChoicePromptTurns);
     private readonly BoundedOrderedSet<ChoicePromptTurnScope> retiredChoicePromptScopes = new(MaximumRetiredChoicePromptScopes);
     private long choicePromptCaptureSequence;
 
@@ -89,7 +90,18 @@ public sealed partial class ChatViewModel
         if (value.Kind == ConversationEventKind.TurnCompleted && turnId is null)
         {
             // A thread-only or identifier-free completion may belong to an older turn in that
-            // conversation. Never retire another turn by guessing from the only active candidate.
+            // conversation. Defer retirement until a different turn starts in that thread.
+            if (threadId is not null)
+            {
+                foreach (ChoicePromptTurnKey candidate in activeChoicePromptTurns.Entries.Concat(choicePromptTurnCaptures.Keys))
+                {
+                    if (candidate.Owner == owner && candidate.ThreadId == threadId)
+                    {
+                        partiallyCompletedTurns.Add(candidate);
+                    }
+                }
+            }
+
             key = default;
             return false;
         }
@@ -498,6 +510,7 @@ public sealed partial class ChatViewModel
             .ToArray())
         {
             knownChoicePromptTurns.Remove(key);
+            partiallyCompletedTurns.Remove(key);
             activeChoicePromptTurns.Remove(key);
         }
 
@@ -543,6 +556,17 @@ public sealed partial class ChatViewModel
         if (normalizedThreadId is null || normalizedTurnId is null)
         {
             return;
+        }
+
+        foreach (ChoicePromptTurnKey previous in partiallyCompletedTurns.Entries
+            .Where(key => key.Owner == owner && key.ThreadId == normalizedThreadId && key.TurnId != normalizedTurnId)
+            .ToArray())
+        {
+            partiallyCompletedTurns.Remove(previous);
+            activeChoicePromptTurns.Remove(previous);
+            choicePromptTurnCaptures.Remove(previous);
+            RetireChoicePromptTurnScope(owner, previous.ThreadId, previous.TurnId);
+            planModeTurnIds.Remove(new PlanTurnKey(previous.ThreadId, previous.TurnId));
         }
 
         retiredChoicePromptScopes.Remove(new ChoicePromptTurnScope(owner, normalizedThreadId, null));
@@ -706,6 +730,7 @@ public sealed partial class ChatViewModel
         choicePromptTurnCaptures.Clear();
         knownChoicePromptTurns.Clear();
         activeChoicePromptTurns.Clear();
+        partiallyCompletedTurns.Clear();
         retiredChoicePromptScopes.Clear();
     }
 }

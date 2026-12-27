@@ -10465,6 +10465,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 {
                     TrackChoicePromptTurn(eventOwner, completedChoicePromptTurn.ThreadId, completedChoicePromptTurn.TurnId, isActive: false);
                     activeChoicePromptTurns.Remove(completedChoicePromptTurn);
+                    partiallyCompletedTurns.Remove(completedChoicePromptTurn);
                     RetireChoicePromptTurnScope(
                         eventOwner,
                         completedChoicePromptTurn.ThreadId,

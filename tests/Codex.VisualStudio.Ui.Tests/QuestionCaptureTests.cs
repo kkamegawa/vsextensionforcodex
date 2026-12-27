@@ -1429,6 +1429,28 @@ public sealed partial class ViewModelTests
             "A partial completion scope must retire with the next TurnStarted event.");
         Assert.AreEqual("partial-turn-2", vm.ActiveUserInput?.SourceAgentMessageTurnId,
             "The visible question must come from the turn started after the partial completion.");
+
+        UserInputViewModel? current = vm.ActiveUserInput;
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ThreadId = threadId,
+            TurnId = "partial-turn-1",
+            ItemId = "partial-turn-question",
+            IsAgentMessage = true,
+            AgentMessageDisplayDecision = new AgentMessageDisplayDecision { Mode = AgentMessageDisplayMode.Show },
+            Text = "Apply the old change?\n1. Yes\n2. No",
+        });
+        await bridge.PublishConversationEventAsync(new ConversationEvent
+        {
+            Kind = ConversationEventKind.TurnCompleted,
+            ThreadId = threadId,
+            TurnId = "partial-turn-1",
+        });
+
+        Assert.AreSame(current, vm.ActiveUserInput);
+        Assert.AreEqual(1, vm.PendingInteractions.Count,
+            "Delayed events for the previous turn must not queue an obsolete question.");
     }
 
     [TestMethod]
