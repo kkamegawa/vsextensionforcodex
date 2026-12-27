@@ -2315,6 +2315,7 @@ public sealed class WorkerRpcServiceTests
 
         Assert.AreEqual(AccountState.SignedIn, status.State);
         Assert.AreEqual("Workspace", status.WorkspaceName);
+        Assert.IsFalse(string.IsNullOrWhiteSpace(status.RecoveryOwnerIdentity));
         Assert.AreEqual("account-1", status.SecuritySetupNotice?.AccountId);
         Assert.AreEqual("user-1", status.SecuritySetupNotice?.UserId);
         Assert.AreEqual("Secure this account", status.SecuritySetupNotice?.Title);
