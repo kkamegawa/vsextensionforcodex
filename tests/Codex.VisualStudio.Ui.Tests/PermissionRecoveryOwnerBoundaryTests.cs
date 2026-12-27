@@ -92,6 +92,34 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task PermissionRecovery_AnnouncementAccountRefreshCannotOverrideNewerAccount()
+    {
+        var read = new TaskCompletionSource<AccountStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // The test controls the pending account response.
+        var bridge = new FakeWorkerBridge { GetAccountStatusHandler = _ => read.Task };
+#pragma warning restore VSTHRD003
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("owner-a", 1, 4));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "account-a" });
+        var recovery = GetPrivateField<PermissionRecoveryState>(vm, "permissionRecovery")!;
+        recovery.Begin(Guid.NewGuid(), "thread-a", new StartTurnRequest
+        {
+            ThreadId = "thread-a",
+            ApprovalPolicy = "on-request",
+        }, new EffectiveApprovalState { ThreadId = "thread-a", ScopeFingerprint = "scope-a", IsConfirmed = true });
+
+        MethodInfo refresh = typeof(ChatViewModel).GetMethod("RefreshWorkspaceAnnouncementAccountAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        Task pending = (Task)refresh.Invoke(vm, null)!;
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "account-a" });
+        read.SetResult(new AccountStatus { State = AccountState.SignedIn });
+#pragma warning disable VSTHRD003 // The test waits for the reflected operation.
+        await pending;
+#pragma warning restore VSTHRD003
+        Assert.IsTrue(recovery.HasPendingChanges);
+        Assert.IsNull(GetPrivateField<object>(vm, "permissionRecoverySnapshot"));
+    }
+
+    [TestMethod]
     public void PermissionRecovery_ConfirmedResumeResolvesUnversionedConflict()
     {
         using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false,
@@ -240,7 +268,10 @@ public sealed partial class ViewModelTests
     [TestMethod]
     public async Task PermissionRecovery_UnknownOwnerQuarantinesPendingChangesAndQueues()
     {
-        var bridge = new FakeWorkerBridge();
+        var bridge = new FakeWorkerBridge
+        {
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "account-a" },
+        };
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         typeof(ChatViewModel).GetField("workingDirectory", BindingFlags.NonPublic | BindingFlags.Instance)!
             .SetValue(vm, "workspace");

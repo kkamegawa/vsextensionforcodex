@@ -34,6 +34,8 @@ public sealed class ExtensionSettings
 
     public string? SelectedRemoteProfileName { get; set; }
 
+    public List<string> DismissedWorkspaceAnnouncementKeys { get; set; } = [];
+
     private static string SettingsPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "Kkamegawa.CodexForVisualStudio",
@@ -64,7 +66,9 @@ public sealed class ExtensionSettings
         return new ExtensionSettings();
     }
 
-    public void Save()
+    public void Save() => _ = TrySave();
+
+    internal bool TrySave()
     {
         lock (SettingsGate)
         {
@@ -77,6 +81,7 @@ public sealed class ExtensionSettings
                 temporaryPath = Path.Combine(directory, $"settings.{Guid.NewGuid():N}.tmp");
                 File.WriteAllText(temporaryPath, JsonSerializer.Serialize(this));
                 File.Move(temporaryPath, path, overwrite: true);
+                return true;
             }
             catch (Exception ex)
             {
@@ -93,6 +98,8 @@ public sealed class ExtensionSettings
                     }
                 }
             }
+
+            return false;
         }
     }
 }
@@ -137,6 +144,19 @@ internal interface IExtensionSettingsStore
     ExtensionSettings Load();
 
     void Save(ExtensionSettings settings);
+
+    bool TrySave(ExtensionSettings settings)
+    {
+        try
+        {
+            Save(settings);
+            return true;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 }
 
 internal sealed class FileExtensionSettingsStore : IExtensionSettingsStore
@@ -144,4 +164,6 @@ internal sealed class FileExtensionSettingsStore : IExtensionSettingsStore
     public ExtensionSettings Load() => ExtensionSettings.Load();
 
     public void Save(ExtensionSettings settings) => settings.Save();
+
+    public bool TrySave(ExtensionSettings settings) => settings.TrySave();
 }

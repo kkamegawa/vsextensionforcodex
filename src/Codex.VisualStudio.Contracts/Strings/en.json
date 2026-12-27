@@ -73,5 +73,10 @@
   "ReasoningSummary.Status.Saved": "Saved for new conversations.",
   "ReasoningSummary.Error.RequiresCli174": "Reasoning summary selection requires Codex CLI 0.174.0 or later.",
   "ReasoningSummary.Error.ConfigUnavailable": "The app-server did not return effective configuration.",
-  "ReasoningSummary.Error.UnsupportedValue": "The app-server returned an unsupported reasoning summary value."
+  "ReasoningSummary.Error.UnsupportedValue": "The app-server returned an unsupported reasoning summary value.",
+  "WorkspaceAnnouncement.Title": "Workspace announcement",
+  "WorkspaceAnnouncement.Count": "{0} of {1}",
+  "WorkspaceAnnouncement.Dismiss": "Dismiss",
+  "WorkspaceAnnouncement.Next": "Next",
+  "WorkspaceAnnouncement.Stale": "Previously received announcement"
 }

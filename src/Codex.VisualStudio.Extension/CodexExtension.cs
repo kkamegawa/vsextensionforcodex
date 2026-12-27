@@ -40,6 +40,7 @@ internal sealed class CodexExtension : VSX.Extension
             displayName: ExtensionIdentity.DisplayName,
             description: ExtensionIdentity.Description)
         {
+            Preview = false,
             MoreInfo = ExtensionIdentity.MoreInfo,
             License = ExtensionIdentity.License,
             Icon = ExtensionIdentity.Icon,

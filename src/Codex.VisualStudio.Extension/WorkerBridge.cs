@@ -74,6 +74,18 @@ internal partial interface IWorkerBridge : IAsyncDisposable
 
     event Func<WorkerNotification<InteractionAuthStatus>, Task>? InteractionAuthStatusChanged;
 
+    event Func<WorkerNotification<ManagedWorkspaceAnnouncements>, Task>? WorkspaceAnnouncementsChanged
+    {
+        add { }
+        remove { }
+    }
+
+    Task<ManagedWorkspaceAnnouncements> GetWorkspaceAnnouncementsAsync(GetWorkspaceAnnouncementsRequest request, CancellationToken cancellationToken)
+        => Task.FromResult(new ManagedWorkspaceAnnouncements());
+
+    Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
+        => Task.FromResult(false);
+
     event Func<WorkerNotification<ContextCompactionEvent>, Task>? ContextCompacted;
 
     event Func<WorkerNotification<ReviewModeEvent>, Task>? ReviewModeChanged;
@@ -314,6 +326,8 @@ public sealed partial class WorkerBridge : IWorkerBridge, ICodexWorkerObserver
 
     public event Func<WorkerNotification<InteractionAuthStatus>, Task>? InteractionAuthStatusChanged;
 
+    public event Func<WorkerNotification<ManagedWorkspaceAnnouncements>, Task>? WorkspaceAnnouncementsChanged;
+
     public event Func<WorkerNotification<ContextCompactionEvent>, Task>? ContextCompacted;
 
     public event Func<WorkerNotification<ReviewModeEvent>, Task>? ReviewModeChanged;
@@ -407,6 +421,12 @@ public sealed partial class WorkerBridge : IWorkerBridge, ICodexWorkerObserver
             new object[] { request },
             cancellationToken).ConfigureAwait(false);
     }
+
+    public Task<ManagedWorkspaceAnnouncements> GetWorkspaceAnnouncementsAsync(GetWorkspaceAnnouncementsRequest request, CancellationToken cancellationToken)
+        => RequireRpc().InvokeWithCancellationAsync<ManagedWorkspaceAnnouncements>("worker/workspaceAnnouncements/read", new object[] { request }, cancellationToken);
+
+    public Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
+        => RequireRpc().InvokeWithCancellationAsync<bool>("worker/workspaceAnnouncements/validateDismissal", new object[] { request }, cancellationToken);
 
     public Task<AccountStatus> GetAccountStatusAsync(CancellationToken cancellationToken)
         => RequireRpc().InvokeWithCancellationAsync<AccountStatus>("worker/account/status", Array.Empty<object>(), cancellationToken);
@@ -808,6 +828,9 @@ public sealed partial class WorkerBridge : IWorkerBridge, ICodexWorkerObserver
 
     public Task OnUnsupportedInteractionAsync(WorkerNotification<UnsupportedInteractionNotice> notification, CancellationToken cancellationToken)
         => UnsupportedInteractionReceived?.Invoke(notification) ?? Task.CompletedTask;
+
+    public Task OnWorkspaceAnnouncementsChangedAsync(WorkerNotification<ManagedWorkspaceAnnouncements> notification, CancellationToken cancellationToken)
+        => WorkspaceAnnouncementsChanged?.Invoke(notification) ?? Task.CompletedTask;
 
     public Task OnInteractionAuthStatusChangedAsync(WorkerNotification<InteractionAuthStatus> notification, CancellationToken cancellationToken)
         => InteractionAuthStatusChanged?.Invoke(notification) ?? Task.CompletedTask;

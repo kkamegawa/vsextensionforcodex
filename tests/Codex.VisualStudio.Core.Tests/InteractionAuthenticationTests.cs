@@ -20,7 +20,9 @@ public sealed class InteractionAuthenticationTests
         Assert.AreEqual("initialize", connection.Requests[0].Method);
         Assert.AreEqual("account/gatewayOAuth/read", connection.Requests[1].Method);
         Assert.AreEqual("initialized", connection.Notifications[0].Method);
-        CollectionAssert.AreEqual(new[] { "request:initialize", "notification:initialized", "request:account/gatewayOAuth/read" }, connection.Trace.ToArray());
+        CollectionAssert.AreEqual(
+            new[] { "request:initialize", "notification:initialized", "request:account/gatewayOAuth/read" },
+            connection.Trace.Where(item => item != "request:configRequirements/read").ToArray());
         JsonElement capabilities = JsonSerializer.SerializeToElement(connection.Requests[0].Parameters).GetProperty("capabilities");
         Assert.IsTrue(capabilities.GetProperty("explicitGatewayOauth").GetBoolean());
     }

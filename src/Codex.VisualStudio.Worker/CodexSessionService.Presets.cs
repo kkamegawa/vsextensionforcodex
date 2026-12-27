@@ -178,6 +178,11 @@ public sealed partial class CodexSessionService
             };
         }
 
+        if (Volatile.Read(ref connectionContext) is { } context && IsCurrent(context))
+        {
+            context.Announcements.Refresh();
+        }
+
         return new WritePresetResult { Outcome = WritePresetOutcome.Written };
 
         static WritePresetResult Rejected(string message)
