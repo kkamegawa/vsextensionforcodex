@@ -74,11 +74,12 @@ public sealed partial class CodexSessionService
         ConnectionContext context,
         CancellationToken cancellationToken)
     {
-        JsonElement response = await SendRequiredOperationAsync(
-            "config/read",
-            new { cwd = MapLocalPathForServer(options.WorkingDirectory), includeLayers = false },
+        JsonElement response = await ReadEffectiveConfigAsync(
+            context,
+            MapLocalPathForServer(options.WorkingDirectory),
             TimeSpan.FromSeconds(15),
-            cancellationToken).ConfigureAwait(false);
+            requireCredentialReady: true,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
         EnsureCurrent(context);
 
         if (!response.TryGetProperty("config", out JsonElement config)
