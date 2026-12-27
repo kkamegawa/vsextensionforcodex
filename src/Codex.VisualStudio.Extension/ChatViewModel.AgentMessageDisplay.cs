@@ -325,8 +325,10 @@ public sealed partial class ChatViewModel
         bool firstCompletion = MarkAgentMessageCompleted(value);
         string agentRawKey = GetAgentRawKey(value);
         ChatItemViewModel? existing = FindCurrentTranscriptItem(value, notification);
+        MessageFileEnvironment? fileEnvironment = MergeMessageFileEnvironments(existing?.FileEnvironment, value.FileEnvironment);
         if (existing is not null)
         {
+            existing.FileEnvironment = fileEnvironment;
             existing.ApplyContentTokenCount(value.ContentTokenCount);
         }
         OwnerSnapshot owner = NotificationOwner(notification);
@@ -366,7 +368,12 @@ public sealed partial class ChatViewModel
             if (value.Text is not null || !historyMayDisplayParts)
             {
                 string? historyDisplayText = decision is null ? value.Text : decision.GetDisplayText(value.Text);
-                SafeMarkdownRenderResult historyRendered = (historyMayDisplayParts ? markdown : inertAgentMarkdown).ToSafeTextAndBlocks(historyDisplayText ?? string.Empty);
+                SafeMarkdownRenderResult historyRendered = RenderConversationText(
+                    historyDisplayText ?? string.Empty,
+                    historyMayDisplayParts,
+                    value.ThreadId,
+                    fileEnvironment?.Cwd ?? ResolveThreadCwd(value.ThreadId),
+                    fileEnvironment);
                 SetTranscriptText(existing, historyRendered.Text);
                 existing.UpdateBlocks(historyRendered.Blocks);
             }
@@ -409,7 +416,12 @@ public sealed partial class ChatViewModel
             return;
         }
 
-        SafeMarkdownRenderResult rendered = (decision is null or { Mode: AgentMessageDisplayMode.Show } ? markdown : inertAgentMarkdown).ToSafeTextAndBlocks(displayText ?? string.Empty);
+        SafeMarkdownRenderResult rendered = RenderConversationText(
+            displayText ?? string.Empty,
+            mayDisplayParts,
+            value.ThreadId,
+            fileEnvironment?.Cwd ?? ResolveThreadCwd(value.ThreadId),
+            fileEnvironment);
         string historyKey = string.Concat(
             owner.StatePartitionFingerprint,
             ":",
@@ -430,6 +442,7 @@ public sealed partial class ChatViewModel
                 ThreadId = value.ThreadId,
                 TurnId = value.TurnId,
                 AgentDisplayDecision = decision,
+                FileEnvironment = fileEnvironment,
                 UsesBufferedAgentMessageDisplay = RequiresBufferedAgentMessageDisplay(),
                 HistoryKey = historyKey,
                 IsHistoryCompleted = true,
@@ -452,6 +465,7 @@ public sealed partial class ChatViewModel
             existing.UpdateBlocks(rendered.Blocks);
             ApplyAgentMessageParts(existing, value, notification, mayDisplayParts);
             existing.AgentDisplayDecision = decision;
+            existing.FileEnvironment = fileEnvironment;
             existing.UsesBufferedAgentMessageDisplay = RequiresBufferedAgentMessageDisplay();
             RecordRestrictedAgentDisplayDecision(existing, decision);
             existing.HistoryKey = historyKey;

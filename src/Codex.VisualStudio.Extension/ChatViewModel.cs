@@ -119,6 +119,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     // The turn's agent messages in arrival order, bounded so a long turn cannot grow memory unbounded.
     private readonly BoundedOrderedMap<string, StringBuilder> agentRawText = new(MaximumEarlierAgentMessages + 1, StringComparer.Ordinal);
     private readonly Dictionary<string, StringBuilder> itemRawText = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, MessageFileEnvironment> pendingMessageFileEnvironments = new(StringComparer.Ordinal);
+    private readonly Queue<string> pendingMessageFileEnvironmentOrder = new();
+    private bool pendingMessageFileEnvironmentOverflowed;
     private InteractionAuthStatus? interactionAuthStatus;
     private readonly object interactionAuthSnapshotGate = new();
     private long lastGatewayAuthSnapshotRevision;
@@ -2110,6 +2113,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         skillSelectionSequence++;
         skillSelections.Clear();
         agentRawText.Clear();
+        pendingMessageFileEnvironments.Clear();
+        pendingMessageFileEnvironmentOrder.Clear();
+        pendingMessageFileEnvironmentOverflowed = false;
         pendingAgentRawKeys.Clear();
         if (!preserveAgentDisplayDecisions)
         {
@@ -4500,13 +4506,15 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             displayText,
             agentMessageDisplayDecision?.Mode is null or AgentMessageDisplayMode.Show,
             threadId,
-            ResolveThreadCwd(threadId));
+            ResolveThreadCwd(threadId),
+            historyItem.FileEnvironment);
         var item = new ChatItemViewModel(role, rendered.Text, kind)
         {
             ItemId = historyItem.Id,
             ThreadId = threadId,
             TurnId = historyItem.TurnId,
             AgentDisplayDecision = agentMessageDisplayDecision,
+            FileEnvironment = MergeMessageFileEnvironments(null, historyItem.FileEnvironment),
             UsesBufferedAgentMessageDisplay = RequiresBufferedAgentMessageDisplay() && historyItem.Type == "agentMessage",
             HistoryKey = key,
             IsHistoryCompleted = !historyItem.IsActiveMcpToolCall,
@@ -5045,6 +5053,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         ThreadHistoryItem historyItem,
         AgentMessageDisplayDecision? decision)
     {
+        item.FileEnvironment = MergeMessageFileEnvironments(item.FileEnvironment, historyItem.FileEnvironment);
         bool missingReasoningSummary = IsMissingReasoningSummary(item.Kind, historyItem.Text);
         string displayText = missingReasoningSummary
             ? MissingReasoningSummaryText
@@ -5053,7 +5062,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             displayText,
             decision?.Mode is null or AgentMessageDisplayMode.Show,
             item.ThreadId,
-            ResolveThreadCwd(item.ThreadId));
+            ResolveThreadCwd(item.ThreadId),
+            item.FileEnvironment);
         SetTranscriptText(item, rendered.Text);
         if (item.UsesBlockRendering)
         {
@@ -10432,6 +10442,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
 
             OwnerSnapshot eventOwner = NotificationOwner(notification);
+            CaptureMessageFileEnvironment(value, notification);
             if (isTurnCompleted)
             {
                 RetireCompletedLocalTurn(eventOwner, value);
@@ -10640,7 +10651,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (renderFromAccumulatedText)
             {
                 string rawText = AppendAccumulatedText(value, text);
-                SafeMarkdownRenderResult rendered = markdown.ToSafeTextAndBlocks(rawText);
+                SafeMarkdownService renderer = value.Kind == ConversationEventKind.AgentMessageDelta
+                    ? inertAgentMarkdown
+                    : markdown;
+                SafeMarkdownRenderResult rendered = renderer.ToSafeTextAndBlocks(rawText);
                 renderedText = rendered.Text;
                 renderedBlocks = rendered.Blocks;
             }
@@ -14193,6 +14207,8 @@ public sealed partial class ChatItemViewModel : ObservableObject
     internal string? HistoryKey { get; set; }
 
     internal AgentMessageDisplayDecision? AgentDisplayDecision { get; set; }
+
+    internal MessageFileEnvironment? FileEnvironment { get; set; }
 
     internal bool UsesBufferedAgentMessageDisplay
     {

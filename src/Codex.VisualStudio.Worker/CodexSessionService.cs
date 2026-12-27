@@ -365,6 +365,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     private const int MaxAttachmentsPerThread = 100;
     private const int MaxAttachmentPayloadBytes = 64 * 1024;
     private const int MaxAttachmentIdentityBytes = 256;
+    private const int MaxMessageFileEnvironmentPathBytes = 32 * 1024;
+    private const int MaxMessageFileEnvironmentRoots = 16;
     private const int MaxThreadPreviewBytes = 8 * 1024;
     private const int MaxHistoryTextBytes = 64 * 1024;
     private const int MaxCompletedAgentMessageTextBytes = StreamingBuffer.CommandOutputLimit;
@@ -2440,6 +2442,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 Type = itemType,
                 Text = displayHistoryText is null ? null : redactor.Redact(displayHistoryText),
                 AgentMessageDisplayDecision = displayDecision,
+                FileEnvironment = itemType == "agentMessage" ? ReadMessageFileEnvironment(item) : null,
                 StartedAtMs = GetInt64(item, "startedAtMs") ?? GetInt64(entry, "startedAtMs"),
                 CompletedAtMs = GetInt64(item, "completedAtMs") ?? GetInt64(entry, "completedAtMs"),
             };
@@ -5883,9 +5886,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             ThreadId = threadId,
             TurnId = turnId,
             ItemId = itemId
-                ?? (method == "item/completed"
-                    && parameters.TryGetProperty("item", out JsonElement completedItemIdentity)
-                    ? GetString(completedItemIdentity, "id")
+                ?? (method is "item/started" or "item/completed"
+                    && parameters.TryGetProperty("item", out JsonElement itemIdentity)
+                    ? GetString(itemIdentity, "id")
                     : null),
             IsAgentMessage = method == "item/agentMessage/delta",
             PayloadJson = method is "item/agentMessage/delta" or "item/completed" or "turn/completed"
@@ -5961,6 +5964,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             output.ItemId ??= GetString(startedItem, "id");
             output.ItemType = startedType;
             output.IsAgentMessage = string.Equals(startedType, "agentMessage", StringComparison.Ordinal);
+            output.FileEnvironment = output.IsAgentMessage ? ReadMessageFileEnvironment(startedItem) : null;
             output.PayloadJson = null;
             if (startedType == "mcpToolCall")
             {
@@ -9951,6 +9955,79 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             && Encoding.UTF8.GetByteCount(value) <= maximumUtf8Bytes
                 ? value
                 : null;
+    }
+
+    private static MessageFileEnvironment? ReadMessageFileEnvironment(JsonElement item)
+    {
+        if (!item.TryGetProperty("fileEnvironment", out JsonElement value)
+            || value.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        var snapshot = new MessageFileEnvironment { IsValid = false };
+        if (value.ValueKind != JsonValueKind.Object)
+        {
+            return snapshot;
+        }
+
+        string? environmentId = null;
+        if (value.TryGetProperty("environmentId", out JsonElement environmentIdValue)
+            && environmentIdValue.ValueKind != JsonValueKind.Null)
+        {
+            if (environmentIdValue.ValueKind != JsonValueKind.String
+                || GetBoundedString(environmentIdValue, MaxAttachmentIdentityBytes) is not { } parsedEnvironmentId)
+            {
+                return snapshot;
+            }
+
+            if (parsedEnvironmentId.Any(char.IsControl))
+            {
+                return snapshot;
+            }
+
+            environmentId = parsedEnvironmentId;
+        }
+
+        string? cwd = null;
+        if (value.TryGetProperty("cwd", out JsonElement cwdValue)
+            && cwdValue.ValueKind != JsonValueKind.Null)
+        {
+            if (cwdValue.ValueKind != JsonValueKind.String
+                || GetBoundedString(cwdValue, MaxMessageFileEnvironmentPathBytes) is not { } parsedCwd
+                || !ServerPath.TryCreate(parsedCwd, out ServerPath normalizedCwd))
+            {
+                return snapshot;
+            }
+
+            cwd = normalizedCwd.Value;
+        }
+
+        var workspaceRoots = new List<string>();
+        if (!value.TryGetProperty("workspaceRoots", out JsonElement rootsValue)
+            || rootsValue.ValueKind != JsonValueKind.Array
+            || rootsValue.GetArrayLength() > MaxMessageFileEnvironmentRoots)
+        {
+            return snapshot;
+        }
+
+        foreach (JsonElement rootValue in rootsValue.EnumerateArray())
+        {
+            if (rootValue.ValueKind != JsonValueKind.String
+                || GetBoundedString(rootValue, MaxMessageFileEnvironmentPathBytes) is not { } rootText
+                || !ServerPath.TryCreate(rootText, out ServerPath normalizedRoot))
+            {
+                return snapshot;
+            }
+
+            workspaceRoots.Add(normalizedRoot.Value);
+        }
+
+        snapshot.EnvironmentId = environmentId;
+        snapshot.Cwd = cwd;
+        snapshot.WorkspaceRoots = workspaceRoots.Distinct(StringComparer.Ordinal).ToArray();
+        snapshot.IsValid = true;
+        return snapshot;
     }
 
     private static void ValidateHistoryId(string value, string parameterName)
