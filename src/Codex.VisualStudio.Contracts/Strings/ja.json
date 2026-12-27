@@ -80,5 +80,5 @@
   "WorkspaceAnnouncement.Dismiss": "閉じる",
   "WorkspaceAnnouncement.Next": "次へ",
   "WorkspaceAnnouncement.Stale": "以前受信したお知らせ",
-  "Approval.UnconfirmedByAppServer": "app-server による確認待ち"
+  "Approval.UnconfirmedByAppServer": "app-server で未確認"
 }
