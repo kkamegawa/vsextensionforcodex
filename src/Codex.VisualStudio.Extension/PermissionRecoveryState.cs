@@ -22,6 +22,8 @@ internal sealed record PermissionExpectation(string? Policy, string? Reviewer, s
 // Owned by the UI thread. A failed or disconnected send is never retried here.
 internal sealed class PermissionRecoveryState
 {
+    private readonly object gate = new();
+
     private sealed record ReportedPermissions(
         string Scope, string? Policy, string? PolicyDetails, string? Reviewer, string? Sandbox,
         string? SandboxDetails, string? Profile);
@@ -35,108 +37,164 @@ internal sealed class PermissionRecoveryState
         => !string.IsNullOrWhiteSpace(savedOwner) && !string.IsNullOrWhiteSpace(currentOwner)
             && string.Equals(savedOwner, currentOwner, StringComparison.Ordinal) && targetMatches;
 
-    internal bool HasHolds => holds.Count != 0;
+    internal bool HasHolds
+    {
+        get
+        {
+            lock (gate)
+            {
+                return holds.Count != 0;
+            }
+        }
+    }
 
-    internal bool HasPendingChanges => pending.Count != 0;
+    internal bool HasPendingChanges
+    {
+        get
+        {
+            lock (gate)
+            {
+                return pending.Count != 0;
+            }
+        }
+    }
 
     internal void Begin(Guid operation, string threadId, StartTurnRequest request, EffectiveApprovalState? previous)
     {
-        if (PermissionExpectation.From(request, previous) is { } expected)
+        lock (gate)
         {
-            pending[operation] = (threadId, expected);
+            if (PermissionExpectation.From(request, previous) is { } expected)
+            {
+                pending[operation] = (threadId, expected);
+            }
         }
     }
 
     internal void End(Guid operation, bool outcomeUnknown)
     {
-        if (pending.Remove(operation, out var item) && outcomeUnknown)
+        lock (gate)
         {
-            holds[item.ThreadId] = item.Expected;
+            if (pending.Remove(operation, out var item) && outcomeUnknown)
+            {
+                holds[item.ThreadId] = item.Expected;
+            }
         }
     }
 
     internal void Disconnected()
     {
-        foreach (var item in pending.Values)
+        lock (gate)
         {
-            holds[item.ThreadId] = item.Expected;
-        }
+            foreach (var item in pending.Values)
+            {
+                holds[item.ThreadId] = item.Expected;
+            }
 
-        pending.Clear();
+            pending.Clear();
+        }
     }
 
-    internal void Hold(string threadId) => holds.TryAdd(threadId, null);
+    internal void Hold(string threadId)
+    {
+        lock (gate)
+        {
+            holds.TryAdd(threadId, null);
+        }
+    }
 
     internal string[] DiscardHolds()
     {
-        string[] threads = holds.Keys.ToArray();
-        foreach (string thread in threads)
+        lock (gate)
         {
-            holds.Remove(thread);
-            useReported.Remove(thread);
-            accepted.Remove(thread);
-        }
+            string[] threads = holds.Keys.ToArray();
+            foreach (string thread in threads)
+            {
+                holds.Remove(thread);
+                useReported.Remove(thread);
+                accepted.Remove(thread);
+            }
 
-        return threads;
+            return threads;
+        }
     }
 
-    internal bool IsHeld(string? threadId) => threadId is not null && holds.ContainsKey(threadId);
+    internal bool IsHeld(string? threadId)
+    {
+        lock (gate)
+        {
+            return threadId is not null && holds.ContainsKey(threadId);
+        }
+    }
 
     internal bool Reconcile(string threadId, EffectiveApprovalState? state)
     {
-        if (holds.TryGetValue(threadId, out PermissionExpectation? expected)
-            && expected is not null && IsConfirmedFor(threadId, state) && expected.Matches(state!))
+        lock (gate)
         {
-            holds.Remove(threadId);
-            accepted[threadId] = Describe(state!);
-            return true;
-        }
+            if (holds.TryGetValue(threadId, out PermissionExpectation? expected)
+                && expected is not null && IsConfirmedFor(threadId, state) && expected.Matches(state!))
+            {
+                holds.Remove(threadId);
+                accepted[threadId] = Describe(state!);
+                return true;
+            }
 
-        return false;
+            return false;
+        }
     }
 
     internal bool UseReported(string threadId, EffectiveApprovalState? state)
     {
-        if (!IsHeld(threadId) || !IsConfirmedFor(threadId, state))
+        lock (gate)
         {
-            return false;
-        }
+            if (!holds.ContainsKey(threadId) || !IsConfirmedFor(threadId, state))
+            {
+                return false;
+            }
 
-        holds.Remove(threadId);
-        if (string.IsNullOrWhiteSpace(state!.ScopeFingerprint))
-        {
-            holds[threadId] = null;
-            return false;
-        }
+            holds.Remove(threadId);
+            if (string.IsNullOrWhiteSpace(state!.ScopeFingerprint))
+            {
+                holds[threadId] = null;
+                return false;
+            }
 
-        useReported[threadId] = Describe(state);
-        accepted[threadId] = Describe(state);
-        return true;
+            useReported[threadId] = Describe(state);
+            accepted[threadId] = Describe(state);
+            return true;
+        }
     }
 
     internal bool UsesReported(string threadId, EffectiveApprovalState? state)
-        => useReported.TryGetValue(threadId, out ReportedPermissions? permissions)
-            && IsConfirmedFor(threadId, state)
-            && permissions == Describe(state!);
+    {
+        lock (gate)
+        {
+            return useReported.TryGetValue(threadId, out ReportedPermissions? permissions)
+                && IsConfirmedFor(threadId, state)
+                && permissions == Describe(state!);
+        }
+    }
 
     internal bool CanSend(string threadId, EffectiveApprovalState? state)
     {
-        if (IsHeld(threadId))
+        lock (gate)
         {
-            return false;
-        }
+            if (holds.ContainsKey(threadId))
+            {
+                return false;
+            }
 
-        if (accepted.TryGetValue(threadId, out ReportedPermissions? expected)
-            && (!IsConfirmedFor(threadId, state) || string.IsNullOrWhiteSpace(state!.ScopeFingerprint)
-                || expected != Describe(state)))
-        {
-            Hold(threadId);
-            useReported.Remove(threadId);
-            accepted.Remove(threadId);
-            return false;
-        }
+            if (accepted.TryGetValue(threadId, out ReportedPermissions? expected)
+                && (!IsConfirmedFor(threadId, state) || string.IsNullOrWhiteSpace(state!.ScopeFingerprint)
+                    || expected != Describe(state)))
+            {
+                holds.TryAdd(threadId, null);
+                useReported.Remove(threadId);
+                accepted.Remove(threadId);
+                return false;
+            }
 
-        return true;
+            return true;
+        }
     }
 
     private static ReportedPermissions Describe(EffectiveApprovalState state)
@@ -145,8 +203,11 @@ internal sealed class PermissionRecoveryState
 
     internal void SelectMode(string threadId)
     {
-        useReported.Remove(threadId);
-        accepted.Remove(threadId);
+        lock (gate)
+        {
+            useReported.Remove(threadId);
+            accepted.Remove(threadId);
+        }
     }
 
     internal static bool IsConfirmedFor(string threadId, EffectiveApprovalState? state)

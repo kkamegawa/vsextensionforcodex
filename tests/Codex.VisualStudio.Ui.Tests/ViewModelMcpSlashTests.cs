@@ -63,6 +63,79 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task McpLogin_PreservesHashPrefixedServerNameInComposerDraft()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ListMcpServersHandler = (_, _) => Task.FromResult(new McpServerListResult
+            {
+                Servers = [LoginCandidate("##docs", "env-hash")],
+            }),
+        };
+        string? startedServerName = null;
+        bridge.StartMcpOAuthLoginHandler = (request, _) =>
+        {
+            startedServerName = request.ServerName;
+            return Task.FromResult(new McpOAuthLoginStatus
+            {
+                ServerName = request.ServerName,
+                HasRegistrationIdentity = request.HasRegistrationIdentity,
+                EnvironmentId = request.EnvironmentId,
+                State = InteractionAuthState.LoginPending,
+                OpenAuthorizationActionId = "hash-action",
+            });
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "mcp-hash-owner"));
+        vm.ComposerText = "/mcp login ##docs";
+
+        await InvokeComposerSendAsync(vm);
+
+        Assert.AreEqual("##docs", startedServerName);
+    }
+
+    [TestMethod]
+    public async Task McpLogin_ExpandsDetailsBeforeRpcResponseArrives()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ListMcpServersHandler = (_, _) => Task.FromResult(new McpServerListResult
+            {
+                Servers = [LoginCandidate("docs", "env-a")],
+            }),
+        };
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource<McpOAuthLoginStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // The test controls the pending RPC response.
+        bridge.StartMcpOAuthLoginHandler = (_, _) =>
+        {
+            started.TrySetResult();
+            return response.Task;
+        };
+#pragma warning restore VSTHRD003
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "mcp-early-notification-owner"));
+        vm.ComposerText = "/mcp login docs";
+
+        Task send = InvokeComposerSendAsync(vm);
+#pragma warning disable VSTHRD003 // The test waits for the controlled RPC to start.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+#pragma warning restore VSTHRD003
+
+        Assert.IsTrue(vm.IsInteractionAuthStatusExpanded);
+        response.TrySetResult(new McpOAuthLoginStatus
+        {
+            OperationId = "operation",
+            ServerName = "docs",
+            State = InteractionAuthState.LoginPending,
+            OpenAuthorizationActionId = "action",
+        });
+#pragma warning disable VSTHRD003 // The test waits for the composer submission started above.
+        await send.WaitAsync(TimeSpan.FromSeconds(2));
+#pragma warning restore VSTHRD003
+    }
+
+    [TestMethod]
     public async Task McpLogin_AmbiguousNameOpensDetailsAndPreservesDraft()
     {
         var bridge = new FakeWorkerBridge

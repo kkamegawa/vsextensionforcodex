@@ -2118,6 +2118,42 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task McpAuthPresentation_PreservesLiveAuthorizationActionsAfterFailedStartResponse()
+    {
+        string? dismissedOperationId = null;
+        string? openedActionId = null;
+        var presentation = new McpServerAuthPresentationViewModel(
+            new McpServerAuthStatus { ServerName = "docs", State = InteractionAuthState.LoginPending },
+            new SafeMarkdownService(),
+            _ => Task.CompletedTask,
+            operationId =>
+            {
+                dismissedOperationId = operationId;
+                return Task.CompletedTask;
+            },
+            actionId =>
+            {
+                openedActionId = actionId;
+                return Task.CompletedTask;
+            });
+
+        presentation.Update(new McpOAuthLoginStatus
+        {
+            OperationId = "live-operation",
+            ServerName = "docs",
+            State = InteractionAuthState.Failed,
+            OpenAuthorizationActionId = "live-action",
+        }, new SafeMarkdownService());
+
+        Assert.IsTrue(presentation.CanDismiss);
+        Assert.IsTrue(presentation.CanOpenAuthorization);
+        await RunCommandAsync(presentation.OpenAuthorizationCommand);
+        await RunCommandAsync(presentation.DismissCommand);
+        Assert.AreEqual("live-action", openedActionId);
+        Assert.AreEqual("live-operation", dismissedOperationId);
+    }
+
+    [TestMethod]
     public async Task McpAuthPresentation_KeepsSameNameRegistrationsDistinctAndRoutesSelectedScope()
     {
         McpServerAuthStatus? loginTarget = null;
@@ -7258,7 +7294,7 @@ public sealed partial class ViewModelTests
     public async Task ChatViewModel_SendMessage_UsesAgentPresetForAgentMode()
     {
         var bridge = new FakeWorkerBridge();
-        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()))
         {
             SelectedThread = new ThreadSummary { Id = "thread-1" },
             SelectedModel = "gpt-5-codex",
@@ -10386,6 +10422,8 @@ public sealed partial class ViewModelTests
             Assert.IsTrue(unknown.IsDeliveryUnknown);
             StringAssert.Contains(unknown.DeliveryStatusText, "not retried");
 
+            Assert.IsTrue(vm.HasPermissionRecoveryHold, "An uncertain start must be reviewed before another send.");
+            await RunCommandAsync(vm.DiscardPermissionRecoveryCommand);
             bridge.StartTurnException = new StreamJsonRpc.RemoteInvocationException(
                 "The app-server returned an error while starting the turn.",
                 WorkerErrorCodes.UpstreamOperationFailed,
