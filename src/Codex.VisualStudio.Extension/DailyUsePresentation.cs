@@ -64,7 +64,7 @@ public sealed class AppServerNoticePresentationViewModel
             AppServerNoticeKind.ConfigWarning => "Configuration warning",
             AppServerNoticeKind.ModelRerouted => "Model rerouted",
             AppServerNoticeKind.ModelVerification => "Model verification",
-            AppServerNoticeKind.McpToolCallProgress => "MCP tool progress",
+            AppServerNoticeKind.McpToolCallProgress => LocalizedStrings.Get("McpTool.ProgressLabel"),
             _ => "App Server notice",
         };
         Text = Limit(markdown.ToSafeText(notice.Text).Trim(), 4096);
