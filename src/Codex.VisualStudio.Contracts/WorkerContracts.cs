@@ -2195,6 +2195,12 @@ public interface ICodexWorkerClient
     [JsonRpcMethod("worker/workspaceAnnouncements/validateDismissal")]
     Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken);
 
+    [JsonRpcMethod("worker/gatewayWorkspaceAnnouncement/read")]
+    Task<GatewayWorkspaceAnnouncementSnapshot> GetGatewayWorkspaceAnnouncementAsync(GetGatewayWorkspaceAnnouncementRequest request, CancellationToken cancellationToken);
+
+    [JsonRpcMethod("worker/gatewayWorkspaceAnnouncement/dismiss")]
+    Task<bool> DismissGatewayWorkspaceAnnouncementAsync(DismissGatewayWorkspaceAnnouncementRequest request, CancellationToken cancellationToken);
+
     [JsonRpcMethod("worker/account/status")]
     Task<AccountStatus> GetAccountStatusAsync(CancellationToken cancellationToken);
 

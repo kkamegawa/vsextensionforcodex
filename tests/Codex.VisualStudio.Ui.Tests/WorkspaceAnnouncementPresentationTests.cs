@@ -6,6 +6,170 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed partial class ViewModelTests
 {
     [TestMethod]
+    public async Task GatewayWorkspaceAnnouncement_DismissesThroughServerAndSuppressesOlderReads()
+    {
+        var gateway = new GatewayWorkspaceAnnouncementSnapshot
+        {
+            ScopeId = "gateway-scope",
+            MessageId = "message-1",
+            Message = "Gateway notice",
+        };
+        DismissGatewayWorkspaceAnnouncementRequest? dismissed = null;
+        var bridge = new FakeWorkerBridge
+        {
+            GetGatewayAnnouncementHandler = (_, _) => Task.FromResult(gateway),
+            DismissGatewayAnnouncementHandler = (request, _) =>
+            {
+                dismissed = request;
+                return Task.FromResult(true);
+            },
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+
+        await WaitForAnnouncementAsync(() => viewModel.HasWorkspaceAnnouncement && viewModel.WorkspaceAnnouncementMessage == "Gateway notice");
+        string actionId = viewModel.WorkspaceAnnouncementActionId;
+        viewModel.DismissWorkspaceAnnouncementCommand.Execute(actionId);
+
+        await WaitForAnnouncementAsync(() => !viewModel.HasWorkspaceAnnouncement);
+        Assert.IsNotNull(dismissed);
+        Assert.AreEqual("gateway-scope", dismissed.ScopeId);
+        Assert.AreEqual("message-1", dismissed.MessageId);
+
+        // A read that still contains the dismissed publication cannot bring it back.
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Busy });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await Task.Delay(50);
+        Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
+
+        gateway = new GatewayWorkspaceAnnouncementSnapshot
+        {
+            ScopeId = "gateway-scope",
+            MessageId = "message-2",
+            Message = "New gateway notice",
+        };
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Busy });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementMessage == "New gateway notice");
+    }
+
+    [TestMethod]
+    public async Task GatewayWorkspaceAnnouncement_FailedDismissalRemainsRetryable()
+    {
+        int dismissCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            GetGatewayAnnouncementHandler = (_, _) => Task.FromResult(new GatewayWorkspaceAnnouncementSnapshot
+            {
+                ScopeId = "gateway-scope",
+                MessageId = "message-1",
+                Message = "Gateway notice",
+            }),
+            DismissGatewayAnnouncementHandler = (_, _) =>
+            {
+                dismissCount++;
+                return Task.FromResult(false);
+            },
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementMessage == "Gateway notice");
+
+        viewModel.DismissWorkspaceAnnouncementCommand.Execute(viewModel.WorkspaceAnnouncementActionId);
+        await WaitForAnnouncementAsync(() => dismissCount == 1 && viewModel.HasWorkspaceAnnouncement && viewModel.DismissWorkspaceAnnouncementCommand.CanExecute);
+
+        Assert.IsTrue(viewModel.DismissWorkspaceAnnouncementCommand.CanExecute);
+        Assert.AreEqual(1, dismissCount);
+
+        viewModel.DismissWorkspaceAnnouncementCommand.Execute(viewModel.WorkspaceAnnouncementActionId);
+        await WaitForAnnouncementAsync(() => dismissCount == 2 && viewModel.HasWorkspaceAnnouncement && viewModel.DismissWorkspaceAnnouncementCommand.CanExecute);
+        Assert.AreEqual(2, dismissCount);
+    }
+
+    [TestMethod]
+    public async Task GatewayWorkspaceAnnouncement_OwnerChangeIgnoresPreviousOwnersRead()
+    {
+        var oldRead = new TaskCompletionSource<GatewayWorkspaceAnnouncementSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newRead = new TaskCompletionSource<GatewayWorkspaceAnnouncementSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var oldReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var newReadStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bridge = new FakeWorkerBridge
+        {
+            GetGatewayAnnouncementHandler = (request, _) => request.OwnerGeneration == 1
+                ? StartReadAsync(oldReadStarted, oldRead.Task)
+                : StartReadAsync(newReadStarted, newRead.Task),
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        WorkerStatus ownerA = OwnerStatus("gateway-owner-a", 1, 1);
+        WorkerStatus ownerB = OwnerStatus("gateway-owner-b", 2, 2);
+
+        await bridge.PublishStateAsync(ownerA);
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn }, ownerA);
+        await oldReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await bridge.PublishStateAsync(ownerB);
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn }, ownerB);
+        await newReadStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        newRead.SetResult(new GatewayWorkspaceAnnouncementSnapshot
+        {
+            ScopeId = "scope-b",
+            MessageId = "message-b",
+            Message = "New owner notice",
+        });
+        await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementMessage == "New owner notice");
+
+        oldRead.SetResult(new GatewayWorkspaceAnnouncementSnapshot
+        {
+            ScopeId = "scope-a",
+            MessageId = "message-a",
+            Message = "Old owner notice",
+        });
+        await Task.Delay(50);
+
+        Assert.AreEqual("New owner notice", viewModel.WorkspaceAnnouncementMessage);
+    }
+
+    [TestMethod]
+    public async Task WorkspaceAnnouncements_DismissalSelectsNextItemAfterCurrent()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope", "first", "second", "third"));
+
+        viewModel.NextWorkspaceAnnouncementCommand.Execute(null);
+        await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementTitle == "second");
+        viewModel.DismissWorkspaceAnnouncementCommand.Execute(viewModel.WorkspaceAnnouncementActionId);
+
+        await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementTitle == "third");
+        viewModel.NextWorkspaceAnnouncementCommand.Execute(null);
+        await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementTitle == "first");
+    }
+
+    [TestMethod]
+    public async Task WorkspaceAnnouncements_SameRevisionSnapshotRestoresAfterEmptyWorkerRead()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await bridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "scope", "first"));
+        await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementTitle == "first");
+
+        bridge.GetWorkspaceAnnouncementsHandler = (_, _) => Task.FromResult(new ManagedWorkspaceAnnouncements());
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Busy });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAnnouncementAsync(() => !viewModel.HasWorkspaceAnnouncement);
+
+        bridge.GetWorkspaceAnnouncementsHandler = (_, _) => Task.FromResult(Snapshot(1, "scope", "first"));
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Busy });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementTitle == "first");
+    }
+
+    [TestMethod]
     public async Task WorkspaceAnnouncements_WrapSanitizeAndPersistDismissals()
     {
         var settings = new MemorySettingsStore(new ExtensionSettings());
@@ -329,6 +493,16 @@ public sealed partial class ViewModelTests
                 Message = "\u001b[31mMessage " + title,
             }).ToList(),
         };
+
+#pragma warning disable VSTHRD003 // The test controls when the simulated app-server response completes.
+    private static async Task<GatewayWorkspaceAnnouncementSnapshot> StartReadAsync(
+        TaskCompletionSource started,
+        Task<GatewayWorkspaceAnnouncementSnapshot> response)
+    {
+        started.TrySetResult();
+        return await response.ConfigureAwait(false);
+    }
+#pragma warning restore VSTHRD003
 
     private static async Task WaitForAnnouncementAsync(Func<bool> condition)
     {

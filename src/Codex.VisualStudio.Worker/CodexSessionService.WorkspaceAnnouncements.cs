@@ -1,4 +1,5 @@
 ﻿using System.Text.Json;
+using Codex.AppServer.Protocol;
 using Codex.VisualStudio.Contracts;
 
 namespace Codex.VisualStudio.Worker;
@@ -6,6 +7,65 @@ namespace Codex.VisualStudio.Worker;
 public sealed partial class CodexSessionService
 {
     public event Func<ManagedWorkspaceAnnouncements, CancellationToken, Task>? WorkspaceAnnouncementsChanged;
+
+    public async Task<GatewayWorkspaceAnnouncementSnapshot> GetGatewayWorkspaceAnnouncementAsync(CancellationToken cancellationToken)
+    {
+        ConnectionContext context = RequireContext();
+        if (context.FeatureTier < CodexFeatureTier.Tier180)
+        {
+            return new();
+        }
+
+        JsonElement response = await ReadGatewayWorkspaceAnnouncementResponseAsync(context, cancellationToken).ConfigureAwait(false);
+        return GatewayWorkspaceAnnouncementReader.Read(response);
+    }
+
+    public async Task<bool> DismissGatewayWorkspaceAnnouncementAsync(string scopeId, string messageId, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(scopeId) || string.IsNullOrWhiteSpace(messageId))
+        {
+            return false;
+        }
+
+        ConnectionContext context = RequireContext();
+        if (context.FeatureTier < CodexFeatureTier.Tier180)
+        {
+            return false;
+        }
+
+        JsonElement response = await ReadGatewayWorkspaceAnnouncementResponseAsync(context, cancellationToken).ConfigureAwait(false);
+        GatewayWorkspaceAnnouncementSnapshot current = GatewayWorkspaceAnnouncementReader.Read(response);
+        if (!string.Equals(current.ScopeId, scopeId, StringComparison.Ordinal)
+            || !string.Equals(current.MessageId, messageId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        await context.Connection.SendRequestAsync(
+            "account/organizationMessages/dismiss",
+            new { scopeId, messageId },
+            TimeSpan.FromSeconds(10),
+            cancellationToken).ConfigureAwait(false);
+        EnsureCurrent(context);
+        return true;
+    }
+
+    private async Task<JsonElement> ReadGatewayWorkspaceAnnouncementResponseAsync(ConnectionContext context, CancellationToken cancellationToken)
+    {
+        if (!IsCurrent(context))
+        {
+            EnsureCurrent(context);
+        }
+
+        await EnsureCredentialReadyForProviderAsync(context, null, cancellationToken).ConfigureAwait(false);
+        JsonElement response = await context.Connection.SendReadOnlyRequestAsync(
+            "account/workspaceMessages/read",
+            new { },
+            TimeSpan.FromSeconds(10),
+            cancellationToken).ConfigureAwait(false);
+        EnsureCurrent(context);
+        return response;
+    }
 
     private ManagedWorkspaceAnnouncementStore CreateWorkspaceAnnouncements(ConnectionContext context, WorkerOptions connectionOptions)
         => new(

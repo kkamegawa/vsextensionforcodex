@@ -2738,6 +2738,19 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     public Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
         => ExecuteOwnerScopedAsync(request, () => Task.FromResult(session.IsCurrentWorkspaceAnnouncement(request.ActionId)), cancellationToken);
 
+    public Task<GatewayWorkspaceAnnouncementSnapshot> GetGatewayWorkspaceAnnouncementAsync(
+        GetGatewayWorkspaceAnnouncementRequest request,
+        CancellationToken cancellationToken)
+        => ExecuteOwnerScopedAsync(request, () => session.GetGatewayWorkspaceAnnouncementAsync(cancellationToken), cancellationToken);
+
+    public Task<bool> DismissGatewayWorkspaceAnnouncementAsync(
+        DismissGatewayWorkspaceAnnouncementRequest request,
+        CancellationToken cancellationToken)
+        => ExecuteOwnerScopedAsync(
+            request,
+            () => session.DismissGatewayWorkspaceAnnouncementAsync(request.ScopeId, request.MessageId, cancellationToken),
+            cancellationToken);
+
     private async Task PublishInteractionAuthStatusAsync(InteractionAuthStatus authStatus, CancellationToken cancellationToken)
     {
         if (!IsCurrentEmission())
