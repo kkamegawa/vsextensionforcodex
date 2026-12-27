@@ -1,4 +1,4 @@
-# AGENTS.md
+﻿# AGENTS.md
 
 ## Project
 
@@ -43,6 +43,12 @@ Before adding or updating any NuGet package:
 - Pass dynamic strings through `SafeMarkdownService` before display.
 - Pass log text through `ISecretRedactor` before writing.
 - Route all destructive operations through `IApprovalPolicyEngine`.
+
+## VSIX versions
+
+- During development only, increment the fourth component of VersionPrefix for each new test VSIX. For example, advance 0.7.0.2 to 0.7.0.3.
+- The planned stable release is 0.8.0.0. Use the exact release version for official packages without incrementing the fourth component.
+- Honor an explicitly requested version. Rebuilds of the same artifact and ordinary CI builds keep the selected version.
 
 ## Docs
 

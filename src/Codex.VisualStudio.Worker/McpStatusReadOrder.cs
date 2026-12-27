@@ -149,6 +149,14 @@ internal sealed class McpStatusReadOrder
         }
     }
 
+    internal bool IsLatestObservation(CodexSessionService.McpRegistrationKey key, long revision)
+    {
+        lock (gate)
+        {
+            return revision > 0 && entries.TryGetValue(key, out Entry? entry) && entry.Revision == revision;
+        }
+    }
+
     internal (McpRuntimeStatus? Status, long? Duration) Latest(CodexSessionService.McpRegistrationKey key)
     {
         lock (gate)
