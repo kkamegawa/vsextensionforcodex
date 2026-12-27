@@ -5717,6 +5717,29 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_PlanDeltaWithErrorReasonKeepsPlanContent()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.PlanDelta,
+            ItemId = "error-reason-plan-item",
+            TurnId = "error-reason-plan-turn",
+            ErrorReason = "rateLimitExceeded",
+            PlanDelta = new TurnPlanDeltaEvent
+            {
+                ThreadId = "test-thread",
+                TurnId = "error-reason-plan-turn",
+                ItemId = "error-reason-plan-item",
+                Text = "Draft plan",
+            },
+        });
+
+        ChatItemViewModel plan = vm.Items.Single(item => item.ItemId == "error-reason-plan-item");
+        Assert.AreEqual("Draft plan", plan.PlanDeltaText);
+    }
+
+    [TestMethod]
     public async Task ChatViewModel_FinalPlanReplacesProvisionalDeltaAndIgnoresLateDelta()
     {
         using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
@@ -5835,6 +5858,286 @@ public sealed partial class ViewModelTests
         StringAssert.Contains(item.Text, "streamed reasoning");
         Assert.AreEqual(0, item.ArtifactParts.Count);
         Assert.IsTrue(item.IsHistoryCompleted);
+    }
+
+    [TestMethod]
+    [DataRow(ConversationEventKind.Error)]
+    [DataRow(ConversationEventKind.TurnCompleted)]
+    public void ChatViewModel_ErrorReasonWithFallbackOnlyPartsBypassesArtifactHandling(ConversationEventKind kind)
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+        var value = new ConversationEvent
+        {
+            Kind = kind,
+            ItemId = "fallback-error-item",
+            ErrorReason = "rateLimitExceeded",
+            Parts = [new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Unsupported diagnostic placeholder." }],
+        };
+        MethodInfo method = typeof(ChatViewModel).GetMethod("ApplyDailyUseEvent", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        bool handledAsDailyUseArtifact = (bool)method.Invoke(vm, [value, Notification(value)])!;
+
+        Assert.IsFalse(handledAsDailyUseArtifact, "Error details must continue to the conversation diagnostic path.");
+        Assert.AreEqual(0, vm.Items.Count, "An error placeholder must not create a Result row.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_FallbackCompletionWithErrorReasonCompletesStreamedItemAndKeepsArtifacts()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ReasoningSummaryDelta,
+            ThreadId = "fallback-error-thread",
+            TurnId = "fallback-error-turn",
+            ItemId = "fallback-error-streamed-item",
+            Text = "streamed reasoning",
+        });
+
+        ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "fallback-error-streamed-item");
+        Assert.IsFalse(item.IsHistoryCompleted, "The streamed item should still be active before its fallback completion.");
+        item.ArtifactParts.Add(new ArtifactPartPresentationViewModel(
+            new ArtifactPart { Kind = ArtifactPartKind.File, DisplayName = "streamed-result.txt" },
+            new SafeMarkdownService(),
+            static (_, _) => Task.CompletedTask));
+
+        var diagnosticLines = new List<string>();
+        using (ExtensionDiagnostics.CaptureWrites(diagnosticLines.Add))
+        {
+            await RaiseConversationEventAsync(vm, new ConversationEvent
+            {
+                Kind = ConversationEventKind.ItemCompleted,
+                ThreadId = "fallback-error-thread",
+                TurnId = "fallback-error-turn",
+                ItemId = "fallback-error-streamed-item",
+                ErrorReason = "rateLimitExceeded",
+                Parts = [new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Unsupported completion details." }],
+            });
+        }
+
+        Assert.IsTrue(diagnosticLines.Any(line =>
+            line.Contains("[event] ItemCompleted", StringComparison.Ordinal)
+            && line.Contains("reason=rateLimitExceeded", StringComparison.Ordinal)));
+        Assert.IsTrue(item.IsHistoryCompleted);
+        StringAssert.Contains(item.Text, "streamed reasoning");
+        Assert.AreEqual(1, item.ArtifactParts.Count);
+        Assert.AreEqual("streamed-result.txt", item.ArtifactParts[0].DisplayName);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ErrorReasonWithMixedPartsRetainsSupportedArtifact()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ThreadId = "mixed-error-thread",
+            TurnId = "mixed-error-turn",
+            ItemId = "mixed-error-item",
+            Text = "Visible result",
+            ErrorReason = "rateLimitExceeded",
+            Parts =
+            [
+                new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Unsupported live item details." },
+                new ArtifactPart
+                {
+                    Kind = ArtifactPartKind.File,
+                    DisplayName = "result.txt",
+                    ActionId = "open-result",
+                    AllowedActions = [ArtifactActionKind.Open],
+                },
+            ],
+        });
+
+        ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "mixed-error-item");
+        Assert.AreEqual(1, item.ArtifactParts.Count);
+        Assert.AreEqual("File", item.ArtifactParts[0].KindText);
+        Assert.AreEqual("result.txt", item.ArtifactParts[0].DisplayName);
+        StringAssert.Contains(item.Text, "Visible result");
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ChatViewModel_FallbackOnlyCompletionWithoutStreamedTextDoesNotCreateResultCard(bool agentMessage)
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, FeatureTier = CodexFeatureTier.Tier170 });
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            IsAgentMessage = agentMessage,
+            ThreadId = "fallback-only-live-thread",
+            TurnId = "fallback-only-live-turn",
+            ItemId = "fallback-only-live-item",
+            Parts = [new ArtifactPart
+            {
+                Kind = ArtifactPartKind.Fallback,
+                Text = "The reasoning result is not supported for display.",
+            }],
+        });
+
+        Assert.IsFalse(vm.Items.Any(item => item.ItemId == "fallback-only-live-item"),
+            "A fallback-only completion without streamed text must not leave an empty row.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_FallbackCompletionRemovesWhitespaceOnlyRow()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ReasoningSummaryDelta,
+            ItemId = "empty-reasoning",
+            Text = "   ",
+        });
+        Assert.IsTrue(vm.Items.Any(item => item.ItemId == "empty-reasoning"));
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ItemId = "empty-reasoning",
+            Parts = [new ArtifactPart { Kind = ArtifactPartKind.Fallback }],
+        });
+        Assert.IsFalse(vm.Items.Any(item => item.ItemId == "empty-reasoning"));
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_FallbackHistoryCompletesStreamedRowWithoutReplacingText()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ListThreadItemsHandler = (request, _) => Task.FromResult(request.Cursor is null
+                ? new ThreadItemsPage { Items = [HistoryItem("newest")], NextCursor = "older" }
+                : new ThreadItemsPage
+                {
+                    Items = [new ThreadHistoryItem
+                    {
+                        Id = "streamed",
+                        TurnId = "turn",
+                        Type = "reasoning",
+                        Parts = [new ArtifactPart { Kind = ArtifactPartKind.Fallback }],
+                    }],
+                }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, FeatureTier = CodexFeatureTier.Tier170 });
+        vm.SelectedThread = new ThreadSummary { Id = "fallback-merge" };
+        await WaitForAsync(() => vm.CanLoadOlderHistory);
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ReasoningSummaryDelta,
+            ItemId = "streamed",
+            TurnId = "turn",
+            Text = "Visible reasoning",
+        });
+
+        await RunCommandAsync(vm.LoadOlderHistoryCommand);
+        ChatItemViewModel row = vm.Items.Single(item => item.ItemId == "streamed");
+        Assert.IsNotNull(row.HistoryKey);
+        Assert.IsTrue(row.IsHistoryCompleted);
+        StringAssert.Contains(row.Text, "Visible reasoning");
+        Assert.AreEqual(0, row.ArtifactParts.Count);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_LiveFallbackPartIsHiddenWhenSupportedArtifactIsPresent()
+    {
+        using var vm = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemCompleted,
+            ThreadId = "mixed-live-thread",
+            TurnId = "mixed-live-turn",
+            ItemId = "mixed-live-item",
+            Text = "Visible result",
+            Parts =
+            [
+                new ArtifactPart
+                {
+                    Kind = ArtifactPartKind.Fallback,
+                    Text = "Unsupported live item details.",
+                },
+                new ArtifactPart
+                {
+                    Kind = ArtifactPartKind.File,
+                    DisplayName = "result.txt",
+                    ActionId = "open-result",
+                    AllowedActions = [ArtifactActionKind.Open],
+                },
+            ],
+        });
+
+        ChatItemViewModel item = vm.Items.Single(value => value.ItemId == "mixed-live-item");
+        Assert.AreEqual(1, item.ArtifactParts.Count);
+        StringAssert.Contains(item.Text, "Visible result");
+        Assert.AreEqual("File", item.ArtifactParts[0].KindText);
+        Assert.AreEqual("result.txt", item.ArtifactParts[0].DisplayName);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_HistoryFallbackOnlyRowIsOmittedAndSupportedArtifactRemains()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ListThreadItemsHandler = (_, _) => Task.FromResult(new ThreadItemsPage
+            {
+                Items =
+                [
+                    new ThreadHistoryItem
+                    {
+                        Id = "fallback-only-history-item",
+                        TurnId = "fallback-history-turn",
+                        Type = "reasoning",
+                        Parts = [new ArtifactPart
+                        {
+                            Kind = ArtifactPartKind.Fallback,
+                            Text = "The reasoning result is not supported for display.",
+                        }],
+                    },
+                    new ThreadHistoryItem
+                    {
+                        Id = "mixed-history-item",
+                        TurnId = "fallback-history-turn",
+                        Type = "artifact",
+                        Text = "Saved result",
+                        Parts =
+                        [
+                            new ArtifactPart
+                            {
+                                Kind = ArtifactPartKind.Fallback,
+                                Text = "Unsupported historical item details.",
+                            },
+                            new ArtifactPart
+                            {
+                                Kind = ArtifactPartKind.Image,
+                                DisplayName = "history-result.png",
+                            },
+                        ],
+                    },
+                ],
+            }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Tier170,
+        });
+        var thread = new ThreadSummary { Id = "fallback-history-thread" };
+        vm.Threads.Add(thread);
+        vm.SelectedThread = thread;
+        await WaitForAsync(() => vm.Items.Any(item => item.ItemId == "mixed-history-item")
+            && vm.HistoryStatusText.StartsWith("Read-only history", StringComparison.Ordinal));
+
+        Assert.IsFalse(vm.Items.Any(item => item.ItemId == "fallback-only-history-item"),
+            "A fallback-only history entry without text must not leave an empty Result row.");
+        ChatItemViewModel mixed = vm.Items.Single(item => item.ItemId == "mixed-history-item");
+        Assert.AreEqual(1, mixed.ArtifactParts.Count);
+        StringAssert.Contains(mixed.Text, "Saved result");
+        Assert.AreEqual("Image", mixed.ArtifactParts[0].KindText);
+        Assert.AreEqual("history-result.png", mixed.ArtifactParts[0].DisplayName);
     }
 
     [TestMethod]
@@ -7390,6 +7693,34 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(line.Contains("boom", StringComparison.Ordinal));
         Assert.IsFalse(line.Contains('\n'), "A diagnostic must occupy a single Output line.");
         Assert.IsFalse(line.Contains('\r'), "A diagnostic must occupy a single Output line.");
+    }
+
+    [TestMethod]
+    public void ConversationEventPresentation_FormatDiagnostic_Error_IncludesReasonWhenTextIsMissing()
+    {
+        string line = ConversationEventPresentation.FormatDiagnostic(new ConversationEvent
+        {
+            Kind = ConversationEventKind.Error,
+            ErrorReason = "rateLimitExceeded",
+            Parts = [new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Unsupported diagnostic placeholder." }],
+        });
+
+        Assert.AreEqual("[codex-error] reason=rateLimitExceeded", line);
+    }
+
+    [TestMethod]
+    public void ConversationEventPresentation_FormatDiagnostic_ErrorReasonIsSanitizedBeforeOutput()
+    {
+        string line = ConversationEventPresentation.FormatDiagnostic(new ConversationEvent
+        {
+            Kind = ConversationEventKind.Error,
+            ErrorReason = "access_token=private-value",
+        });
+
+        string sanitized = ExtensionDiagnostics.Sanitize(line);
+
+        Assert.IsFalse(sanitized.Contains("private-value", StringComparison.Ordinal));
+        StringAssert.Contains(sanitized, "access_token=[REDACTED]");
     }
 
     [TestMethod]

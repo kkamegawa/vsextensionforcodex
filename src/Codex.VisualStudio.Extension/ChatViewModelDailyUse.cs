@@ -266,6 +266,27 @@ public sealed partial class ChatViewModel
         if (value.Parts.Count > 0 && value.ItemId is { Length: > 0 })
         {
             ChatItemViewModel? item = FindDailyUseTranscriptItem(value, notification);
+            if (IsFallbackOnly(value.Parts, value.Text))
+            {
+                // A placeholder completes a streamed item without replacing its text or attachments.
+                if (item is not null && value.Kind == ConversationEventKind.ItemCompleted)
+                {
+                    CompleteFallbackItem(item);
+                    if (value.IsAgentMessage)
+                    {
+                        item.ApplyContentTokenCount(value.ContentTokenCount);
+                    }
+                }
+
+                // Keep the completion update above, then let errors reach the diagnostic path.
+                if (value.Kind == ConversationEventKind.Error || value.ErrorReason is not null)
+                {
+                    return false;
+                }
+
+                return true;
+            }
+
             if (item is null)
             {
                 item = new ChatItemViewModel("Result", string.Empty, value.Kind)
@@ -276,43 +297,55 @@ public sealed partial class ChatViewModel
                 };
                 Items.Add(item);
             }
-            if (item is not null)
+
+            item.ReplaceArtifactParts(TranscriptParts(value.Parts, value.Text)
+                .Select(part => CreateArtifactPartPresentation(part, notification))
+                .ToArray());
+            if (value.Text is not null)
             {
-                // A fallback-only completion carries no content; keep text already streamed
-                // into the item (for example reasoning) instead of replacing it with a notice.
-                bool keepStreamedContent = value.Text is null
-                    && !string.IsNullOrEmpty(item.Text)
-                    && value.Parts.All(static part => part.Kind == ArtifactPartKind.Fallback);
-                if (!keepStreamedContent)
-                {
-                    // The transcript already renders value.Text; do not repeat it as a text card.
-                    var projected = value.Parts
-                        .Where(part => !(part.Kind == ArtifactPartKind.Text
-                            && value.Text is not null
-                            && string.Equals(part.Text, value.Text, StringComparison.Ordinal)))
-                        .Take(MaximumArtifactParts)
-                        .Select(part => CreateArtifactPartPresentation(part, notification))
-                        .ToArray();
-                    item.ReplaceArtifactParts(projected);
-                }
-
-                if (value.Text is not null)
-                {
-                    item.Text = markdown.ToSafeText(value.Text);
-                }
-
-                if (value.IsAgentMessage && value.Kind == ConversationEventKind.ItemCompleted)
-                {
-                    item.ApplyContentTokenCount(value.ContentTokenCount);
-                }
-
-                item.IsHistoryCompleted = value.Kind == ConversationEventKind.ItemCompleted;
-                return true;
+                item.Text = markdown.ToSafeText(value.Text);
             }
+
+            if (value.IsAgentMessage && value.Kind == ConversationEventKind.ItemCompleted)
+            {
+                item.ApplyContentTokenCount(value.ContentTokenCount);
+            }
+
+            item.IsHistoryCompleted = value.Kind == ConversationEventKind.ItemCompleted;
+            return true;
         }
 
         return false;
     }
+
+    private static bool IsFallbackOnly(IReadOnlyList<ArtifactPart> parts, string? text)
+        => parts is { Count: > 0 } && string.IsNullOrWhiteSpace(text)
+            && parts.All(static part => part.Kind == ArtifactPartKind.Fallback);
+
+    private void CompleteFallbackItem(ChatItemViewModel item, string? historyKey = null)
+    {
+        if (string.IsNullOrWhiteSpace(item.Text) && item.ArtifactParts.Count == 0
+            && !item.IsPlanItem && item.Kind != ConversationEventKind.Error
+            && !item.IsTruncated && string.IsNullOrEmpty(item.OverflowFile))
+        {
+            if (item.HistoryKey is not null)
+            {
+                historyItemKeys.Remove(item.HistoryKey);
+            }
+
+            Items.Remove(item);
+            return;
+        }
+
+        item.HistoryKey ??= historyKey;
+        item.IsHistoryCompleted = true;
+    }
+
+    // Keep the original parts for exports. The transcript already renders the body separately.
+    private static IEnumerable<ArtifactPart> TranscriptParts(IReadOnlyList<ArtifactPart> parts, string? text)
+        => parts.Where(part => part.Kind != ArtifactPartKind.Fallback
+            && !(part.Kind == ArtifactPartKind.Text && text is not null && string.Equals(part.Text, text, StringComparison.Ordinal)))
+            .Take(MaximumArtifactParts);
 
     private ChatItemViewModel? FindDailyUseTranscriptItem(ConversationEvent value, WorkerNotification<ConversationEvent> notification)
         => Items.LastOrDefault(item =>
@@ -433,12 +466,7 @@ public sealed partial class ChatViewModel
                 owner.StatePartitionFingerprint,
                 owner.OwnerGeneration,
                 owner.ConnectionGeneration);
-            // The history text is already rendered by the item; skip a text card that repeats it.
-            ArtifactPartPresentationViewModel[] parts = historyItem.Parts
-                .Where(part => !(part.Kind == ArtifactPartKind.Text
-                    && historyItem.Text is not null
-                    && string.Equals(part.Text, historyItem.Text, StringComparison.Ordinal)))
-                .Take(MaximumArtifactParts)
+            ArtifactPartPresentationViewModel[] parts = TranscriptParts(historyItem.Parts, historyItem.Text)
                 .Select(part => new ArtifactPartPresentationViewModel(
                     part,
                     markdown,

@@ -349,6 +349,17 @@ public sealed partial class ChatViewModel
             return;
         }
 
+        if (!restrictive && IsFallbackOnly(value.Parts, value.Text))
+        {
+            RemoveAgentRaw(agentRawKey);
+            if (existing is not null)
+            {
+                CompleteFallbackItem(existing);
+            }
+
+            return;
+        }
+
         if (existing?.IsHistoryCompleted == true)
         {
             bool historyMayDisplayParts = decision is null or { Mode: AgentMessageDisplayMode.Show };
@@ -568,11 +579,7 @@ public sealed partial class ChatViewModel
             return;
         }
 
-        ArtifactPartPresentationViewModel[] parts = value.Parts
-            .Where(part => !(part.Kind == ArtifactPartKind.Text
-                && value.Text is not null
-                && string.Equals(part.Text, value.Text, StringComparison.Ordinal)))
-            .Take(MaximumArtifactParts)
+        ArtifactPartPresentationViewModel[] parts = TranscriptParts(value.Parts, value.Text)
             .Select(part => CreateArtifactPartPresentation(part, notification))
             .ToArray();
         item.ReplaceArtifactParts(parts);

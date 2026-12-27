@@ -4408,6 +4408,22 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 && string.Equals(item.ItemId, historyItem.Id, StringComparison.Ordinal)
                 && item.OwnerGeneration == owner.OwnerGeneration
                 && item.ConnectionGeneration == owner.ConnectionGeneration));
+        if (historyItem.ErrorReason is null && historyItem.Plan is null
+            && IsFallbackOnly(historyItem.Parts, historyItem.Text)
+            && (historyItem.Type != "agentMessage"
+                || (historyItem.AgentMessageDisplayDecision is null or { Mode: AgentMessageDisplayMode.Show }
+                    && GetRestrictedAgentDisplayDecision(owner, threadId, historyItem.TurnId, historyItem.Id) is null)))
+        {
+            // Do not reserve the key for a placeholder. A later page may supply real content.
+            if (existingItem is not null)
+            {
+                existingItem.ApplyTiming(historyItem.StartedAtMs, historyItem.CompletedAtMs);
+                CompleteFallbackItem(existingItem, key);
+            }
+
+            return;
+        }
+
         if (!historyItemKeys.Add(key))
         {
             AgentMessageDisplayDecision? decision = existingItem is null

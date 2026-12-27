@@ -36,13 +36,17 @@ public static class ConversationEventPresentation
         }
 
         string? detail = value.Text ?? value.PayloadJson;
+        string detailText = Compact(detail);
+        string reasonSuffix = string.IsNullOrWhiteSpace(value.ErrorReason)
+            ? string.Empty
+            : " reason=" + Compact(value.ErrorReason);
+        string detailSuffix = detailText.Length == 0 ? string.Empty : " " + detailText;
         if (value.Kind == ConversationEventKind.Error)
         {
-            return $"[codex-error] {Compact(detail)}";
+            return $"[codex-error]{reasonSuffix}{detailSuffix}";
         }
 
-        string suffix = string.IsNullOrEmpty(detail) ? string.Empty : " " + Compact(detail);
-        return $"[event] {value.Kind} thread={value.ThreadId ?? "-"} turn={value.TurnId ?? "-"} item={value.ItemId ?? "-"}{suffix}";
+        return $"[event] {value.Kind} thread={value.ThreadId ?? "-"} turn={value.TurnId ?? "-"} item={value.ItemId ?? "-"}{reasonSuffix}{detailSuffix}";
     }
 
     // Collapses newlines so each diagnostic occupies a single Output line.
