@@ -52,7 +52,7 @@ Use one display projection for the transcript, turn summaries, thread previews, 
 
 - **Cron** — Require four consecutive lines beginning with `Automation: `, `Automation ID: `, `Automation memory: ` and `Last run: ` in that order, followed by a blank line. Preserve the remaining instructions. Reject a second memory and last-run header pair in the body.
 - **Heartbeat** — Require a complete `<heartbeat>` wrapper with optional `<automation_id>`, required `<current_time_iso>` and final `<instructions>` in order. Extract only the instruction text, removing wrapper-only lines while preserving indentation. Do not evaluate markup or external entities.
-- **Delegation** — For a recognized `<codex_delegation>` wrapper with a source thread ID, extract `<input>` and decode the three upstream escapes once. Keep plain delegated text literal.
+- **Delegation** — For a recognized `<codex_delegation>` wrapper with a source thread ID, extract `<input>` and decode the three upstream escapes once. Keep plain delegated text literal. If the content starts with a delegation envelope but lacks its source thread ID, input or closing tag, display the source label alone and exclude the raw envelope from previews, summaries, export and local search.
 
 For empty, malformed, unfamiliar or non-text scheduled content, show only the localized source label in the transcript. Omit the body from every surface, including search. Never substitute raw history or summary output. Use a safe preview once, suppress duplicates by thread, turn and item, and keep `isSteer` inside the active turn without starting its summary. Pin positive and negative fixtures to the tagged upstream decoder and its tests.
 
@@ -67,7 +67,9 @@ The CLI controls `tools.image_generation.storage`. The default is `codex_home`. 
 | Remote | `workspace` | Server root mapped into the trusted local root | Valid local image | Valid local file |
 | Remote | `codex_home` | Only within the same explicit mapping | Valid local image | Valid local file |
 
-Recheck the owner, mapping, physical boundary, existence and type before every action. A rejected path or denied save gives no file actions. A `fileId` alone is display-only. Without a usable file, allow Preview alone for a valid inline result. Require matching PNG or JPEG MIME and signature, at most 10 MiB after Base64 decoding, at most 4,096 pixels per side and at most 16,000,000 pixels in total. Otherwise show the unavailable state. Retain the isolated temporary preview cache. Do not retry a save, grant access to the home directory or create a persistent fallback copy.
+The local rows assume a local save. When a remote origin is known, require an explicit mapping even through a local app-server. The stable image item carries no executor identity. An unrelated assistant message cannot establish it. Without independent evidence, identical paths on different machines can remain indistinguishable.
+
+Recheck the owner, mapping, physical boundary, existence and type before every action. A rejected path or denied save gives no file actions. A `fileId` alone is display-only. Without a usable file, allow Preview alone for a valid inline result. For both saved and inline previews, check the PNG or JPEG MIME and signature, a 10 MiB byte limit (after Base64 decoding for inline content), a 4,096 pixel limit per side and a 16,000,000 pixel limit in total before rendering. Bound file reads and check dimensions before full image decoding. A preview size limit does not disable Open or Reveal for an otherwise validated image file. Otherwise show the unavailable state. Retain the isolated temporary preview cache. Do not retry a save, grant access to the home directory or create a persistent fallback copy.
 
 ### 7. Configuration reads
 
