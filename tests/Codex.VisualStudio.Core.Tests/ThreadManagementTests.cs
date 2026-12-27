@@ -190,7 +190,7 @@ public sealed partial class CodexSessionServiceTests
                 {
                     data = new object[]
                     {
-                        new { id = "child", attachedToThreadId = "parent" },
+                        new { id = "child", name = "Saved child conversation", preview = "Opening prompt", attachedToThreadId = "parent" },
                         new { id = "independent-fork", forkedFromId = "other-thread" },
                     },
                     nextCursor = (string?)null,
@@ -212,6 +212,8 @@ public sealed partial class CodexSessionServiceTests
 
         Assert.IsTrue(ParametersFor(connection, "thread/list").GetProperty("includeAttachedThreads").GetBoolean());
         Assert.AreEqual("parent", page.Threads.Single(thread => thread.Id == "child").LinkedParentThreadId);
+        Assert.AreEqual("Saved child conversation", page.Threads.Single(thread => thread.Id == "child").Name);
+        Assert.IsNull(page.Threads.Single(thread => thread.Id == "independent-fork").Name);
         Assert.IsNull(page.Threads.Single(thread => thread.Id == "independent-fork").LinkedParentThreadId);
     }
 

@@ -129,7 +129,8 @@
                 <Grid>
                   <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
-                    <RowDefinition Height="Auto" />
+                    <!-- A bounded host must pass its remaining height to a scrollable body. -->
+                    <RowDefinition Height="*" />
                   </Grid.RowDefinitions>
                   <ToggleButton x:Name="HeaderSite"
                                 Grid.Row="0"
@@ -2374,16 +2375,23 @@
                     </DataTemplate>
                   </ListBox.ItemTemplate>
                 </ListBox>
-              <Button Grid.Row="3" Margin="0,4,0,0" Content="Load more conversations"
-                      Command="{Binding LoadMoreCommand}"
-                      Style="{StaticResource SmallRoundButtonStyle}"
-                      AutomationProperties.Name="Load more conversations" />
+              <WrapPanel Grid.Row="3">
+                <Button Margin="0,4,6,0" Content="Join conversation"
+                        Command="{Binding JoinThreadCommand}"
+                        Visibility="{Binding IsHistoryOnly, Converter={StaticResource BoolToVis}}"
+                        Style="{StaticResource SmallRoundButtonStyle}"
+                        AutomationProperties.Name="Join selected conversation" />
+                <Button Margin="0,4,0,0" Content="Load more conversations"
+                        Command="{Binding LoadMoreCommand}"
+                        Style="{StaticResource SmallRoundButtonStyle}"
+                        AutomationProperties.Name="Load more conversations" />
+              </WrapPanel>
               <Expander Grid.Row="4" Margin="0,6,0,0"
                         Style="{StaticResource CommandOutputExpanderStyle}" Visibility="Visible"
                         IsExpanded="{Binding IsHistoryDetailsExpanded, Mode=TwoWay}"
                         Header="{Binding HistoryDetailsHeaderText}"
                         AutomationProperties.Name="{Binding HistoryDetailsHeaderText}">
-                <ScrollViewer MaxHeight="280" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel>
                         <StackPanel Margin="0,0,0,6"
                                     Visibility="{Binding IsLinkedForkFeatureAvailable, Converter={StaticResource BoolToVis}}">
@@ -2489,11 +2497,6 @@
                             </WrapPanel>
                           </StackPanel>
                           <WrapPanel>
-                            <Button Margin="0,0,4,4" Content="Join conversation"
-                                    Command="{Binding JoinThreadCommand}"
-                                    Visibility="{Binding IsHistoryOnly, Converter={StaticResource BoolToVis}}"
-                                    Style="{StaticResource SmallRoundButtonStyle}"
-                                    AutomationProperties.Name="Join selected conversation" />
                             <StackPanel Margin="0,0,4,4"
                                         Visibility="{Binding IsConversationMemoryFeatureAvailable, Converter={StaticResource BoolToVis}}">
                               <Button Content="This conversation's memory"

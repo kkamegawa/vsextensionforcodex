@@ -269,9 +269,14 @@ public sealed class SlashCommandPresentationTests
         Assert.AreEqual("*", hostRows[1].Attribute("Height")?.Value,
             "The history surface must use the flexible transcript row.");
         Assert.AreEqual("2", historyList.Attribute("Grid.Row")?.Value);
-        Assert.AreEqual("3", loadMoreHistory.Attribute("Grid.Row")?.Value);
-        Assert.IsNull(loadMoreHistory.Ancestors(Presentation + "Expander").FirstOrDefault(),
-            "History pagination must be accessible without expanding conversation details.");
+        XElement actions = historyGrid.Elements(Presentation + "WrapPanel")
+            .Single(element => element.Attribute("Grid.Row")?.Value == "3");
+        XElement join = historyPanel.Descendants(Presentation + "Button")
+            .Single(element => element.Attribute("Command")?.Value == "{Binding JoinThreadCommand}");
+        Assert.AreSame(actions, loadMoreHistory.Parent);
+        Assert.AreSame(actions, join.Parent,
+            "Join must remain reachable even when conversation details are collapsed or scrolled.");
+        Assert.AreEqual("{Binding IsHistoryOnly, Converter={StaticResource BoolToVis}}", join.Attribute("Visibility")?.Value);
         Assert.IsNull(historyList.Attribute("MinHeight"),
             "The conversation list must be allowed to shrink with a short tool-window viewport instead of clipping the panel.");
         Assert.AreEqual("True", historyList.Attribute("VirtualizingPanel.IsVirtualizing")?.Value);
@@ -300,10 +305,19 @@ public sealed class SlashCommandPresentationTests
             "Expanded details share flexible space with the history list without a measure feedback loop.");
         Assert.IsNull(details.Attribute("MaxHeight"),
             "The details row is allocated proportionally instead of using a fixed expander height.");
-        Assert.AreEqual("280", details
-            .Descendants(Presentation + "ScrollViewer")
-            .Single()
-            .Attribute("MaxHeight")?.Value);
+        XElement detailsScroll = details.Element(Presentation + "ScrollViewer")!;
+        Assert.AreEqual("Auto", detailsScroll.Attribute("VerticalScrollBarVisibility")?.Value);
+        Assert.AreEqual("Disabled", detailsScroll.Attribute("HorizontalScrollBarVisibility")?.Value);
+        Assert.IsNull(detailsScroll.Attribute("MaxHeight"));
+        XElement presenter = document.Descendants(Presentation + "Style")
+            .Single(element => element.Attribute(xaml + "Key")?.Value == "CommandOutputExpanderStyle")
+            .Descendants(Presentation + "ContentPresenter")
+            .Single(element => element.Attribute(xaml + "Name")?.Value == "ExpandSite");
+        Assert.AreEqual("1", presenter.Attribute("Grid.Row")?.Value);
+        XElement contentRow = presenter.Parent!.Element(Presentation + "Grid.RowDefinitions")!
+            .Elements(Presentation + "RowDefinition").ElementAt(1);
+        Assert.AreEqual("*", contentRow.Attribute("Height")?.Value,
+            "An Auto row measures the viewer at unbounded height and clips actions instead of scrolling.");
         Assert.IsFalse(details.Descendants(Presentation + "ItemsControl")
             .Any(element => element.Attribute("MaxHeight") is not null),
             "Related conversations and attachments must remain reachable through the details scroll region.");
