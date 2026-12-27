@@ -13014,7 +13014,10 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
 {
     private readonly Func<string, ApprovalDecision, string?, Task> resolver;
     private ITimer? deadlineTimer;
-    private int deadlineStopped;
+    private const int DeadlinePending = 0;
+    private const int DeadlineWarning = 1;
+    private const int DeadlineStopped = 2;
+    private int deadlineState;
     private int resolving;
 
     internal (string Thread, string Turn, string Item)? GroupKey { get; }
@@ -13026,11 +13029,7 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
     public bool ShowTitle => IsHumanCommand || IsAdditionalApproval;
 
     [DataMember]
-    public bool IsDeadlineWarning
-    {
-        get => field;
-        private set => SetProperty(ref field, value);
-    }
+    public bool IsDeadlineWarning => Volatile.Read(ref deadlineState) == DeadlineWarning;
 
     public ApprovalViewModel(
         ApprovalRequest request,
@@ -13049,17 +13048,22 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
         if (request.ExpiresAtUtc is DateTimeOffset expires)
         {
             TimeSpan untilWarning = expires - clock.GetUtcNow() - TimeSpan.FromMinutes(1);
-            IsDeadlineWarning = untilWarning <= TimeSpan.Zero;
-            if (!IsDeadlineWarning)
+            if (untilWarning <= TimeSpan.Zero)
+            {
+                deadlineState = DeadlineWarning;
+            }
+            else
             {
                 deadlineTimer = clock.CreateTimer(_ =>
                 {
-                    if (Volatile.Read(ref deadlineStopped) == 0)
+                    // Stopping is terminal, even if disposal races an in-flight notification.
+                    if (Interlocked.CompareExchange(ref deadlineState, DeadlineWarning, DeadlinePending) == DeadlinePending)
                     {
-                        IsDeadlineWarning = true;
+                        OnPropertyChanged(nameof(IsDeadlineWarning));
                     }
                     Interlocked.Exchange(ref deadlineTimer, null)?.Dispose();
-                }, null, untilWarning, Timeout.InfiniteTimeSpan);
+                }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+                deadlineTimer.Change(untilWarning, Timeout.InfiniteTimeSpan);
             }
         }
         bool isJapanese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "ja";
@@ -13223,8 +13227,12 @@ public sealed class ApprovalViewModel : ObservableObject, IDisposable
 
     public void Dispose()
     {
-        Interlocked.Exchange(ref deadlineStopped, 1);
+        int previous = Interlocked.Exchange(ref deadlineState, DeadlineStopped);
         Interlocked.Exchange(ref deadlineTimer, null)?.Dispose();
+        if (previous == DeadlineWarning)
+        {
+            OnPropertyChanged(nameof(IsDeadlineWarning));
+        }
         GC.SuppressFinalize(this);
     }
 
