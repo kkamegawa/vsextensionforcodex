@@ -246,6 +246,9 @@ public enum InteractionAuthState
 
 public sealed class InteractionAuthStatus
 {
+    // Monotonically increasing within a Worker connection generation.
+    public long SnapshotRevision { get; set; }
+
     public bool IsLocal { get; set; }
 
     public bool IsSupported { get; set; }
@@ -271,6 +274,8 @@ public sealed class InteractionAuthStatus
 
 public sealed class McpServerAuthStatus
 {
+    public string? OperationId { get; set; }
+
     public string ServerName { get; set; } = string.Empty;
 
     public string DisplayServerName { get; set; } = string.Empty;

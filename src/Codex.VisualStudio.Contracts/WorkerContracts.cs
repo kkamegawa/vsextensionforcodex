@@ -1566,6 +1566,12 @@ public sealed class McpServerStatusInfo
 
     public string? DisplayName { get; set; }
 
+    public string? DisplayServerName { get; set; }
+
+    public bool CanInsertServerName { get; set; }
+
+    public bool IsRuntimeStatusConfirmed { get; set; }
+
     public string AuthStatus { get; set; } = string.Empty;
 
     public IReadOnlyList<string> ToolNames { get; set; } = Array.Empty<string>();

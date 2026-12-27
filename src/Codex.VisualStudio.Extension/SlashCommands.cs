@@ -119,7 +119,7 @@ internal sealed class SlashCommandCatalog
         new(SlashCommandId.Feedback, "feedback", "Send feedback to Codex.", SlashCommandArgumentKind.RequiredText, true, false, false),
         new(SlashCommandId.Fork, "fork", "Fork the current thread.", SlashCommandArgumentKind.None, true, false, false),
         new(SlashCommandId.Goal, "goal", "View or update the thread goal.", SlashCommandArgumentKind.GoalOperation, true, false, false),
-        new(SlashCommandId.Mcp, "mcp", "Show MCP server status.", SlashCommandArgumentKind.None, true, false, false),
+        new(SlashCommandId.Mcp, "mcp", "Show MCP server status or sign in to a server.", SlashCommandArgumentKind.OptionalText, true, false, false),
         new(SlashCommandId.Review, "review", "Start a code review.", SlashCommandArgumentKind.ReviewTarget, true, false, true),
         new(SlashCommandId.Fast, "fast", "Use the fast service tier for the next turn.", SlashCommandArgumentKind.None, true, true, false),
         new(SlashCommandId.Model, "model", "Select the model for the next turn.", SlashCommandArgumentKind.Model, true, true, false),
@@ -266,7 +266,8 @@ internal sealed record SlashCommandInvocation(
     string OriginalText)
 {
     public bool IsImmediateWhileTurnActive
-        => Definition.Id is SlashCommandId.Status or SlashCommandId.Mcp or SlashCommandId.Presets
+        => Definition.Id is SlashCommandId.Status or SlashCommandId.Presets
+            || (Definition.Id == SlashCommandId.Mcp && string.IsNullOrWhiteSpace(Arguments))
             ||(Definition.Id == SlashCommandId.Goal && string.IsNullOrWhiteSpace(Arguments));
 
     // A /model with settings is not coalesced: replacing it would silently drop its flags.
@@ -530,6 +531,7 @@ internal enum SlashCommandQueueDecisionKind
     Queued,
     Replaced,
     QueueFull,
+    Rejected,
 }
 
 internal sealed record SlashCommandQueueDecision(
@@ -551,6 +553,16 @@ internal sealed class SlashCommandCoordinator
         bool turnActive,
         bool permissionConfirmationPending = false)
     {
+        if (invocation.Definition.Id == SlashCommandId.Mcp
+            && (!McpCommandArgumentParser.TryParse(invocation.Arguments, out McpCommandArguments? mcp)
+                || mcp!.IsLogin))
+        {
+            return new SlashCommandQueueDecision(
+                SlashCommandQueueDecisionKind.Rejected,
+                GetQueueCount(threadId),
+                "MCP sign-in must be started explicitly when no turn is active.");
+        }
+
         // A pending /permissions confirmation holds the queue like an active turn; another
         // /permissions still runs so it can replace the pending choice.
         bool permissionHold = permissionConfirmationPending && invocation.Definition.Id != SlashCommandId.Permissions;

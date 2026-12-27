@@ -63,6 +63,22 @@ internal sealed class ProtectedAuthorizationUrlStore
         }
     }
 
+    // Restore a consumed action only when the caller still owns a live operation.
+    public bool TryRestore(long generation, string actionId, Uri uri)
+    {
+        lock (gate)
+        {
+            if (disposed || generation <= retiredGenerationCutoff || urls.Count >= MaximumEntries
+                || urls.ContainsKey((generation, actionId)) || !IsAllowed(uri))
+            {
+                return false;
+            }
+
+            urls.Add((generation, actionId), new ProtectedAuthorizationUrl(uri, uri.GetLeftPart(UriPartial.Authority)));
+            return true;
+        }
+    }
+
     public bool Remove(long generation, string actionId)
     {
         lock (gate)

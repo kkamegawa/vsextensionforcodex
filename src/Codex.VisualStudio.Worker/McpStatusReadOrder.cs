@@ -14,6 +14,17 @@ internal sealed class McpStatusReadOrder
     private long revision;
     private DateTimeOffset? evictedFollowUpsBlockedUntil;
 
+    internal long CurrentRevision
+    {
+        get
+        {
+            lock (gate)
+            {
+                return revision;
+            }
+        }
+    }
+
     internal sealed class Query(long revision, Func<CodexSessionService.McpRegistrationKey, bool> matches)
     {
         public long Revision { get; } = revision;
@@ -84,6 +95,20 @@ internal sealed class McpStatusReadOrder
 
             entry.Scheduled = true;
             return true;
+        }
+    }
+
+    // A completed login supersedes earlier status reads without proving a live connection.
+    internal void FenceLoginCompletion(CodexSessionService.McpRegistrationKey key)
+    {
+        lock (gate)
+        {
+            Entry entry = GetEntry(key);
+            entry.Revision = ++revision;
+            entry.UncertainRevision = null;
+            entry.Pending = false;
+            entry.Status = null;
+            entry.Duration = null;
         }
     }
 
