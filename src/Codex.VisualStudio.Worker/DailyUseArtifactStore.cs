@@ -20,7 +20,8 @@ internal sealed class DailyUseArtifactStore
         long connectionGeneration,
         ServerPath serverPath,
         out string actionId,
-        IReadOnlyCollection<ArtifactActionKind>? allowedActions = null)
+        IReadOnlyCollection<ArtifactActionKind>? allowedActions = null,
+        bool requireImageSignature = false)
     {
         actionId = string.Empty;
         if (string.IsNullOrWhiteSpace(statePartitionFingerprint)
@@ -53,7 +54,8 @@ internal sealed class DailyUseArtifactStore
                     && existing.ConnectionGeneration == connectionGeneration
                     && string.Equals(existing.StatePartitionFingerprint, statePartitionFingerprint, StringComparison.Ordinal)
                     && string.Equals(existing.ServerPath.Value, serverPath.Value, StringComparison.Ordinal)
-                    && existing.AllowedActions.SequenceEqual(actions))
+                    && existing.AllowedActions.SequenceEqual(actions)
+                    && existing.RequireImageSignature == requireImageSignature)
                 {
                     actionId = existingId;
                     return true;
@@ -66,7 +68,7 @@ internal sealed class DailyUseArtifactStore
             }
 
             entries.Add(candidate, new Entry(statePartitionFingerprint, ownerGeneration, connectionGeneration,
-                serverPath, null, actions));
+                serverPath, null, actions, requireImageSignature));
         }
 
         actionId = candidate;
@@ -90,8 +92,20 @@ internal sealed class DailyUseArtifactStore
         string? actionId,
         ArtifactActionKind action,
         out ServerPath serverPath)
+        => TryResolve(activeStatePartitionFingerprint, ownerGeneration, connectionGeneration, actionId,
+            action, out serverPath, out _);
+
+    public bool TryResolve(
+        string? activeStatePartitionFingerprint,
+        long ownerGeneration,
+        long connectionGeneration,
+        string? actionId,
+        ArtifactActionKind action,
+        out ServerPath serverPath,
+        out bool requireImageSignature)
     {
         serverPath = null!;
+        requireImageSignature = false;
         if (string.IsNullOrWhiteSpace(activeStatePartitionFingerprint)
             || ownerGeneration <= 0
             || connectionGeneration <= 0
@@ -113,6 +127,7 @@ internal sealed class DailyUseArtifactStore
             }
 
             serverPath = entry.ServerPath;
+            requireImageSignature = entry.RequireImageSignature;
             return true;
         }
     }
@@ -145,7 +160,7 @@ internal sealed class DailyUseArtifactStore
             }
 
             entries.Add(candidate, new Entry(statePartitionFingerprint, ownerGeneration, connectionGeneration,
-                null, preview, new[] { ArtifactActionKind.Preview }));
+                null, preview, new[] { ArtifactActionKind.Preview }, false));
             previewEntryCount++;
             previewStoreBytes += preview.Bytes.Length;
         }
@@ -251,7 +266,8 @@ internal sealed class DailyUseArtifactStore
         long ConnectionGeneration,
         ServerPath? ServerPath,
         ArtifactPreviewInfo? Preview,
-        IReadOnlyCollection<ArtifactActionKind> AllowedActions);
+        IReadOnlyCollection<ArtifactActionKind> AllowedActions,
+        bool RequireImageSignature);
 }
 
 /// <summary>Validates bounded PNG/JPEG bytes and dimensions before a renderer attempts decoding.</summary>

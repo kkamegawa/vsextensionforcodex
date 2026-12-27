@@ -473,13 +473,537 @@ public sealed partial class CodexSessionServiceTests
         }
 
         Assert.AreEqual(4, completed.Count);
-        StringAssert.Contains(completed[0].Parts[0].Text, "reference that this connection cannot preview");
-        StringAssert.Contains(completed[0].Parts[1].Text, "1 local input image");
+        Assert.AreEqual(LocalizedStrings.Get("DailyUse.ImageGeneration.ReferenceOnly"), completed[0].Parts[0].Text);
+        Assert.AreEqual(LocalizedStrings.Get("DailyUse.ImageGeneration.GeneratedFromOne"), completed[0].Parts[1].Text);
         Assert.IsFalse(JsonSerializer.Serialize(completed[0]).Contains("secret", StringComparison.Ordinal), "Input image paths are not exposed.");
-        Assert.AreEqual(ArtifactPartKind.Image, completed[1].Parts.Single().Kind, "Unrecognized or malformed per-image metadata must not hide inline image content.");
-        Assert.AreEqual("image/png", completed[1].Parts.Single().MimeType);
-        StringAssert.Contains(completed[2].Parts.Single().Text, "reference", "fileId wins over an empty migration result.");
-        Assert.AreEqual("Image generation failed.", completed[3].Parts.Single().Text);
+        ArtifactPart inlineImage = completed[1].Parts.Single(part => part.Kind == ArtifactPartKind.Image);
+        Assert.AreEqual("image/png", inlineImage.MimeType,
+            "Unrecognized or malformed per-image metadata must not hide inline image content.");
+        Assert.IsNotNull(inlineImage.ActionId);
+        CollectionAssert.AreEqual(new[] { ArtifactActionKind.Preview }, inlineImage.AllowedActions.ToArray());
+        Assert.AreEqual(LocalizedStrings.Get("DailyUse.ImageGeneration.InlinePreviewOnly"), completed[1].Parts[0].Text);
+        StringAssert.Contains(completed[2].Parts.Single().Text, LocalizedStrings.Get("DailyUse.ImageGeneration.ReferenceOnly"),
+            "fileId wins over an empty migration result.");
+        Assert.IsNull(completed[2].Parts.Single().ActionId);
+        Assert.AreEqual(0, completed[2].Parts.Single().AllowedActions.Count);
+        Assert.AreEqual(LocalizedStrings.Get("DailyUse.ImageGeneration.Failed"), completed[3].Parts.Single().Text);
+    }
+
+    [TestMethod]
+    [DataRow(false, "workspace", true, DisplayName = "Local workspace storage inside the workspace is available")]
+    [DataRow(false, "codex_home_inside", true, DisplayName = "Local codex_home storage inside the workspace is available")]
+    [DataRow(false, "codex_home", false, DisplayName = "Local codex_home storage outside the workspace is denied")]
+    [DataRow(false, "remote_executor", false, DisplayName = "POSIX remote executor paths are not mapped by a local app-server")]
+    [DataRow(true, "workspace", true, DisplayName = "Remote workspace storage inside the mapping is available")]
+    [DataRow(true, "codex_home", true, DisplayName = "Remote codex_home storage inside the explicit mapping is available")]
+    [DataRow(true, "codex_home_outside_mapping", false, DisplayName = "Remote codex_home storage outside the explicit mapping is denied")]
+    public async Task GeneratedImageSavedPathActionsFollowStorageAndConnectionBoundaries(
+        bool remote,
+        string storage,
+        bool expectedAvailable)
+    {
+        string id = Guid.NewGuid().ToString("N");
+        string workspace = Path.Combine(Path.GetTempPath(), $"codex-image-workspace-{id}");
+        string codexHome = Path.Combine(Path.GetTempPath(), $"codex-image-home-{id}");
+        string relativePath = storage is "workspace" or "remote_executor"
+            ? Path.Combine("generated_images", "generated.png")
+            : Path.Combine("codex_home", "generated_images", "generated.png");
+        string localPath = remote || storage is "workspace" or "codex_home_inside" or "remote_executor"
+            ? Path.Combine(workspace, relativePath)
+            : Path.Combine(codexHome, "generated_images", "generated.png");
+        string savedPath = !remote && storage == "remote_executor"
+            ? "/remote/workspace/generated_images/generated.png"
+            : remote
+            ? (storage == "codex_home_outside_mapping"
+                ? "/codex-home/generated_images/generated.png"
+                : "/srv/repo/" + relativePath.Replace(Path.DirectorySeparatorChar, '/'))
+            : localPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        await File.WriteAllBytesAsync(localPath, Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="));
+
+        var connection = CurrentTargetConnection((_, _) => null);
+        await using var service = CreateService();
+        WorkerOptions options = Options(workspace, remote: remote);
+        if (remote)
+        {
+            options.LocalRoot = workspace;
+            options.ServerRoot = "/srv/repo";
+        }
+
+        ConversationEvent? completed = null;
+        service.ConversationEventReceived += (value, _) =>
+        {
+            if (value.Kind == ConversationEventKind.ItemCompleted)
+            {
+                completed = value;
+            }
+
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            await service.InitializeAsync(connection, options, CancellationToken.None);
+            await connection.EmitNotificationAsync("item/completed", new
+            {
+                threadId = "thread-1",
+                turnId = "turn-1",
+                item = new { id = "generated-image", type = "imageGeneration", status = "completed", savedPath },
+            });
+
+            ArtifactPart image = completed?.Parts.Single()
+                ?? throw new AssertFailedException("The generated image did not produce one image part.");
+            if (expectedAvailable)
+            {
+                Assert.IsNotNull(image.ActionId);
+                CollectionAssert.AreEqual(
+                    new[] { ArtifactActionKind.Preview, ArtifactActionKind.Open, ArtifactActionKind.Reveal },
+                    image.AllowedActions.ToArray());
+                ArtifactActionResult opened = await service.ResolveArtifactActionAsync(new ArtifactActionRequest
+                {
+                    StatePartitionFingerprint = service.StatePartitionFingerprint,
+                    OwnerGeneration = service.OwnerGeneration,
+                    ConnectionGeneration = service.ConnectionGeneration,
+                    ActionId = image.ActionId,
+                    Action = ArtifactActionKind.Open,
+                }, CancellationToken.None);
+
+                Assert.IsTrue(opened.Success, opened.FailureReason);
+                Assert.AreEqual(localPath, opened.LocalPath);
+
+                File.Delete(localPath);
+                ArtifactActionResult afterDeletion = await service.ResolveArtifactActionAsync(new ArtifactActionRequest
+                {
+                    StatePartitionFingerprint = service.StatePartitionFingerprint,
+                    OwnerGeneration = service.OwnerGeneration,
+                    ConnectionGeneration = service.ConnectionGeneration,
+                    ActionId = image.ActionId,
+                    Action = ArtifactActionKind.Reveal,
+                }, CancellationToken.None);
+                Assert.IsFalse(afterDeletion.Success, "A saved image that disappears after registration cannot be opened or revealed.");
+            }
+            else
+            {
+                Assert.IsNull(image.ActionId);
+                Assert.AreEqual(0, image.AllowedActions.Count);
+                Assert.AreEqual(LocalizedStrings.Get("DailyUse.ImageGeneration.SavedFileUnavailable"), image.Text);
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+
+            if (Directory.Exists(codexHome))
+            {
+                Directory.Delete(codexHome, recursive: true);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task UnusableGeneratedImagePathFallsBackToInlinePreviewOnly()
+    {
+        const string rawPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        string workspace = Path.Combine(Path.GetTempPath(), $"codex-image-fallback-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+        string outsidePath = Path.Combine(Path.GetTempPath(), $"codex-image-outside-{Guid.NewGuid():N}.png");
+        await File.WriteAllBytesAsync(outsidePath, Convert.FromBase64String(rawPng));
+
+        var connection = CurrentTargetConnection((_, _) => null);
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(workspace), CancellationToken.None);
+        ConversationEvent? completed = null;
+        service.ConversationEventReceived += (value, _) =>
+        {
+            if (value.Kind == ConversationEventKind.ItemCompleted)
+            {
+                completed = value;
+            }
+
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            await connection.EmitNotificationAsync("item/completed", new
+            {
+                threadId = "thread-1",
+                turnId = "turn-1",
+                item = new
+                {
+                    id = "generated-image",
+                    type = "imageGeneration",
+                    status = "completed",
+                    savedPath = outsidePath,
+                    fileId = "opaque-file-id",
+                    result = rawPng,
+                },
+            });
+
+            ArtifactPart image = completed?.Parts.Single(part => part.Kind == ArtifactPartKind.Image)
+                ?? throw new AssertFailedException("The inline image was not retained as a preview.");
+            Assert.IsNull(image.DisplayName);
+            Assert.IsNotNull(image.ActionId);
+            CollectionAssert.AreEqual(new[] { ArtifactActionKind.Preview }, image.AllowedActions.ToArray());
+            Assert.AreEqual(LocalizedStrings.Get("DailyUse.ImageGeneration.InlinePreviewOnly"), completed?.Parts[0].Text);
+            Assert.IsFalse(JsonSerializer.Serialize(completed).Contains(outsidePath, StringComparison.Ordinal));
+
+            ArtifactActionResult preview = await service.ResolveArtifactActionAsync(new ArtifactActionRequest
+            {
+                StatePartitionFingerprint = service.StatePartitionFingerprint,
+                OwnerGeneration = service.OwnerGeneration,
+                ConnectionGeneration = service.ConnectionGeneration,
+                ActionId = image.ActionId,
+                Action = ArtifactActionKind.Preview,
+            }, CancellationToken.None);
+
+            Assert.IsTrue(preview.Success, preview.FailureReason);
+            CollectionAssert.AreEqual(Convert.FromBase64String(rawPng), preview.PreviewBytes);
+            Assert.IsFalse(Directory.EnumerateFiles(workspace, "*", SearchOption.AllDirectories).Any(),
+                "Inline previews remain in the isolated preview store and do not create a persistent workspace copy.");
+
+            await connection.EmitNotificationAsync("item/completed", new
+            {
+                threadId = "thread-1",
+                turnId = "turn-1",
+                item = new
+                {
+                    id = "invalid-inline-image",
+                    type = "imageGeneration",
+                    status = "completed",
+                    result = "not an image",
+                },
+            });
+
+            ArtifactPart invalidInline = completed?.Parts.Single()
+                ?? throw new AssertFailedException("Invalid inline image data did not produce a fallback part.");
+            Assert.AreEqual(LocalizedStrings.Get("DailyUse.ImageGeneration.NoSafePreview"), invalidInline.Text);
+            Assert.IsNull(invalidInline.ActionId);
+        }
+        finally
+        {
+            if (File.Exists(outsidePath))
+            {
+                File.Delete(outsidePath);
+            }
+
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task GeneratedImageOverPreviewByteLimitKeepsOnlyOpenAndRevealActions()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Generated image file actions require the Windows host.");
+        }
+
+        string workspace = Path.Combine(Path.GetTempPath(), $"codex-image-large-{Guid.NewGuid():N}");
+        string localPath = Path.Combine(workspace, "generated_images", "large.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        await File.WriteAllBytesAsync(localPath, DailyUseArtifactStoreTests.CreatePng(
+            1,
+            1,
+            ArtifactPreviewValidator.MaximumBytes + 1));
+
+        var connection = CurrentTargetConnection((_, _) => null);
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(workspace), CancellationToken.None);
+        ConversationEvent? completed = null;
+        service.ConversationEventReceived += (value, _) =>
+        {
+            if (value.Kind == ConversationEventKind.ItemCompleted)
+            {
+                completed = value;
+            }
+
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            await connection.EmitNotificationAsync("item/completed", new
+            {
+                threadId = "thread-1",
+                turnId = "turn-1",
+                item = new
+                {
+                    id = "large-generated-image",
+                    type = "imageGeneration",
+                    status = "completed",
+                    savedPath = localPath,
+                },
+            });
+
+            ArtifactPart image = completed?.Parts.Single()
+                ?? throw new AssertFailedException("The large generated image did not produce one image part.");
+            Assert.IsNotNull(image.ActionId);
+            CollectionAssert.AreEqual(new[] { ArtifactActionKind.Open, ArtifactActionKind.Reveal }, image.AllowedActions.ToArray());
+
+            ArtifactActionResult preview = await service.ResolveArtifactActionAsync(new ArtifactActionRequest
+            {
+                StatePartitionFingerprint = service.StatePartitionFingerprint,
+                OwnerGeneration = service.OwnerGeneration,
+                ConnectionGeneration = service.ConnectionGeneration,
+                ActionId = image.ActionId,
+                Action = ArtifactActionKind.Preview,
+            }, CancellationToken.None);
+            Assert.IsFalse(preview.Success);
+
+            foreach (ArtifactActionKind actionKind in new[] { ArtifactActionKind.Open, ArtifactActionKind.Reveal })
+            {
+                ArtifactActionResult action = await service.ResolveArtifactActionAsync(new ArtifactActionRequest
+                {
+                    StatePartitionFingerprint = service.StatePartitionFingerprint,
+                    OwnerGeneration = service.OwnerGeneration,
+                    ConnectionGeneration = service.ConnectionGeneration,
+                    ActionId = image.ActionId,
+                    Action = actionKind,
+                }, CancellationToken.None);
+
+                Assert.IsTrue(action.Success, action.FailureReason);
+                Assert.AreEqual(localPath, action.LocalPath);
+            }
+
+            await File.WriteAllTextAsync(localPath, "The generated image was replaced after its actions were registered.");
+            ArtifactActionResult afterReplacement = await service.ResolveArtifactActionAsync(new ArtifactActionRequest
+            {
+                StatePartitionFingerprint = service.StatePartitionFingerprint,
+                OwnerGeneration = service.OwnerGeneration,
+                ConnectionGeneration = service.ConnectionGeneration,
+                ActionId = image.ActionId,
+                Action = ArtifactActionKind.Open,
+            }, CancellationToken.None);
+            Assert.IsFalse(afterReplacement.Success, "Open and Reveal recheck the saved image signature at action time.");
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task GeneratedImageWithMismatchedSavedPathMimeOffersNoFileActions()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Generated image file actions require the Windows host.");
+        }
+
+        string workspace = Path.Combine(Path.GetTempPath(), $"codex-image-mime-{Guid.NewGuid():N}");
+        string localPath = Path.Combine(workspace, "generated_images", "mismatch.jpg");
+        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        await File.WriteAllBytesAsync(localPath, DailyUseArtifactStoreTests.CreatePng(1, 1));
+
+        var connection = CurrentTargetConnection((_, _) => null);
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(workspace), CancellationToken.None);
+        ConversationEvent? completed = null;
+        service.ConversationEventReceived += (value, _) =>
+        {
+            if (value.Kind == ConversationEventKind.ItemCompleted)
+            {
+                completed = value;
+            }
+
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            await connection.EmitNotificationAsync("item/completed", new
+            {
+                threadId = "thread-1",
+                turnId = "turn-1",
+                item = new
+                {
+                    id = "mismatched-generated-image",
+                    type = "imageGeneration",
+                    status = "completed",
+                    savedPath = localPath,
+                },
+            });
+
+            ArtifactPart image = completed?.Parts.Single()
+                ?? throw new AssertFailedException("The mismatched image did not produce one image part.");
+            Assert.IsNull(image.ActionId);
+            Assert.AreEqual(0, image.AllowedActions.Count);
+            Assert.AreEqual(LocalizedStrings.Get("DailyUse.ImageGeneration.SavedFileUnavailable"), image.Text);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task RemoteGeneratedImageActionsExpireWhenExplicitPathMappingChanges()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Generated image file actions require the Windows host.");
+        }
+
+        string workspace = Path.Combine(Path.GetTempPath(), $"codex-image-remap-{Guid.NewGuid():N}");
+        string localPath = Path.Combine(workspace, "generated_images", "mapped.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        await File.WriteAllBytesAsync(localPath, DailyUseArtifactStoreTests.CreatePng(1, 1));
+
+        var firstConnection = CurrentTargetConnection((_, _) => null);
+        var secondConnection = CurrentTargetConnection((_, _) => null);
+        await using var service = CreateService();
+        WorkerOptions originalOptions = Options(workspace, remote: true);
+        originalOptions.LocalRoot = workspace;
+        originalOptions.ServerRoot = "/srv/repo";
+        ConversationEvent? completed = null;
+        service.ConversationEventReceived += (value, _) =>
+        {
+            if (value.Kind == ConversationEventKind.ItemCompleted)
+            {
+                completed = value;
+            }
+
+            return Task.CompletedTask;
+        };
+
+        try
+        {
+            await service.InitializeAsync(firstConnection, originalOptions, CancellationToken.None);
+            await firstConnection.EmitNotificationAsync("item/completed", new
+            {
+                threadId = "thread-1",
+                turnId = "turn-1",
+                item = new
+                {
+                    id = "mapped-generated-image",
+                    type = "imageGeneration",
+                    status = "completed",
+                    savedPath = "/srv/repo/generated_images/mapped.png",
+                },
+            });
+
+            ArtifactPart originalImage = completed?.Parts.Single()
+                ?? throw new AssertFailedException("The mapped image did not produce one image part.");
+            Assert.IsNotNull(originalImage.ActionId);
+
+            WorkerOptions changedOptions = Options(workspace, remote: true);
+            changedOptions.LocalRoot = workspace;
+            changedOptions.ServerRoot = "/srv/other";
+            await service.InitializeAsync(secondConnection, changedOptions, CancellationToken.None);
+
+            ArtifactActionResult staleAction = await service.ResolveArtifactActionAsync(new ArtifactActionRequest
+            {
+                StatePartitionFingerprint = service.StatePartitionFingerprint,
+                OwnerGeneration = service.OwnerGeneration,
+                ConnectionGeneration = service.ConnectionGeneration,
+                ActionId = originalImage.ActionId,
+                Action = ArtifactActionKind.Open,
+            }, CancellationToken.None);
+            Assert.IsFalse(staleAction.Success);
+
+            await secondConnection.EmitNotificationAsync("item/completed", new
+            {
+                threadId = "thread-1",
+                turnId = "turn-1",
+                item = new
+                {
+                    id = "unmapped-generated-image",
+                    type = "imageGeneration",
+                    status = "completed",
+                    savedPath = "/srv/repo/generated_images/mapped.png",
+                },
+            });
+            ArtifactPart remappedImage = completed?.Parts.Single()
+                ?? throw new AssertFailedException("The remapped image did not produce one image part.");
+            Assert.IsNull(remappedImage.ActionId);
+            Assert.AreEqual(0, remappedImage.AllowedActions.Count);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task HistoryGeneratedImageUsesTheSameValidatedSavedFileActions()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Inconclusive("Generated image file actions require the Windows host.");
+        }
+
+        string workspace = Path.Combine(Path.GetTempPath(), $"codex-image-history-{Guid.NewGuid():N}");
+        string localPath = Path.Combine(workspace, "generated_images", "history.png");
+        Directory.CreateDirectory(Path.GetDirectoryName(localPath)!);
+        await File.WriteAllBytesAsync(localPath, DailyUseArtifactStoreTests.CreatePng(1, 1));
+
+        var connection = CurrentTargetConnection((method, _) => method == "thread/items/list"
+            ? JsonSerializer.SerializeToElement(new
+            {
+                data = new object[]
+                {
+                    new
+                    {
+                        turnId = "turn-1",
+                        item = new
+                        {
+                            id = "history-generated-image",
+                            type = "imageGeneration",
+                            status = "completed",
+                            savedPath = localPath,
+                        },
+                    },
+                },
+                nextCursor = (string?)null,
+            })
+            : null);
+        await using var service = CreateService();
+
+        try
+        {
+            await service.InitializeAsync(connection, Options(workspace), CancellationToken.None);
+            ThreadItemsPage page = await service.ListThreadItemsAsync("thread-1", "turn-1", null, 20, CancellationToken.None);
+            ArtifactPart image = page.Items.Single().Parts.Single();
+
+            Assert.IsNotNull(image.ActionId);
+            CollectionAssert.AreEqual(
+                new[] { ArtifactActionKind.Preview, ArtifactActionKind.Open, ArtifactActionKind.Reveal },
+                image.AllowedActions.ToArray());
+            ArtifactActionResult opened = await service.ResolveArtifactActionAsync(new ArtifactActionRequest
+            {
+                StatePartitionFingerprint = service.StatePartitionFingerprint,
+                OwnerGeneration = service.OwnerGeneration,
+                ConnectionGeneration = service.ConnectionGeneration,
+                ActionId = image.ActionId,
+                Action = ArtifactActionKind.Open,
+            }, CancellationToken.None);
+            Assert.IsTrue(opened.Success, opened.FailureReason);
+            Assert.AreEqual(localPath, opened.LocalPath);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
     }
 
     [TestMethod]
