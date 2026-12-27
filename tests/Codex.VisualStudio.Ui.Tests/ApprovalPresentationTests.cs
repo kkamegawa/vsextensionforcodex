@@ -8,6 +8,79 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed partial class ViewModelTests
 {
     [TestMethod]
+    public async Task ApprovalCardsWithSameRequestIdRemainConversationScoped()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false)
+        {
+            SelectedThread = new ThreadSummary { Id = "thread-a" },
+        };
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        MethodInfo resolved = typeof(ChatViewModel).GetMethod(
+            "OnApprovalResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        async Task AddApprovalAsync(string? threadId)
+        {
+            await (Task)requested.Invoke(vm, [Notification(new ApprovalRequest
+            {
+                RequestId = "reused-request-id",
+                ThreadId = threadId ?? string.Empty,
+                Risk = ApprovalRiskCategory.Destructive,
+                DisplayText = "Command with a reused request id",
+                AvailableDecisions = AcceptDeclineCancel,
+            })])!;
+        }
+
+        await AddApprovalAsync("thread-a");
+        vm.SelectedThread = new ThreadSummary { Id = "thread-b" };
+        MarkSelectedThreadJoinedForFixture(vm);
+        await AddApprovalAsync(null);
+        Assert.AreEqual(0, vm.PendingInteractions.Count,
+            "A threadless duplicate request stays attached to its original conversation.");
+        vm.SelectedThread = new ThreadSummary { Id = "thread-a" };
+        MarkSelectedThreadJoinedForFixture(vm);
+        ApprovalViewModel first = vm.PendingInteractions.Single().Approval!;
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-b" };
+        MarkSelectedThreadJoinedForFixture(vm);
+        await AddApprovalAsync("thread-b");
+        ApprovalViewModel second = vm.PendingInteractions.Single().Approval!;
+        Assert.AreNotSame(first, second);
+
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.WaitingForApproval,
+            ThreadId = "thread-b",
+        });
+        await (Task)resolved.Invoke(vm, [Notification("reused-request-id", vm.Status)])!;
+        Assert.IsFalse(second.IsResolved, "An unscoped acknowledgement cannot choose between two conversations.");
+        Assert.IsFalse(first.IsResolved);
+
+        var secondResolution = Notification("reused-request-id", vm.Status);
+        secondResolution.ThreadId = "thread-b";
+        await (Task)resolved.Invoke(vm, [secondResolution])!;
+        Assert.IsTrue(second.IsResolved);
+        Assert.AreEqual(0, vm.PendingInteractions.Count);
+
+        vm.SelectedThread = new ThreadSummary { Id = "thread-a" };
+        MarkSelectedThreadJoinedForFixture(vm);
+        Assert.AreSame(first, vm.PendingInteractions.Single().Approval,
+            "Resolving the same id in another conversation leaves the source card pending.");
+        Assert.IsFalse(first.IsResolved);
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.WaitingForApproval,
+            ThreadId = "thread-a",
+        });
+        var firstResolution = Notification("reused-request-id", vm.Status);
+        firstResolution.ThreadId = "thread-a";
+        await (Task)resolved.Invoke(vm, [firstResolution])!;
+        Assert.IsTrue(first.IsResolved);
+        Assert.AreEqual(0, vm.PendingInteractions.Count);
+    }
+
+    [TestMethod]
     public async Task ApprovalGroups_ExpandOldestAndSelectOnlyOneIndependentCard()
     {
         using var vm = new ChatViewModel();
