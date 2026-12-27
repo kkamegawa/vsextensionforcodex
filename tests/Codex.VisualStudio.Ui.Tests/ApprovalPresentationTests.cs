@@ -121,6 +121,40 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ApprovalDeadlineWarning_ResolutionSuppressesInFlightWarningAsync()
+    {
+        var clock = new ApprovalTestTimeProvider(DateTimeOffset.UtcNow);
+        using var card = new ApprovalViewModel(
+            new ApprovalRequest { RequestId = "a", ExpiresAtUtc = clock.GetUtcNow().AddMinutes(5) },
+            (_, _, _) => Task.CompletedTask, new SafeMarkdownService(), clock);
+        using var release = new ManualResetEventSlim();
+        var publishing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool? observed = null;
+        TimeSpan timeout = TimeSpan.FromSeconds(10);
+        card.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(card.IsDeadlineWarning) && publishing.TrySetResult())
+            {
+                Assert.IsTrue(release.Wait(timeout));
+                observed = card.IsDeadlineWarning;
+            }
+        };
+        Task tick = Task.Run(() => clock.Advance(TimeSpan.FromMinutes(4)));
+        try
+        {
+            await publishing.Task.WaitAsync(timeout);
+            card.MarkResolved();
+        }
+        finally
+        {
+            release.Set();
+            await tick.WaitAsync(timeout);
+        }
+        Assert.IsTrue(card.IsResolved);
+        Assert.IsFalse(observed);
+    }
+
+    [TestMethod]
     public void ApprovalDeadlineWarning_UsesReceiptDeadlineAndStopsOnResolution()
     {
         DateTimeOffset now = new(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
@@ -136,6 +170,16 @@ public sealed partial class ViewModelTests
         resolved.MarkResolved();
         clock.Advance(TimeSpan.FromSeconds(1));
         Assert.IsTrue(first.IsDeadlineWarning);
+        bool? refreshed = null;
+        first.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(first.IsDeadlineWarning))
+            {
+                refreshed = first.IsDeadlineWarning;
+            }
+        };
+        first.MarkResolved();
+        Assert.IsFalse(refreshed);
         Assert.IsFalse(resolved.IsDeadlineWarning);
         Assert.IsTrue(resolved.IsResolved);
     }
