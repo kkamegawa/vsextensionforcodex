@@ -625,7 +625,12 @@ public sealed partial class ChatViewModel
         SyncTranscriptSandboxHeaderPresence();
         CheckWindowsSandboxReadinessCommand?.RaiseCanExecuteChanged();
         OnWorktreeChangesStatusChanged(value.State, previousGeneration != value.Target?.Generation);
-        if (previousGeneration != value.Target?.Generation || value.State != WorkerConnectionState.Ready)
+        if (previousGeneration != value.Target?.Generation
+            || value.State is WorkerConnectionState.Disconnected
+                or WorkerConnectionState.Degraded
+                or WorkerConnectionState.Connecting
+                or WorkerConnectionState.ManagedStartupSignInRequired
+                or WorkerConnectionState.ManagedStartupSigningIn)
         {
             ClearAllMcpToolCallProgress();
         }

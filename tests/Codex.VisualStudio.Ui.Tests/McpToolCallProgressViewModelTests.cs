@@ -1,10 +1,74 @@
 ﻿using Codex.VisualStudio.Contracts;
 using Codex.VisualStudio.Extension;
+using System.Globalization;
 
 namespace Codex.VisualStudio.Ui.Tests;
 
 public sealed partial class ViewModelTests
 {
+    [TestMethod]
+    public async Task ChatViewModel_McpProgressSurvivesBusyAndApprovalStatusChanges()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "mcp-thread" });
+        await RaiseConversationEventAsync(viewModel, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemStarted,
+            ThreadId = "mcp-thread",
+            TurnId = "mcp-turn",
+            ItemId = "mcp-item",
+            ItemType = "mcpToolCall",
+        });
+        await RaiseConversationEventAsync(viewModel, new ConversationEvent
+        {
+            Kind = ConversationEventKind.McpToolCallProgress,
+            ThreadId = "mcp-thread",
+            TurnId = "mcp-turn",
+            ItemId = "mcp-item",
+            Text = "Waiting for the server.",
+        });
+
+        ChatItemViewModel card = viewModel.Items.Single(item => item.ItemId == "mcp-item");
+        foreach (WorkerConnectionState state in new[] { WorkerConnectionState.Busy, WorkerConnectionState.WaitingForApproval })
+        {
+            await bridge.PublishStateAsync(new WorkerStatus { State = state, ThreadId = "mcp-thread" });
+            Assert.AreEqual("Waiting for the server.", card.McpToolCallProgressText, $"Progress was cleared when state became {state}.");
+        }
+    }
+
+    [TestMethod]
+    [DataRow("en-US", "MCP tool", "MCP tool call started.")]
+    [DataRow("ja-JP", "MCP ツール", "MCP ツール呼び出しを開始しました。")]
+    public async Task ChatViewModel_McpToolCardLabelsFollowUiCulture(string cultureName, string expectedRole, string expectedStartedText)
+    {
+        CultureInfo originalCulture = CultureInfo.CurrentUICulture;
+        try
+        {
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo(cultureName);
+            using var viewModel = new ChatViewModel(new FakeWorkerBridge(), autoConnect: false);
+            await RaiseConversationEventAsync(viewModel, new ConversationEvent
+            {
+                Kind = ConversationEventKind.ItemStarted,
+                ThreadId = "mcp-thread",
+                TurnId = "mcp-turn",
+                ItemId = "mcp-item",
+                ItemType = "mcpToolCall",
+            });
+
+            ChatItemViewModel card = viewModel.Items.Single(item => item.ItemId == "mcp-item");
+            Assert.AreEqual(expectedRole, card.Role);
+            Assert.AreEqual(expectedStartedText, card.Text.TrimEnd('\r', '\n'));
+            Assert.AreEqual(
+                cultureName == "ja-JP" ? "MCP ツールの進行状況" : "MCP tool progress",
+                card.McpToolCallProgressAutomationName);
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = originalCulture;
+        }
+    }
+
     [TestMethod]
     public async Task ChatViewModel_ResumedActiveMcpHistoryRestoresLiveCardAndProgress()
     {
@@ -36,7 +100,8 @@ public sealed partial class ViewModelTests
         await WaitForAsync(() => viewModel.Items.Any(item => item.ItemId == "mcp-item"));
 
         ChatItemViewModel card = viewModel.Items.Single(item => item.ItemId == "mcp-item");
-        Assert.AreEqual("MCP tool", card.Role);
+        Assert.AreEqual(LocalizedStrings.Get("McpTool.Role"), card.Role);
+        Assert.AreEqual(LocalizedStrings.Get("McpTool.Started"), card.Text.TrimEnd('\r', '\n'));
         Assert.IsTrue(card.IsMcpToolCall);
         Assert.IsFalse(card.IsHistoryCompleted);
         Assert.AreEqual("Progress recorded before the view resumed.", card.McpToolCallProgressText);

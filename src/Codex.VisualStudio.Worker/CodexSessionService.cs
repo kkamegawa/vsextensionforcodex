@@ -2467,7 +2467,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     historyItem.McpToolCallProgressText = progressText;
                     if (historyItem.IsActiveMcpToolCall)
                     {
-                        historyItem.Text = "MCP tool call started.";
+                        historyItem.Text = LocalizedStrings.Get("McpTool.Started");
                     }
                 }
                 else if (toolStatus is "completed" or "failed")
@@ -2788,8 +2788,14 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 cancellationToken);
             if (invalidatedPermissions is not null && EffectiveApprovalStateChanged is not null)
             {
-                await EffectiveApprovalStateChanged(invalidatedPermissions, cancellationToken).ConfigureAwait(false);
-                EnsureCurrent(context);
+                try
+                {
+                    await EffectiveApprovalStateChanged(invalidatedPermissions, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception exception)
+                {
+                    WorkerDiagnostics.Write("effective approval invalidation observer failed after turn dispatch", exception);
+                }
             }
 
             JsonElement result = await responseTask.ConfigureAwait(false);
@@ -5975,7 +5981,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             if (startedType == "mcpToolCall")
             {
                 output.McpToolCallProgressText = initialMcpToolCallProgress;
-                output.Text = "MCP tool call started.";
+                output.Text = LocalizedStrings.Get("McpTool.Started");
             }
             else
             {
