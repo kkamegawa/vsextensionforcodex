@@ -2901,6 +2901,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 return "Not reported by the app-server";
             }
 
+            if (IsPermissionEvidenceUnconfirmedAfterDispatch(selectedThread?.Id ?? effective.ThreadId))
+            {
+                return "Unconfirmed by the app-server";
+            }
+
             if (!string.IsNullOrWhiteSpace(effective.ActivePermissionProfile))
             {
                 return $"Permission profile: {ToSafeHeaderText(effective.ActivePermissionProfile)}";
@@ -4066,6 +4071,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        long resumeDispatchSequence = CapturePermissionEvidenceResumeFence(thread.Id);
         ThreadSummary? resumed = null;
         Exception? resumeRejection = null;
         bool joined = await RunTrackedMutationAsync("Join conversation", owner, async () =>
@@ -4128,7 +4134,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            ApplyPermissionEvidence(thread, resumed.EffectiveApprovalState, isResume: true);
+            ApplyPermissionEvidence(thread, resumed.EffectiveApprovalState, isResume: true, resumeDispatchSequence);
 
             providerRejectedThreadId = null;
 

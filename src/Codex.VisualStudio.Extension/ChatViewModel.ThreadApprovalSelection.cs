@@ -874,6 +874,7 @@ public sealed partial class ChatViewModel
             || request.SandboxMode is not null || request.Permissions is not null)
         {
             cleanApprovalThreads.Remove(request.ThreadId);
+            InvalidatePermissionEvidenceForDispatch(request);
         }
     }
 

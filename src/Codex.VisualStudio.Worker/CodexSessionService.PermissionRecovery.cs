@@ -141,6 +141,32 @@ public sealed partial class CodexSessionService
         context.ThreadPermissions[threadId] = (revision, permissions);
     }
 
+    // Called under turnStateLock at the point a permission-bearing turn request may reach the
+    // app-server. The Worker revision is the ordering boundary for any later settings notification.
+    private Codex.VisualStudio.Contracts.EffectiveApprovalState InvalidateThreadPermissionsForDispatchLocked(
+        ConnectionContext context,
+        string threadId)
+    {
+        long revision = ++context.PermissionRevision;
+        var unknown = new EffectiveThreadPermissions(
+            new Codex.VisualStudio.Contracts.EffectiveApprovalState
+            {
+                ThreadId = threadId,
+                Revision = revision,
+                IsDispatchFence = true,
+            },
+            Sandbox: null,
+            HasMalformedProfile: false,
+            ServerWorkspaceRoot: null);
+        StoreThreadPermissionsLocked(context, threadId, revision, unknown);
+        if (string.Equals(ActiveThreadId, threadId, StringComparison.Ordinal))
+        {
+            effectiveThreadPermissions = unknown;
+        }
+
+        return unknown.Approval;
+    }
+
     private void ActivateThreadPermissionsLocked(ConnectionContext context, string threadId)
     {
         effectiveThreadPermissions = context.ThreadPermissions.TryGetValue(threadId, out var entry)

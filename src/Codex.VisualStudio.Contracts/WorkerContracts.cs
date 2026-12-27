@@ -1309,6 +1309,11 @@ public sealed class EffectiveApprovalState
 
     [DataMember]
     public bool IsConfirmed { get; set; }
+
+    // A Worker-generated boundary recorded immediately before an approval override is dispatched.
+    // It invalidates cached evidence but never confirms a server-reported permission value.
+    [DataMember]
+    public bool IsDispatchFence { get; set; }
 }
 
 public sealed class StartTurnRequest

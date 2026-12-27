@@ -2717,12 +2717,30 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
+            EffectiveApprovalState? invalidatedPermissions = null;
+            if (request.ApprovalPolicy is not null || request.ApprovalsReviewer is not null
+                || request.SandboxMode is not null || request.Permissions is not null)
+            {
+                lock (turnStateLock)
+                {
+                    EnsureCurrent(context);
+                    invalidatedPermissions = InvalidateThreadPermissionsForDispatchLocked(context, request.ThreadId);
+                }
+            }
+
             requestMayHaveBeenDispatched = true;
-            JsonElement result = await context.Connection.SendRequestAsync(
+            Task<JsonElement> responseTask = context.Connection.SendRequestAsync(
                 "turn/start",
                 parameters,
                 TimeSpan.FromSeconds(60),
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken);
+            if (invalidatedPermissions is not null && EffectiveApprovalStateChanged is not null)
+            {
+                await EffectiveApprovalStateChanged(invalidatedPermissions, cancellationToken).ConfigureAwait(false);
+                EnsureCurrent(context);
+            }
+
+            JsonElement result = await responseTask.ConfigureAwait(false);
             if (!IsCurrent(context))
             {
                 throw new JsonRpcConnectionClosedException("The app-server connection generation changed while starting the turn.");
