@@ -446,6 +446,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     // Thread whose turn/start request is in flight. Its turn notifications can arrive before the
     // response updates ActiveThreadId, so they must not be treated as another thread's events.
     private string? pendingTurnThreadId;
+    private bool pendingTurnCompletionObserved;
+    private bool pendingTurnStartsWithUnconfirmedTurn;
+    private readonly HashSet<BusyTurnIdentity> pendingTurnPreexistingBusyTurns = [];
     // A turn/start whose outcome is unknown (for example a timeout) may still have started a
     // server turn whose turn/started notification has not arrived. Kept until a definitive
     // turn/started or turn/completed for that thread, so Goal Stop never reports "no turn".
@@ -724,6 +727,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             knownBusyTurnsByThread.Clear();
             knownBusyThreadIds.Clear();
             pendingTurnThreadId = null;
+            pendingTurnCompletionObserved = false;
+            pendingTurnStartsWithUnconfirmedTurn = false;
+            pendingTurnPreexistingBusyTurns.Clear();
             unconfirmedTurnThreadId = null;
             ActiveThreadId = null;
             ActiveTurnId = null;
@@ -1781,6 +1787,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     : null;
 
             bool accepted = TryUpdateLatestAccountStatus(context, status, readGeneration, out AccountStatus updatedStatus);
+            bool followUpWorkspaceAccountRead = false;
             if (accepted)
             {
                 lock (context.SecuritySetupGate)
@@ -1798,7 +1805,32 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                             context.Announcements.SetOwner(null, suspend: true);
                         }
                     }
+                    else if (IsCurrent(context)
+                        && status.State == AccountState.SignedIn
+                        && announcementAccountEpoch != context.AnnouncementAccountEpoch
+                        && readGeneration == Interlocked.Read(ref accountStatusReadGeneration))
+                    {
+                        // account/updated can arrive before the first account/read records the
+                        // fingerprint. That notification cannot start its own verification read,
+                        // so queue one after this read releases accountStatusReadGate.
+                        followUpWorkspaceAccountRead = true;
+                    }
                 }
+            }
+
+            if (followUpWorkspaceAccountRead)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await GetAccountStatusAsync(CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        WorkerDiagnostics.Write("follow-up account read after an update failed", ex);
+                    }
+                }, CancellationToken.None);
             }
 
             return (updatedStatus, pendingRead, accepted, false);
@@ -2670,6 +2702,14 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             }
 
             pendingTurnThreadId = request.ThreadId;
+            pendingTurnCompletionObserved = false;
+            pendingTurnStartsWithUnconfirmedTurn = string.Equals(
+                unconfirmedTurnThreadId, request.ThreadId, StringComparison.Ordinal);
+            pendingTurnPreexistingBusyTurns.Clear();
+            if (knownBusyTurnsByThread.TryGetValue((context.Generation, request.ThreadId), out HashSet<BusyTurnIdentity>? knownBusyTurns))
+            {
+                pendingTurnPreexistingBusyTurns.UnionWith(knownBusyTurns);
+            }
         }
 
         string? startedTurnId;
@@ -2728,7 +2768,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 {
                     bool targetTurnIsActive = ActiveTurnId is not null
                         && string.Equals(ActiveThreadId, request.ThreadId, StringComparison.Ordinal);
-                    if (IsCurrent(context) && !targetTurnIsActive)
+                    bool completedDuringDispatch = pendingTurnCompletionObserved
+                        && string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal);
+                    if (IsCurrent(context) && !targetTurnIsActive && !completedDuringDispatch)
                     {
                         unconfirmedTurnThreadId = request.ThreadId;
                     }
@@ -2743,7 +2785,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             {
                 bool targetTurnIsActive = ActiveTurnId is not null
                     && string.Equals(ActiveThreadId, request.ThreadId, StringComparison.Ordinal);
-                if (IsCurrent(context) && !targetTurnIsActive)
+                bool completedDuringDispatch = pendingTurnCompletionObserved
+                    && string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal);
+                if (IsCurrent(context) && !targetTurnIsActive && !completedDuringDispatch)
                 {
                     unconfirmedTurnThreadId = request.ThreadId;
                 }
@@ -2758,6 +2802,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 if (IsCurrent(context) && string.Equals(pendingTurnThreadId, request.ThreadId, StringComparison.Ordinal))
                 {
                     pendingTurnThreadId = null;
+                    pendingTurnCompletionObserved = false;
+                    pendingTurnStartsWithUnconfirmedTurn = false;
+                    pendingTurnPreexistingBusyTurns.Clear();
                 }
             }
         }
@@ -3218,60 +3265,69 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         bool allowPartial = false)
     {
         bool environmentIdentityEnabled = IsMcpEnvironmentIdentityEnabled(context);
-        McpStatusReadOrder.Query query;
-        lock (context.McpOAuthCompletionLock)
-        {
-            // A queued refresh belongs to the operation that requested it. Do not
-            // dispatch it after that operation has completed or been replaced.
-            if (ambiguousRefreshKey is McpRegistrationKey refreshKey
-                && (!IsCurrent(context)
-                    || (context.McpOAuthOperationsByServer.TryGetValue(refreshKey, out string? currentOperationId)
-                        ? !string.Equals(currentOperationId, expectedOperationId, StringComparison.Ordinal)
-                        : expectedOperationId is not null)))
-            {
-                return new McpServerListResult();
-            }
-
-            query = context.McpStatusOrder.Begin(key =>
-                string.Equals(key.ThreadId, threadId, StringComparison.Ordinal)
-                && (serverName is null || !environmentIdentityEnabled || string.Equals(key.ServerName, serverName, StringComparison.Ordinal))
-                && (!markFailureUncertain || key.HasRegistrationIdentity == hasRegistrationIdentity)
-                && (!hasRegistrationIdentity || (key.HasRegistrationIdentity && string.Equals(key.EnvironmentId, environmentId, StringComparison.Ordinal))));
-            if (allowPartial)
-            {
-                context.McpDisplayStartupObservations.Add(query, []);
-            }
-        }
-
+        SemaphoreSlim readGate = context.GetMcpStatusReadGate(threadId);
+        await readGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            return await ReadAllMcpServersCoreAsync(
-                context, threadId, serverName, hasRegistrationIdentity, environmentId, query,
-                markFailureUncertain, allowPartial, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception) when (markFailureUncertain && IsCurrent(context) && !context.Lifetime.IsCancellationRequested)
-        {
-            if (serverName is not null)
+            McpStatusReadOrder.Query query;
+            lock (context.McpOAuthCompletionLock)
             {
-                McpRegistrationKey key = GetMcpRegistrationKey(serverName, threadId, hasRegistrationIdentity, environmentId);
-                lock (context.McpOAuthCompletionLock)
+                // A queued refresh belongs to the operation that requested it. Do not
+                // dispatch it after that operation has completed or been replaced.
+                if (ambiguousRefreshKey is McpRegistrationKey refreshKey
+                    && (!IsCurrent(context)
+                        || (context.McpOAuthOperationsByServer.TryGetValue(refreshKey, out string? currentOperationId)
+                            ? !string.Equals(currentOperationId, expectedOperationId, StringComparison.Ordinal)
+                            : expectedOperationId is not null)))
                 {
-                    if (context.McpStatusOrder.TryMarkQueryUncertain(query, key))
-                    {
-                        SetMcpStatusUncertainLocked(context, key);
-                    }
+                    return new McpServerListResult();
+                }
+
+                query = context.McpStatusOrder.Begin(key =>
+                    string.Equals(key.ThreadId, threadId, StringComparison.Ordinal)
+                    && (serverName is null || !environmentIdentityEnabled || string.Equals(key.ServerName, serverName, StringComparison.Ordinal))
+                    && (!markFailureUncertain || key.HasRegistrationIdentity == hasRegistrationIdentity)
+                    && (!hasRegistrationIdentity || (key.HasRegistrationIdentity && string.Equals(key.EnvironmentId, environmentId, StringComparison.Ordinal))));
+                if (allowPartial)
+                {
+                    context.McpDisplayStartupObservations.Add(query, []);
                 }
             }
 
-            throw;
+            try
+            {
+                return await ReadAllMcpServersCoreAsync(
+                    context, threadId, serverName, hasRegistrationIdentity, environmentId, query,
+                    markFailureUncertain, allowPartial, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception) when (markFailureUncertain && IsCurrent(context) && !context.Lifetime.IsCancellationRequested)
+            {
+                if (serverName is not null)
+                {
+                    McpRegistrationKey key = GetMcpRegistrationKey(serverName, threadId, hasRegistrationIdentity, environmentId);
+                    lock (context.McpOAuthCompletionLock)
+                    {
+                        if (context.McpStatusOrder.TryMarkQueryUncertain(query, key))
+                        {
+                            SetMcpStatusUncertainLocked(context, key);
+                        }
+                    }
+                }
+
+                throw;
+            }
+            finally
+            {
+                lock (context.McpOAuthCompletionLock)
+                {
+                    context.McpStatusOrder.Complete(query);
+                    context.McpDisplayStartupObservations.Remove(query);
+                }
+            }
         }
         finally
         {
-            lock (context.McpOAuthCompletionLock)
-            {
-                context.McpStatusOrder.Complete(query);
-                context.McpDisplayStartupObservations.Remove(query);
-            }
+            readGate.Release();
         }
     }
 
@@ -5432,6 +5488,12 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 completedThreadId = threadId
                     ?? (otherThread ? null : ActiveThreadId ?? pendingTurnThreadId ?? unconfirmedTurnThreadId);
                 completedId ??= otherThread ? null : ActiveTurnId;
+                bool completionWasAlreadyRecorded = completedId is not null
+                    && IsTurnCompletedLocked(context.Generation, completedThreadId, completedId, completedRootTurnId);
+                bool matchesPreexistingTurn = string.Equals(pendingTurnThreadId, completedThreadId, StringComparison.Ordinal)
+                    && (completedId is not null || completedRootTurnId is not null
+                        ? pendingTurnPreexistingBusyTurns.Any(turn => MatchesTurnIdentity(turn, completedId, completedRootTurnId))
+                        : pendingTurnPreexistingBusyTurns.Count > 0);
                 if (completedThreadId is not null)
                 {
                     CompleteKnownBusyTurnLocked(
@@ -5453,6 +5515,14 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
                 if (!otherThread)
                 {
+                    if (string.Equals(pendingTurnThreadId, completedThreadId, StringComparison.Ordinal)
+                        && !completionWasAlreadyRecorded
+                        && !matchesPreexistingTurn
+                        && !pendingTurnStartsWithUnconfirmedTurn)
+                    {
+                        pendingTurnCompletionObserved = true;
+                    }
+
                     ClearUnconfirmedTurnLocked(completedThreadId);
                 }
             }
@@ -6214,7 +6284,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 operation.HasRegistrationIdentity, operation.ThreadId);
         }
 
-        await EmitInteractionAuthStatusAsync(context, cancellationToken).ConfigureAwait(false);
+        await PublishMcpOAuthStatusAsync(context).ConfigureAwait(false);
     }
 
     private async Task HandleMcpStartupStatusAsync(
@@ -6910,6 +6980,14 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             unconfirmedTurnThreadId = null;
         }
     }
+
+    private static bool MatchesTurnIdentity(BusyTurnIdentity turn, string? completedTurnId, string? completedRootTurnId)
+        => (completedTurnId is not null
+            && (string.Equals(turn.TurnId, completedTurnId, StringComparison.Ordinal)
+                || string.Equals(turn.RootTurnId, completedTurnId, StringComparison.Ordinal)))
+            || (completedRootTurnId is not null
+                && (string.Equals(turn.TurnId, completedRootTurnId, StringComparison.Ordinal)
+                    || string.Equals(turn.RootTurnId, completedRootTurnId, StringComparison.Ordinal)));
 
     private async Task<JsonElement> SendAsync(
         string method,
@@ -8133,7 +8211,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         lock (context.SecuritySetupGate)
         {
             context.AnnouncementAccountEpoch++;
-            context.Announcements.SetOwner(null, suspend: true);
+            context.Announcements.Suspend();
         }
     }
 
@@ -8397,7 +8475,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 SandboxPolicyDetails = validSandbox ? ReadSandboxPolicyDetails(sandbox, sandboxMode) : null,
                 ScopeFingerprint = validSandbox && validRoots && workspaceRoot is not null
                     ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                        Encoding.UTF8.GetBytes(workspaceRoot.Length + ":" + workspaceRoot + sandbox.GetRawText())))
+                        Encoding.UTF8.GetBytes(workspaceRoot.Length + ":" + workspaceRoot + CanonicalizeJson(sandbox))))
                     : null,
                 ActivePermissionProfile = activePermissionProfile,
                 ApprovalPolicy = policy,
@@ -8407,6 +8485,72 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             hasSandbox ? sandbox.Clone() : null,
             malformedProfile,
             workspaceRoot);
+    }
+
+    private static string CanonicalizeJson(JsonElement value)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            WriteCanonicalJson(writer, value);
+        }
+
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
+    private static void WriteCanonicalJson(Utf8JsonWriter writer, JsonElement value)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (JsonProperty property in value.EnumerateObject().OrderBy(property => property.Name, StringComparer.Ordinal))
+                {
+                    writer.WritePropertyName(property.Name);
+                    WriteCanonicalJson(writer, property.Value);
+                }
+
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (JsonElement item in value.EnumerateArray())
+                {
+                    WriteCanonicalJson(writer, item);
+                }
+
+                writer.WriteEndArray();
+                break;
+            case JsonValueKind.String:
+                writer.WriteStringValue(value.GetString());
+                break;
+            case JsonValueKind.Number:
+                if (value.TryGetInt64(out long integer))
+                {
+                    writer.WriteNumberValue(integer);
+                }
+                else if (value.TryGetDecimal(out decimal decimalValue))
+                {
+                    writer.WriteNumberValue(decimalValue);
+                }
+                else
+                {
+                    writer.WriteNumberValue(value.GetDouble());
+                }
+
+                break;
+            case JsonValueKind.True:
+                writer.WriteBooleanValue(true);
+                break;
+            case JsonValueKind.False:
+                writer.WriteBooleanValue(false);
+                break;
+            case JsonValueKind.Null:
+                writer.WriteNullValue();
+                break;
+            default:
+                throw new InvalidOperationException("A validated sandbox value contained unsupported JSON.");
+        }
     }
 
     private static string? ReadSandboxPolicyDetails(JsonElement sandbox, string? mode)
@@ -10448,6 +10592,9 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public Lock McpOAuthCompletionLock { get; } = new();
         public HashSet<McpRegistrationKey> McpOAuthDispatchesInFlight { get; } = [];
         public McpStatusReadOrder McpStatusOrder { get; } = new();
+        private ConcurrentDictionary<string, SemaphoreSlim> McpStatusReadGates { get; } = new(StringComparer.Ordinal);
+        public SemaphoreSlim GetMcpStatusReadGate(string? threadId)
+            => McpStatusReadGates.GetOrAdd(threadId ?? string.Empty, static _ => new SemaphoreSlim(1, 1));
         public long PermissionRevision;
         public long ThreadSelectionRevision;
         public bool ThreadSelectionPending;

@@ -39,6 +39,10 @@ public sealed partial class CodexSessionService
         }
 
         bool switchConfirmed = false;
+        bool announcementsSuspendedBySwitch = false;
+        // Once the app-server has received a switch request, every path stays suspended until a
+        // rejection or cancellation is confirmed. Timeouts and transport failures can have unknown outcomes.
+        bool keepAnnouncementsSuspended = true;
         try
         {
             JsonElement listResponse = await context.Connection.SendReadOnlyRequestAsync(
@@ -69,6 +73,7 @@ public sealed partial class CodexSessionService
 
             context.WorkspaceSwitchRequested = true;
             SuspendWorkspaceAnnouncements(context);
+            announcementsSuspendedBySwitch = true;
             var parameters = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["sessionId"] = request.SessionId,
@@ -92,6 +97,7 @@ public sealed partial class CodexSessionService
             {
                 SwitchWorkspaceResult confirmed = await ConfirmUnknownWorkspaceSwitchAsync(context, request, cancellationToken).ConfigureAwait(false);
                 switchConfirmed = confirmed.State == WorkspaceSwitchState.Switched;
+                keepAnnouncementsSuspended = confirmed.State == WorkspaceSwitchState.Unknown;
                 return confirmed;
             }
 
@@ -116,16 +122,23 @@ public sealed partial class CodexSessionService
                 }
                 catch (Exception)
                 {
+                    bool cancellationConfirmed = false;
                     try
                     {
-                        await context.Connection.SendRequestAsync(
+                        JsonElement cancellation = await context.Connection.SendRequestAsync(
                             "account/login/cancel",
                             new { loginId },
                             TimeSpan.FromSeconds(15),
                             CancellationToken.None).ConfigureAwait(false);
+                        cancellationConfirmed = string.Equals(GetString(cancellation, "status"), "canceled", StringComparison.Ordinal);
                     }
                     catch (Exception)
                     {
+                    }
+
+                    if (cancellationConfirmed)
+                    {
+                        await ReverifyWorkspaceAnnouncementOwnerAsync(context).ConfigureAwait(false);
                     }
 
                     context.WorkspaceSwitchRequested = false;
@@ -150,6 +163,7 @@ public sealed partial class CodexSessionService
                 || !string.Equals(switched.SelectedWorkspaceAccountId, request.AccountId, StringComparison.Ordinal))
             {
                 context.WorkspaceSwitchRequested = false;
+                keepAnnouncementsSuspended = true;
                 return new SwitchWorkspaceResult
                 {
                     State = WorkspaceSwitchState.Unknown,
@@ -164,6 +178,7 @@ public sealed partial class CodexSessionService
         catch (JsonRpcRemoteException ex)
         {
             context.WorkspaceSwitchRequested = false;
+            keepAnnouncementsSuspended = false;
             WorkerDiagnostics.Write("workspace switch was rejected", ex);
             return new SwitchWorkspaceResult
             {
@@ -178,6 +193,11 @@ public sealed partial class CodexSessionService
             if (!switchConfirmed)
             {
                 context.WorkspaceSwitchRequested = false;
+                if (announcementsSuspendedBySwitch && !keepAnnouncementsSuspended
+                    && context.PendingLoginId is null && IsCurrent(context))
+                {
+                    await ReverifyWorkspaceAnnouncementOwnerAsync(context).ConfigureAwait(false);
+                }
             }
 
             context.EndWorkspaceOperation();
@@ -208,6 +228,11 @@ public sealed partial class CodexSessionService
             EnsureCurrent(context);
             context.PendingLoginId = null;
             string? outcome = GetString(response, "status");
+            if (outcome == "canceled")
+            {
+                await ReverifyWorkspaceAnnouncementOwnerAsync(context).ConfigureAwait(false);
+            }
+
             return new SwitchWorkspaceResult
             {
                 State = outcome == "canceled"
@@ -236,6 +261,25 @@ public sealed partial class CodexSessionService
         }
 
         return context;
+    }
+
+    private async Task ReverifyWorkspaceAnnouncementOwnerAsync(ConnectionContext context)
+    {
+        if (!IsCurrent(context))
+        {
+            return;
+        }
+
+        try
+        {
+            // Re-reading the account resumes announcements only after the current owner has been
+            // confirmed. If verification fails, the store remains suspended and keeps its snapshot.
+            await GetAccountStatusAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            WorkerDiagnostics.Write("account verification after a canceled workspace switch failed", ex);
+        }
     }
 
     private async Task<SwitchWorkspaceResult> ConfirmUnknownWorkspaceSwitchAsync(
