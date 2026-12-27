@@ -4415,6 +4415,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 && string.Equals(item.ItemId, historyItem.Id, StringComparison.Ordinal)
                 && item.OwnerGeneration == owner.OwnerGeneration
                 && item.ConnectionGeneration == owner.ConnectionGeneration));
+        if (historyItem.IsActiveMcpToolCall && existingItem?.IsHistoryCompleted == true)
+        {
+            return;
+        }
+
         if (historyItem.ErrorReason is null && historyItem.Plan is null
             && IsFallbackOnly(historyItem.Parts, historyItem.Text)
             && (historyItem.Type != "agentMessage"
@@ -4445,8 +4450,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 existingItem.UsesBufferedAgentMessageDisplay = RequiresBufferedAgentMessageDisplay() && historyItem.Type == "agentMessage";
                 RecordRestrictedAgentDisplayDecision(existingItem, decision);
                 ApplyDailyUseHistoryItem(existingItem, historyItem, threadId, owner, decision);
+                ApplyMcpToolCallHistoryState(existingItem, historyItem);
                 existingItem.HistoryKey = key;
-                existingItem.IsHistoryCompleted = true;
+                existingItem.IsHistoryCompleted = !historyItem.IsActiveMcpToolCall;
                 TrimHistoryWindow();
             }
 
@@ -4461,14 +4467,17 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             existingItem.UsesBufferedAgentMessageDisplay = RequiresBufferedAgentMessageDisplay() && historyItem.Type == "agentMessage";
             RecordRestrictedAgentDisplayDecision(existingItem, decision);
             ApplyDailyUseHistoryItem(existingItem, historyItem, threadId, owner, decision);
+            ApplyMcpToolCallHistoryState(existingItem, historyItem);
             existingItem.HistoryKey = key;
-            existingItem.IsHistoryCompleted = true;
+            existingItem.IsHistoryCompleted = !historyItem.IsActiveMcpToolCall;
             TrimHistoryWindow();
             return;
         }
 
         string role = GetHistoryRole(historyItem);
-        ConversationEventKind kind = historyItem.ErrorReason is not null ? ConversationEventKind.Error : role switch
+        ConversationEventKind kind = historyItem.IsActiveMcpToolCall
+            ? ConversationEventKind.ItemStarted
+            : historyItem.ErrorReason is not null ? ConversationEventKind.Error : role switch
         {
             "You" => ConversationEventKind.ItemCompleted,
             "Command" => ConversationEventKind.CommandOutputDelta,
@@ -4482,7 +4491,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 historyItem.AgentMessageDisplayDecision,
                 GetRestrictedAgentDisplayDecision(owner, threadId, historyItem.TurnId, historyItem.Id))
             : null;
-        string displayText = missingReasoningSummary
+        string displayText = historyItem.IsActiveMcpToolCall
+            ? "MCP tool call started."
+            : missingReasoningSummary
             ? MissingReasoningSummaryText
             : GetHistoryDisplayText(historyItem, agentMessageDisplayDecision);
         SafeMarkdownRenderResult rendered = RenderConversationText(
@@ -4498,7 +4509,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             AgentDisplayDecision = agentMessageDisplayDecision,
             UsesBufferedAgentMessageDisplay = RequiresBufferedAgentMessageDisplay() && historyItem.Type == "agentMessage",
             HistoryKey = key,
-            IsHistoryCompleted = true,
+            IsHistoryCompleted = !historyItem.IsActiveMcpToolCall,
             StatePartitionFingerprint = owner.StatePartitionFingerprint,
             OwnerGeneration = owner.OwnerGeneration,
             ConnectionGeneration = owner.ConnectionGeneration,
@@ -4514,6 +4525,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         ApplyDailyUseHistoryItem(item, historyItem, threadId, owner, agentMessageDisplayDecision);
+        ApplyMcpToolCallHistoryState(item, historyItem);
         if (prepend)
         {
             Items.Insert(0, item);
@@ -10757,6 +10769,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             + Encoding.UTF8.GetByteCount(value.ThreadId ?? string.Empty)
             + Encoding.UTF8.GetByteCount(value.TurnId ?? string.Empty)
             + Encoding.UTF8.GetByteCount(value.ItemId ?? string.Empty)
+            + Encoding.UTF8.GetByteCount(value.McpToolCallProgressText ?? string.Empty)
             + Encoding.UTF8.GetByteCount(value.OverflowFile ?? string.Empty)
             + 64;
 

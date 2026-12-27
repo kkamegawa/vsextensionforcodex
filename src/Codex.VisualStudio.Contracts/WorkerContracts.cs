@@ -130,6 +130,7 @@ public enum ConversationEventKind
     Error,
     Unknown,
     ThreadClosed,
+    McpToolCallProgress,
 }
 
 public enum TurnCompletionStatus
@@ -960,6 +961,12 @@ public sealed class ThreadHistoryItem
 
     [DataMember]
     public string? ErrorReason { get; set; }
+
+    [DataMember]
+    public bool IsActiveMcpToolCall { get; set; }
+
+    [DataMember]
+    public string? McpToolCallProgressText { get; set; }
 
     [DataMember]
     public AgentMessageDisplayDecision? AgentMessageDisplayDecision { get; set; }
@@ -1906,6 +1913,10 @@ public sealed class ConversationEvent
     public string? TurnId { get; set; }
 
     public string? ItemId { get; set; }
+
+    public string? ItemType { get; set; }
+
+    public string? McpToolCallProgressText { get; set; }
 
     public string? Text { get; set; }
 

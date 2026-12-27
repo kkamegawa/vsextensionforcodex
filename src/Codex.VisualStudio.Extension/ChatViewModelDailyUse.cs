@@ -215,6 +215,11 @@ public sealed partial class ChatViewModel
 
     private bool ApplyDailyUseEvent(ConversationEvent value, WorkerNotification<ConversationEvent> notification)
     {
+        if (ApplyMcpToolCallProgressEvent(value, notification))
+        {
+            return true;
+        }
+
         if (value.Notice is { } notice)
         {
             AddAppServerNotice(notice);
@@ -271,6 +276,12 @@ public sealed partial class ChatViewModel
                 // A placeholder completes a streamed item without replacing its text or attachments.
                 if (item is not null && value.Kind == ConversationEventKind.ItemCompleted)
                 {
+                    if (item.IsMcpToolCall
+                        && value.Parts.FirstOrDefault(static part => part.Kind == ArtifactPartKind.Fallback)?.Text is { Length: > 0 } mcpCompletionText)
+                    {
+                        item.Text = markdown.ToSafeText(mcpCompletionText).Trim();
+                    }
+
                     CompleteFallbackItem(item);
                     if (value.IsAgentMessage)
                     {
@@ -573,6 +584,7 @@ public sealed partial class ChatViewModel
         }
 
         noticeThreadId = threadId;
+        ClearAllMcpToolCallProgress();
         completedPlanKeys.Clear();
         ClearShellCommandConfirmation();
         ShellCommandStatusText = string.Empty;
@@ -592,6 +604,7 @@ public sealed partial class ChatViewModel
 
     private void ClearDailyUseOwnerState()
     {
+        ClearAllMcpToolCallProgress();
         appServerNotices.Clear();
         noticeIndices.Clear();
         completedPlanKeys.Clear();
@@ -612,6 +625,11 @@ public sealed partial class ChatViewModel
         SyncTranscriptSandboxHeaderPresence();
         CheckWindowsSandboxReadinessCommand?.RaiseCanExecuteChanged();
         OnWorktreeChangesStatusChanged(value.State, previousGeneration != value.Target?.Generation);
+        if (previousGeneration != value.Target?.Generation || value.State != WorkerConnectionState.Ready)
+        {
+            ClearAllMcpToolCallProgress();
+        }
+
         if (previousGeneration != value.Target?.Generation)
         {
             artifactPreviewCache.Reset();

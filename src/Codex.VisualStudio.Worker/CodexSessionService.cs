@@ -456,6 +456,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     // Stop requests keyed by turn, used only to log how long a turn took to end after the request.
     private readonly Dictionary<TurnKey, long> interruptRequestedAt = new();
     private long connectionGeneration;
+    private readonly McpToolCallProgressTracker mcpToolCallProgress = new();
     private readonly SemaphoreSlim accountStatusReadGate = new(1, 1);
     private readonly SemaphoreSlim accountStatusPublicationGate = new(1, 1);
     private readonly AsyncLocal<AccountStatusObserverInvocation?> accountStatusObserverInvocation = new();
@@ -664,6 +665,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         ConnectionContext? previous = Interlocked.Exchange(ref connectionContext, null);
         if (previous is not null)
         {
+            mcpToolCallProgress.ResetConnection(previous.Generation);
             previous.Detach();
             CancelPending(previous.Generation);
             pendingInteractions.RetireGeneration(previous.Generation);
@@ -2316,11 +2318,14 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         CancellationToken cancellationToken)
     {
         ValidateHistoryId(threadId, nameof(threadId));
+        ConnectionContext context = RequireContext();
+        EnsureCurrent(context);
         int boundedLimit = Math.Clamp(limit, 1, MaxHistoryPageTurns);
         JsonElement result = await SendReadOnlyAsync(
             "thread/turns/list",
             new { threadId, cursor, limit = boundedLimit, itemsView = "summary", sortDirection = "desc" },
             cancellationToken).ConfigureAwait(false);
+        EnsureCurrent(context);
         JsonElement data = RequireArray(result, "data");
         var turns = new List<ThreadTurnSummary>(Math.Min(data.GetArrayLength(), boundedLimit));
         foreach (JsonElement turn in data.EnumerateArray())
@@ -2344,6 +2349,15 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 ErrorReason = errorReason,
                 ErrorText = status == "failed" || hasError ? BuildTurnErrorText(turn, errorReason) : null,
             });
+            if (IsBusyTurnStatus(status))
+            {
+                mcpToolCallProgress.OnTurnStarted(context.Generation, context.OwnerGeneration, threadId, id);
+            }
+            else if (status is "completed" or "interrupted" or "failed")
+            {
+                mcpToolCallProgress.OnTurnCompleted(context.Generation, context.OwnerGeneration, threadId, id);
+            }
+
             if (turns.Count == boundedLimit)
             {
                 break;
@@ -2429,6 +2443,35 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 StartedAtMs = GetInt64(item, "startedAtMs") ?? GetInt64(entry, "startedAtMs"),
                 CompletedAtMs = GetInt64(item, "completedAtMs") ?? GetInt64(entry, "completedAtMs"),
             };
+            if (itemType == "mcpToolCall")
+            {
+                string? toolStatus = GetBoundedString(item, "status", 64);
+                if (toolStatus == "inProgress")
+                {
+                    historyItem.IsActiveMcpToolCall = mcpToolCallProgress.TryRestoreActiveMcpToolCall(
+                        context.Generation,
+                        context.OwnerGeneration,
+                        threadId,
+                        itemTurnId,
+                        id,
+                        out string? progressText);
+                    historyItem.McpToolCallProgressText = progressText;
+                    if (historyItem.IsActiveMcpToolCall)
+                    {
+                        historyItem.Text = "MCP tool call started.";
+                    }
+                }
+                else if (toolStatus is "completed" or "failed")
+                {
+                    mcpToolCallProgress.OnItemCompleted(
+                        context.Generation,
+                        context.OwnerGeneration,
+                        threadId,
+                        itemTurnId,
+                        id);
+                }
+            }
+
             if (itemType == "plan")
             {
                 MarkPlanFinalized(context.Generation, threadId, itemTurnId, id);
@@ -5119,6 +5162,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         ConnectionContext? context = Interlocked.Exchange(ref connectionContext, null);
         if (context is not null)
         {
+            mcpToolCallProgress.ResetConnection(context.Generation);
             context.Detach();
             CancelPending(context.Generation);
         }
@@ -5486,6 +5530,11 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     suppressTurnEvent = true;
                 }
             }
+
+            if (!suppressTurnEvent)
+            {
+                mcpToolCallProgress.OnTurnStarted(context.Generation, context.OwnerGeneration, threadId, turnId);
+            }
         }
         else if (method == "turn/completed")
         {
@@ -5547,6 +5596,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             }
 
             turnId = completedId;
+            mcpToolCallProgress.OnTurnCompleted(context.Generation, context.OwnerGeneration, completedThreadId, completedId);
             LogInterruptedTurnCompletion(context, completedThreadId, completedId, parameters);
             context.ApprovalGrants.EndTurn(completedThreadId, completedId);
             if (otherThread)
@@ -5556,6 +5606,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }
         else if (method == "thread/closed")
         {
+            mcpToolCallProgress.OnThreadClosed(context.Generation, context.OwnerGeneration, threadId);
             context.ApprovalGrants.EndThread(threadId);
             lock (turnStateLock)
             {
@@ -5760,17 +5811,43 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             return;
         }
 
+        string? initialMcpToolCallProgress = null;
         if ((method is "item/started" or "item/completed")
             && parameters.TryGetProperty("item", out JsonElement specialItem)
-            && await TryEmitSpecialItemAsync(
-                specialItem,
-                threadId,
-                turnId,
-                method == "item/completed",
-                cancellationToken).ConfigureAwait(false))
+            && specialItem.ValueKind == JsonValueKind.Object)
         {
-            EnsureCurrent(context);
-            return;
+            string? specialItemId = itemId ?? GetString(specialItem, "id");
+            if (method == "item/started")
+            {
+                string? specialItemType = GetBoundedString(specialItem, "type", 64);
+                initialMcpToolCallProgress = mcpToolCallProgress.OnItemStarted(
+                    context.Generation,
+                    context.OwnerGeneration,
+                    threadId,
+                    turnId,
+                    specialItemId,
+                    specialItemType);
+            }
+            else
+            {
+                mcpToolCallProgress.OnItemCompleted(
+                    context.Generation,
+                    context.OwnerGeneration,
+                    threadId,
+                    turnId,
+                    specialItemId);
+            }
+
+            if (await TryEmitSpecialItemAsync(
+                    specialItem,
+                    threadId,
+                    turnId,
+                    method == "item/completed",
+                    cancellationToken).ConfigureAwait(false))
+            {
+                EnsureCurrent(context);
+                return;
+            }
         }
 
         if (suppressTurnEvent)
@@ -5881,13 +5958,33 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             && startedItem.ValueKind == JsonValueKind.Object)
         {
             string? startedType = GetBoundedString(startedItem, "type", 64);
+            output.ItemId ??= GetString(startedItem, "id");
+            output.ItemType = startedType;
             output.IsAgentMessage = string.Equals(startedType, "agentMessage", StringComparison.Ordinal);
             output.PayloadJson = null;
-            output.Text = startedType is null ? "An app-server item started." : $"App-server item started: {redactor.Redact(startedType)}.";
-            // Lifecycle only: no artifact parts, so the extension routes it to diagnostics
-            // instead of adding a transcript row for every started item.
+            if (startedType == "mcpToolCall")
+            {
+                output.McpToolCallProgressText = initialMcpToolCallProgress;
+                output.Text = "MCP tool call started.";
+            }
+            else
+            {
+                output.Text = startedType is null ? "An app-server item started." : $"App-server item started: {redactor.Redact(startedType)}.";
+            }
+
+            // Lifecycle only: the extension adds a transcript row only for MCP calls.
             await EmitForContextAsync(context, output, cancellationToken).ConfigureAwait(false);
             return;
+        }
+
+        if (method == "item/completed")
+        {
+            mcpToolCallProgress.OnItemCompleted(
+                context.Generation,
+                context.OwnerGeneration,
+                output.ThreadId,
+                output.TurnId,
+                output.ItemId);
         }
 
         await EmitAsync(output, cancellationToken).ConfigureAwait(false);
@@ -7059,6 +7156,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
     {
         if (ReferenceEquals(Interlocked.CompareExchange(ref connectionContext, null, context), context))
         {
+            mcpToolCallProgress.ResetConnection(context.Generation);
             context.NotifyPendingResolution = true;
             context.Detach();
             CancelPending(context.Generation);
@@ -7157,6 +7255,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }
 
         context.OwnerInvalidated = true;
+        mcpToolCallProgress.ResetConnection(context.Generation);
         context.NotifyPendingResolution = false;
         context.Detach();
         context.ApprovalGrants.Clear();
@@ -7268,6 +7367,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         }
 
         context.Detach();
+        mcpToolCallProgress.ResetConnection(context.Generation);
         CancelPending(context.Generation);
         pendingInteractions.RetireGeneration(context.Generation);
         authorizationUrls.RetireGeneration(context.Generation);

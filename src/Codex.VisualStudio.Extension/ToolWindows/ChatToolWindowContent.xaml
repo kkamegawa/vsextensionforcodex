@@ -1623,6 +1623,13 @@
                            Style="{StaticResource SelectableTranscriptBodyTextStyle}"
                            TextWrapping="Wrap" Text="{Binding Text, Mode=OneWay}" />
 
+                  <TextBlock Margin="0,3,0,0"
+                             Text="{Binding McpToolCallProgressText, Mode=OneWay}"
+                             TextWrapping="Wrap"
+                             Visibility="{Binding HasMcpToolCallProgress, Converter={StaticResource BoolToVis}}"
+                             AutomationProperties.Name="MCP tool progress"
+                             AutomationProperties.LiveSetting="Polite" />
+
                   <!-- Plan step list — shown only for PlanUpdated items. -->
                   <ItemsControl Margin="0,4,0,0" MinHeight="0" ItemsSource="{Binding PlanSteps}">
                     <ItemsControl.Style>
