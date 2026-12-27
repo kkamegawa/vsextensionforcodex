@@ -2914,7 +2914,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
             if (IsPermissionEvidenceUnconfirmedAfterDispatch(selectedThread?.Id ?? effective.ThreadId))
             {
-                return "Unconfirmed by the app-server";
+                return LocalizedStrings.Get("Approval.UnconfirmedByAppServer");
             }
 
             if (!string.IsNullOrWhiteSpace(effective.ActivePermissionProfile))
