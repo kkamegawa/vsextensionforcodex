@@ -61,6 +61,7 @@ public sealed partial class ViewModelTests
             var thread = new ThreadSummary { Id = "thread-a", Preview = "Previous owner" };
             vm.Threads.Add(thread);
             vm.SelectedThread = thread;
+            MarkSelectedThreadJoinedForFixture(vm);
             await Task.Delay(20);
             vm.Items.Add(new ChatItemViewModel("Codex", "Previous owner's history", ConversationEventKind.AgentMessageDelta));
             vm.ComposerText = "unsent owner draft";
@@ -1905,6 +1906,7 @@ public sealed partial class ViewModelTests
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         var threadA = new ThreadSummary { Id = "thread-question-a" };
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
 
         MethodInfo requested = typeof(ChatViewModel).GetMethod(
             "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -1913,6 +1915,7 @@ public sealed partial class ViewModelTests
         questionA.Questions[0].Options[0].IsSelected = true;
 
         vm.SelectedThread = new ThreadSummary { Id = "thread-question-b" };
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.IsNull(vm.ActiveUserInput);
         Assert.AreEqual(0, vm.PendingInteractions.Count(card => card.UserInput is not null));
 
@@ -1927,6 +1930,7 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(questionA.IsResolved);
 
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreSame(questionA, vm.ActiveUserInput);
         Assert.IsTrue(questionA.Questions[0].Options[0].IsSelected,
             "Switching conversations preserves the user's in-progress answer.");
@@ -1938,7 +1942,148 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, questionB)));
 
         vm.SelectedThread = new ThreadSummary { Id = "thread-question-b" };
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreSame(questionB, vm.ActiveUserInput);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ReadOnlyConversationHidesPendingCardsUntilJoinSucceeds()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "read-only-question-owner"));
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var threadA = new ThreadSummary { Id = "read-only-question-a" };
+        var threadB = new ThreadSummary { Id = "read-only-question-b" };
+
+        vm.SelectedThread = threadA;
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsTrue(vm.IsThreadJoined);
+
+        await (Task)requested.Invoke(vm, [Notification(
+            MakeUserInputRequest("read-only-question-a-request", threadA.Id), vm.Status)])!;
+        UserInputViewModel questionA = vm.ActiveUserInput!;
+        questionA.Questions[0].Options[0].IsSelected = true;
+
+        vm.SelectedThread = threadB;
+        Assert.IsTrue(vm.IsHistoryOnly);
+        Assert.AreEqual(0, vm.PendingInteractions.Count,
+            "Selecting a read-only history row hides every pending card until the explicit join completes.");
+        await RunCommandAsync(questionA.SubmitCommand);
+        Assert.AreEqual(0, bridge.ResolveUserInputRequests.Count,
+            "A stale command from the previously joined conversation cannot resolve its request.");
+
+        await (Task)requested.Invoke(vm, [Notification(
+            MakeUserInputRequest("read-only-question-b-request", threadB.Id), vm.Status)])!;
+        Assert.AreEqual(0, vm.PendingInteractions.Count,
+            "A new server request received while history is read-only stays hidden.");
+
+        bridge.ResumeThreadHandler = (_, _) => Task.FromException<ThreadSummary>(new InvalidOperationException("resume denied"));
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsFalse(vm.IsThreadJoined, "A rejected resume keeps the selected conversation read-only.");
+        Assert.AreEqual(0, vm.PendingInteractions.Count,
+            "A failed join cannot reveal pending requests or re-enable their commands.");
+
+        bridge.ResumeThreadHandler = null;
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsTrue(vm.IsThreadJoined);
+        UserInputViewModel questionB = vm.ActiveUserInput
+            ?? throw new AssertFailedException("A request received while read-only should become available after joining its conversation.");
+        Assert.AreEqual("read-only-question-b-request", questionB.RequestId);
+        questionB.Questions[0].Options[0].IsSelected = true;
+
+        vm.SelectedThread = threadA;
+        Assert.IsTrue(vm.IsHistoryOnly);
+        Assert.AreEqual(0, vm.PendingInteractions.Count,
+            "Switching between joined conversations returns the newly selected thread to read-only until it is joined again.");
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsTrue(vm.IsThreadJoined);
+        Assert.AreSame(questionA, vm.ActiveUserInput);
+        Assert.IsTrue(questionA.Questions[0].Options[0].IsSelected,
+            "The answer selected before switching conversations remains intact through a later join.");
+        Assert.AreEqual(0, bridge.ResolveUserInputRequests.Count);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_WaitingForApprovalAllowsJoiningOnlyTheActiveConversation()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        WorkerStatus waiting = OwnerStatus("waiting-question-owner", 1, 1);
+        waiting.State = WorkerConnectionState.WaitingForApproval;
+        waiting.ThreadId = "waiting-question-active";
+        waiting.TurnId = "waiting-question-turn";
+        await bridge.PublishStateAsync(waiting);
+        MethodInfo requested = typeof(ChatViewModel).GetMethod(
+            "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var activeThread = new ThreadSummary { Id = waiting.ThreadId };
+        var otherThread = new ThreadSummary { Id = "waiting-question-other" };
+
+        vm.SelectedThread = activeThread;
+        await (Task)requested.Invoke(vm, [Notification(
+            MakeUserInputRequest("waiting-question-request", activeThread.Id), vm.Status)])!;
+        Assert.AreEqual(0, vm.PendingInteractions.Count,
+            "A selected conversation remains read-only while its waiting turn has not been rejoined.");
+        Assert.IsTrue(vm.JoinThreadCommand.CanExecute,
+            "The selected conversation that owns the pending turn can be explicitly rejoined.");
+
+        vm.SelectedThread = otherThread;
+        Assert.IsFalse(vm.JoinThreadCommand.CanExecute,
+            "Joining another conversation must not interrupt the active turn while it waits for approval.");
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsNull(bridge.LastResumeRequest,
+            "A blocked join must not issue a resume request for a different conversation.");
+
+        vm.SelectedThread = activeThread;
+        Assert.IsTrue(vm.JoinThreadCommand.CanExecute);
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsTrue(vm.IsThreadJoined);
+        Assert.AreEqual(activeThread.Id, bridge.LastResumedThreadId);
+        Assert.AreEqual("waiting-question-request", vm.ActiveUserInput?.RequestId,
+            "The pending same-thread request is restored after the waiting conversation rejoins.");
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_LateJoinCompletionCannotJoinAfterSelectionGenerationChanges()
+    {
+        var resumeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumeResponse = new TaskCompletionSource<ThreadSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int resumeCount = 0;
+        var bridge = new FakeWorkerBridge
+        {
+#pragma warning disable VSTHRD003 // The test controls the resume response to exercise a selection race.
+            ResumeThreadHandler = (request, _) =>
+            {
+                if (Interlocked.Increment(ref resumeCount) == 1)
+                {
+                    resumeStarted.SetResult();
+                    return resumeResponse.Task;
+                }
+
+                return Task.FromResult(new ThreadSummary { Id = request.ThreadId });
+            },
+#pragma warning restore VSTHRD003
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(ReadyOwnerStatus(1, "late-join-question-owner"));
+        var threadA = new ThreadSummary { Id = "late-join-question-a" };
+        var threadB = new ThreadSummary { Id = "late-join-question-b" };
+        vm.SelectedThread = threadA;
+
+        Task firstJoin = RunCommandAsync(vm.JoinThreadCommand);
+        await resumeStarted.Task;
+        vm.SelectedThread = threadB;
+        vm.SelectedThread = threadA;
+        resumeResponse.SetResult(new ThreadSummary { Id = threadA.Id });
+        await firstJoin;
+
+        Assert.IsFalse(vm.IsThreadJoined,
+            "A resume started for an earlier selection cannot join a conversation after A→B→A changes its selection generation.");
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsTrue(vm.IsThreadJoined,
+            "A fresh explicit join after the stale completion can still join the currently selected conversation.");
+        Assert.AreEqual(2, resumeCount);
     }
 
     [TestMethod]
@@ -1954,6 +2099,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = firstOwner.ThreadId };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
 
         MethodInfo requested = typeof(ChatViewModel).GetMethod(
             "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -1965,6 +2111,7 @@ public sealed partial class ViewModelTests
         replacementOwner.ThreadId = thread.Id;
         await bridge.PublishStateAsync(replacementOwner);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
 
         Assert.IsNull(vm.ActiveUserInput, "A server request from a disconnected app-server cannot be submitted on the replacement connection.");
         Assert.IsTrue(oldQuestion.IsResolved);
@@ -2016,6 +2163,7 @@ public sealed partial class ViewModelTests
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         var thread = new ThreadSummary { Id = "question-duplicate-thread" };
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         MethodInfo requested = typeof(ChatViewModel).GetMethod(
             "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         UserInputRequest request = MakeUserInputRequest("question-duplicate", thread.Id);
@@ -2042,14 +2190,17 @@ public sealed partial class ViewModelTests
         using var vm = new ChatViewModel(bridge, autoConnect: false);
         var sourceThread = new ThreadSummary { Id = "question-order-thread" };
         vm.SelectedThread = sourceThread;
+        MarkSelectedThreadJoinedForFixture(vm);
         MethodInfo requested = typeof(ChatViewModel).GetMethod(
             "OnUserInputRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("question-first", sourceThread.Id), vm.Status)])!;
         await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("question-second", sourceThread.Id), vm.Status)])!;
 
         vm.SelectedThread = new ThreadSummary { Id = "question-order-other-thread" };
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("question-other", "question-order-other-thread"), vm.Status)])!;
         vm.SelectedThread = sourceThread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("question-first", sourceThread.Id), vm.Status)])!;
 
         CollectionAssert.AreEqual(
@@ -2114,6 +2265,7 @@ public sealed partial class ViewModelTests
         async Task<InteractionCardViewModel[]> AddCardsAsync(ThreadSummary thread)
         {
             vm.SelectedThread = thread;
+            MarkSelectedThreadJoinedForFixture(vm);
             ApprovalRequest approval = MakeApprovalRequest("shared-request-id");
             approval.ThreadId = thread.Id;
             await (Task)approvalRequested.Invoke(vm, [Notification(approval, vm.Status)])!;
@@ -2152,6 +2304,7 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(1, cardsA.Count(card => card.CanDismiss));
 
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreEqual(0, vm.PendingInteractions.Count,
             "Changing conversations hides every pending interaction kind from the previous conversation.");
         Assert.IsTrue(cardsA.All(card => card.Approval?.IsResolved != true && card.UserInput?.IsResolved != true),
@@ -2185,11 +2338,13 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(0, bridge.ResolveApprovalRequests.Count);
 
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
         await RunCommandAsync(permissionA.SubmitCommand);
         await RunCommandAsync(elicitationA.DeclineCommand);
         Assert.AreEqual(1, bridge.ResolvePermissionSelectionRequests.Count);
         Assert.AreEqual(1, bridge.ResolveMcpElicitationRequests.Count);
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
 
         var permissionResolution = Notification("shared-request-id", vm.Status);
         permissionResolution.ThreadId = threadA.Id;
@@ -2212,6 +2367,7 @@ public sealed partial class ViewModelTests
             "A threadless delayed MCP echo cannot remove the only remaining same-id card after another thread answered locally.");
 
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.IsTrue(cardsA.Where(card => card.Permission is null && card.Elicitation is null)
             .SequenceEqual(vm.PendingInteractions));
         Assert.IsTrue(cardsB.All(card => !vm.PendingInteractions.Contains(card)));
@@ -2228,6 +2384,7 @@ public sealed partial class ViewModelTests
         var threadB = new ThreadSummary { Id = "unsupported-selected-thread" };
         await bridge.PublishStateAsync(ReadyOwnerStatus(1, "unsupported-owner"));
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
         await bridge.PublishStateAsync(new WorkerStatus
         {
             State = WorkerConnectionState.Busy,
@@ -2247,6 +2404,7 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(0, vm.PendingInteractions.Count,
             "The active conversation's notice remains hidden while another conversation is selected.");
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreEqual(1, vm.PendingInteractions.Count);
         Assert.AreEqual("Secret input request declined", vm.PendingInteractions.Single().Kind);
     }
@@ -2299,6 +2457,7 @@ public sealed partial class ViewModelTests
         var createdThread = new ThreadSummary { Id = "conversation-adopting-threadless-interactions" };
         vm.Threads.Add(createdThread);
         vm.SelectedThread = createdThread;
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreEqual(5, vm.PendingInteractions.Count,
             "Requests received before a conversation exists are adopted by the first selected conversation.");
         Assert.AreEqual(createdThread.Id, questionCard.UserInput?.ThreadId);
@@ -2306,6 +2465,7 @@ public sealed partial class ViewModelTests
         var otherThread = new ThreadSummary { Id = "other-threadless-interactions" };
         vm.Threads.Add(otherThread);
         vm.SelectedThread = otherThread;
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreEqual(0, vm.PendingInteractions.Count,
             "Adopted requests are hidden after switching away from their owning conversation.");
         questionCard.UserInput!.Questions[0].Options[0].IsSelected = true;
@@ -2323,6 +2483,7 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(0, bridge.ResolveMcpElicitationRequests.Count,
             "An adopted MCP request cannot submit while its conversation is hidden.");
         vm.SelectedThread = createdThread;
+        MarkSelectedThreadJoinedForFixture(vm);
 
         CollectionAssert.AreEquivalent(
             new[] { approvalCard, questionCard, permissionCard, mcpCard, noticeCard },
@@ -2370,6 +2531,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = "adopted-approval-result-thread" };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         resolveResponse.SetResult();
         await submission;
 
@@ -2412,6 +2574,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = "duplicate-inflight-interaction-thread" };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
 
         MethodInfo approvalRequested = typeof(ChatViewModel).GetMethod(
             "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -2509,6 +2672,7 @@ public sealed partial class ViewModelTests
         var adoptedThread = new ThreadSummary { Id = "adopted-conversation" };
         vm.Threads.Add(adoptedThread);
         vm.SelectedThread = adoptedThread;
+        MarkSelectedThreadJoinedForFixture(vm);
         ApprovalViewModel approval = vm.PendingInteractions.Single(card => card.RequestId == "adopted-approval").Approval!;
         UserInputViewModel question = vm.PendingInteractions.Single(card => card.RequestId == "adopted-question").UserInput!;
         PermissionSelectionViewModel permission = vm.PendingInteractions.Single(card => card.RequestId == "adopted-permission").Permission!;
@@ -2565,6 +2729,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = "adopted-question-race-thread" };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
 
         var resolution = Notification("adopted-question-race", vm.Status);
         resolution.ThreadId = "reported-source-thread";
@@ -2616,12 +2781,14 @@ public sealed partial class ViewModelTests
         ApprovalRequest approvalA = MakeApprovalRequest("shared-approval");
         approvalA.ThreadId = threadA.Id;
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)approvalRequested.Invoke(vm, [Notification(approvalA, vm.Status)])!;
         InteractionCardViewModel cardA = vm.PendingInteractions.Single(card => card.Approval is not null);
 
         ApprovalRequest approvalB = MakeApprovalRequest("shared-approval");
         approvalB.ThreadId = threadB.Id;
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)approvalRequested.Invoke(vm, [Notification(approvalB, vm.Status)])!;
         InteractionCardViewModel cardB = vm.PendingInteractions.Single(card => card.Approval is not null);
 
@@ -2641,10 +2808,12 @@ public sealed partial class ViewModelTests
         ApprovalRequest approvalC = MakeApprovalRequest("shared-approval");
         approvalC.ThreadId = threadC.Id;
         vm.SelectedThread = threadC;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)approvalRequested.Invoke(vm, [Notification(approvalC, vm.Status)])!;
         InteractionCardViewModel cardC = vm.PendingInteractions.Single(card => card.Approval is not null);
 
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
         await RunCommandAsync(cardB.Approval.AcceptCommand);
         Assert.IsTrue(cardB.Approval.IsResolved);
         Assert.IsFalse(cardC.Approval!.IsResolved);
@@ -2658,14 +2827,17 @@ public sealed partial class ViewModelTests
             "A late echo for a locally answered card cannot clear another conversation's same-id card.");
 
         vm.SelectedThread = threadC;
+        MarkSelectedThreadJoinedForFixture(vm);
         await RunCommandAsync(cardC.Approval.AcceptCommand);
         Assert.IsTrue(cardC.Approval.IsResolved);
 
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)userInputRequested.Invoke(vm, [Notification(MakeUserInputRequest("shared-question", threadA.Id), vm.Status)])!;
         UserInputViewModel questionA = vm.ActiveUserInput!;
         questionA.Questions[0].Options[0].IsSelected = true;
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)userInputRequested.Invoke(vm, [Notification(MakeUserInputRequest("shared-question", threadB.Id), vm.Status)])!;
         UserInputViewModel questionB = vm.ActiveUserInput!;
         questionB.Questions[0].Options[0].IsSelected = true;
@@ -2684,11 +2856,13 @@ public sealed partial class ViewModelTests
 
         var questionCRequest = MakeUserInputRequest("shared-question", threadC.Id);
         vm.SelectedThread = threadC;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)userInputRequested.Invoke(vm, [Notification(questionCRequest, vm.Status)])!;
         UserInputViewModel questionC = vm.ActiveUserInput!;
         questionC.Questions[0].Options[0].IsSelected = true;
 
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreSame(questionB, vm.ActiveUserInput);
         await RunCommandAsync(questionB.SubmitCommand);
         Assert.IsTrue(questionB.IsResolved);
@@ -2703,6 +2877,7 @@ public sealed partial class ViewModelTests
             "A late echo for a submitted question cannot clear another conversation's same-id card.");
 
         vm.SelectedThread = threadC;
+        MarkSelectedThreadJoinedForFixture(vm);
         await RunCommandAsync(questionC.SubmitCommand);
         Assert.IsTrue(questionC.IsResolved);
         Assert.AreEqual(2, bridge.ResolveUserInputRequests.Count);
@@ -2725,6 +2900,7 @@ public sealed partial class ViewModelTests
         var threadB = new ThreadSummary { Id = "late-echo-thread-b" };
 
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
         ApprovalRequest firstApproval = MakeApprovalRequest("late-echo-approval");
         firstApproval.ThreadId = threadA.Id;
         await (Task)approvalRequested.Invoke(vm, [Notification(firstApproval, vm.Status)])!;
@@ -2733,6 +2909,7 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(resolvedApproval.IsResolved);
 
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
         ApprovalRequest laterApproval = MakeApprovalRequest("late-echo-approval");
         laterApproval.ThreadId = threadB.Id;
         await (Task)approvalRequested.Invoke(vm, [Notification(laterApproval, vm.Status)])!;
@@ -2742,6 +2919,7 @@ public sealed partial class ViewModelTests
             "A late threadless resolution for a prior request cannot remove a same-id request that arrived afterward.");
 
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)userInputRequested.Invoke(vm, [Notification(
             MakeUserInputRequest("late-echo-question", threadA.Id), vm.Status)])!;
         UserInputViewModel resolvedQuestion = vm.ActiveUserInput!;
@@ -2750,6 +2928,7 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(resolvedQuestion.IsResolved);
 
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)userInputRequested.Invoke(vm, [Notification(
             MakeUserInputRequest("late-echo-question", threadB.Id), vm.Status)])!;
         UserInputViewModel pendingQuestion = vm.ActiveUserInput!;
@@ -2808,6 +2987,7 @@ public sealed partial class ViewModelTests
         var sourceThread = new ThreadSummary { Id = "thread-aware-source" };
 
         vm.SelectedThread = sourceThread;
+        MarkSelectedThreadJoinedForFixture(vm);
         ApprovalRequest sourceApproval = MakeApprovalRequest("shared-unassigned-approval");
         sourceApproval.ThreadId = sourceThread.Id;
         await (Task)approvalRequested.Invoke(vm, [Notification(sourceApproval, vm.Status)])!;
@@ -2825,6 +3005,7 @@ public sealed partial class ViewModelTests
             "A thread-aware echo for an earlier thread-scoped card cannot fall back to a later unassigned same-id card.");
 
         vm.SelectedThread = sourceThread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)userInputRequested.Invoke(vm, [Notification(
             MakeUserInputRequest("shared-unassigned-question", sourceThread.Id), vm.Status)])!;
         UserInputViewModel resolvedQuestion = vm.ActiveUserInput!;
@@ -2858,6 +3039,7 @@ public sealed partial class ViewModelTests
             "OnUserInputResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var thread = new ThreadSummary { Id = "thread-aware-tombstone-thread" };
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
 
         vm.SelectedThread = null;
         await (Task)approvalRequested.Invoke(vm, [Notification(MakeApprovalRequest("unassigned-approval-reuse"), vm.Status)])!;
@@ -2865,6 +3047,7 @@ public sealed partial class ViewModelTests
         ApprovalRequest assignedApproval = MakeApprovalRequest("unassigned-approval-reuse");
         assignedApproval.ThreadId = thread.Id;
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)approvalRequested.Invoke(vm, [Notification(assignedApproval, vm.Status)])!;
         ApprovalViewModel assignedApprovalCard = vm.ActiveApproval!;
         var assignedApprovalEcho = Notification("unassigned-approval-reuse", vm.Status);
@@ -2897,6 +3080,7 @@ public sealed partial class ViewModelTests
         unassignedQuestion.Questions[0].Options[0].IsSelected = true;
         await RunCommandAsync(unassignedQuestion.SubmitCommand);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)userInputRequested.Invoke(vm, [Notification(
             MakeUserInputRequest("unassigned-question-reuse", thread.Id), vm.Status)])!;
         UserInputViewModel assignedQuestion = vm.PendingInteractions
@@ -2933,6 +3117,7 @@ public sealed partial class ViewModelTests
         var threadB = new ThreadSummary { Id = "threadless-selected-b" };
         await bridge.PublishStateAsync(ReadyOwnerStatus(1, "threadless-question-owner"));
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
         await bridge.PublishStateAsync(new WorkerStatus
         {
             State = WorkerConnectionState.Busy,
@@ -2951,10 +3136,12 @@ public sealed partial class ViewModelTests
             $"An active-threadless request should stay hidden while viewing {vm.SelectedThread?.Id}; card thread was {visibleQuestion?.ThreadId}, status thread was {vm.Status.ThreadId}.");
 
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
         UserInputViewModel activeQuestion = vm.ActiveUserInput!;
         Assert.AreEqual("active-threadless", activeQuestion.RequestId);
 
         vm.SelectedThread = threadB;
+        MarkSelectedThreadJoinedForFixture(vm);
         await bridge.PublishStateAsync(new WorkerStatus
         {
             State = WorkerConnectionState.Ready,
@@ -2970,6 +3157,7 @@ public sealed partial class ViewModelTests
             "A new idle threadless request belongs to the selected conversation rather than a stale Ready status thread.");
         Assert.AreEqual(threadB.Id, vm.ActiveUserInput?.ThreadId);
         vm.SelectedThread = threadA;
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreEqual("active-threadless", vm.ActiveUserInput!.RequestId,
             "Replaying a threadless request id in another selected conversation keeps the original conversation card.");
     }
@@ -5898,6 +6086,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = "test-thread" };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await WaitForAsync(() => vm.HistoryStatusText.StartsWith("Read-only history", StringComparison.Ordinal));
         await RaiseConversationEventAsync(vm, new ConversationEvent
         {
@@ -5993,6 +6182,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = threadId };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await WaitForAsync(() => vm.Items.Count(item => item.IsHistoryCompleted) == 2);
 
         await RaiseConversationEventAsync(vm, new ConversationEvent
@@ -6090,6 +6280,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = threadId };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await WaitForAsync(() => vm.HistoryStatusText.StartsWith("Read-only history", StringComparison.Ordinal));
 
         await RaiseConversationEventAsync(vm, new ConversationEvent
@@ -6160,6 +6351,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = threadId };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await WaitForAsync(() => vm.HistoryStatusText.StartsWith("Read-only history", StringComparison.Ordinal));
 
         await RaiseConversationEventAsync(vm, new ConversationEvent
@@ -6300,6 +6492,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = threadId };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await WaitForAsync(() => vm.HistoryStatusText.StartsWith("Read-only history", StringComparison.Ordinal));
 
         await currentBridge.PublishConversationEventAsync(new ConversationEvent
@@ -6362,6 +6555,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = threadId };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await WaitForAsync(() => vm.HistoryStatusText.StartsWith("Read-only history", StringComparison.Ordinal));
 
         ConversationEvent completed = new()
@@ -6403,6 +6597,7 @@ public sealed partial class ViewModelTests
         // A reconnect can clear the selected thread while the history list is rebuilding. The
         // conversation-owned prompt remains pending and reappears when that thread is selected.
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await WaitForAsync(() => vm.ActiveUserInput?.RequestId == firstPrompt.RequestId);
 
         Assert.AreEqual(firstPrompt.RequestId, vm.ActiveUserInput?.RequestId,
@@ -6485,6 +6680,7 @@ public sealed partial class ViewModelTests
         var thread = new ThreadSummary { Id = threadId };
         vm.Threads.Add(thread);
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         await WaitForAsync(() => vm.HistoryStatusText.StartsWith("Read-only history", StringComparison.Ordinal));
 
         await bridge.PublishConversationEventAsync(new ConversationEvent
@@ -9978,6 +10174,7 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("new-thread-question", newThreadQuestion.RequestId);
 
         vm.SelectedThread = sourceThread;
+        MarkSelectedThreadJoinedForFixture(vm);
 
         Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, planOffer)));
         Assert.IsTrue(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, sourceQuestion)));
@@ -10018,6 +10215,7 @@ public sealed partial class ViewModelTests
         await (Task)requested.Invoke(vm, [Notification(MakeUserInputRequest("review-thread-question", "thread-review"), vm.Status)])!;
         UserInputViewModel reviewQuestion = vm.ActiveUserInput!;
         vm.SelectedThread = sourceThread;
+        MarkSelectedThreadJoinedForFixture(vm);
 
         Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, planOffer)),
             "A new source turn expires its old Plan offer.");
@@ -10036,6 +10234,7 @@ public sealed partial class ViewModelTests
         ThreadSummary sourceThread = vm.SelectedThread!;
 
         vm.SelectedThread = new ThreadSummary { Id = "thread-other" };
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.IsNull(vm.ActiveUserInput);
         Assert.IsFalse(vm.PendingInteractions.Any(card => ReferenceEquals(card.UserInput, offer)));
         offer.Questions[0].Options[0].IsSelected = true;
@@ -10044,6 +10243,7 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(offer.IsResolved);
 
         vm.SelectedThread = sourceThread;
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreSame(offer, vm.ActiveUserInput);
         Assert.IsFalse(offer.IsResolved);
         Assert.AreEqual(1, bridge.StartTurnCallCount,
@@ -10289,9 +10489,10 @@ public sealed partial class ViewModelTests
         Assert.AreEqual(0, bridge.StartTurnCallCount, "The stale thread creation is rejected before any answer turn is dispatched.");
 
         vm.SelectedThread = vm.Threads.Single(thread => thread.Id == createdThreadId);
+        Assert.IsNull(vm.ActiveUserInput);
+        await RunCommandAsync(vm.JoinThreadCommand);
         Assert.AreSame(question, vm.ActiveUserInput,
             "A definite failure after creating the answer's thread keeps the card available on that new thread.");
-        await RunCommandAsync(vm.JoinThreadCommand);
         await RunCommandAsync(question.SubmitCommand);
 
         Assert.AreEqual(1, bridge.StartTurnCallCount, "Only the retry in the actually created thread starts a turn.");
@@ -10308,6 +10509,7 @@ public sealed partial class ViewModelTests
         await bridge.PublishStateAsync(ReadyOwnerStatus(1, "synthetic-reconnect-owner"));
         var thread = new ThreadSummary { Id = "synthetic-reconnect-thread" };
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         var request = new UserInputRequest
         {
             RequestId = "synthetic-reconnect-question",
@@ -10339,11 +10541,13 @@ public sealed partial class ViewModelTests
         reconnected.Target!.Generation = 2;
         await bridge.PublishStateAsync(reconnected);
         vm.SelectedThread = new ThreadSummary { Id = "different-after-reconnect" };
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.IsNull(vm.ActiveUserInput,
             "The reconnect-retained synthetic card stays hidden while a different conversation is selected.");
         Assert.AreEqual(0, vm.PendingInteractions.Count);
 
         vm.SelectedThread = thread;
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreSame(question, vm.ActiveUserInput,
             "A synthetic question remains with its conversation after reconnect and is restored when that conversation is selected.");
 
@@ -10459,8 +10663,10 @@ public sealed partial class ViewModelTests
         UserInputViewModel offer = vm.ActiveUserInput!;
 
         vm.SelectedThread = new ThreadSummary { Id = "thread-2" };
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.IsNull(vm.ActiveUserInput);
         vm.SelectedThread = new ThreadSummary { Id = "thread-1" };
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreSame(offer, vm.ActiveUserInput, "Changing the selected conversation only hides the offer.");
 
         await RaiseConversationEventAsync(vm, new ConversationEvent
@@ -10483,6 +10689,7 @@ public sealed partial class ViewModelTests
         UserInputViewModel offer = vm.ActiveUserInput!;
 
         vm.SelectedThread = new ThreadSummary { Id = "unrelated-thread" };
+        MarkSelectedThreadJoinedForFixture(vm);
         await bridge.PublishStateAsync(new WorkerStatus
         {
             State = WorkerConnectionState.Busy,
@@ -10497,6 +10704,7 @@ public sealed partial class ViewModelTests
         });
         Assert.IsNull(vm.ActiveUserInput);
         vm.SelectedThread = new ThreadSummary { Id = "thread-1" };
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreSame(offer, vm.ActiveUserInput,
             "A threadless event must not expire an offer for a different status thread and turn.");
 
@@ -12565,12 +12773,12 @@ public sealed partial class ViewModelTests
     {
         if (viewModel.SelectedThread is null)
         {
-            // Most event-rendering tests exercise presentation after the user selected a history
-            // entry. Avoid the setter here because it starts real asynchronous history reads; the
-            // selection state itself is all the event projection requires.
+            // Simulate a live conversation without starting an asynchronous history read.
+            // Preserve any explicit read-only selection made by the test.
             FieldInfo selectedThread = typeof(ChatViewModel).GetField("selectedThread", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?? throw new InvalidOperationException("Could not find selectedThread.");
             selectedThread.SetValue(viewModel, new ThreadSummary { Id = value.ThreadId ?? "test-thread" });
+            MarkSelectedThreadJoinedForFixture(viewModel);
         }
 
         if (string.IsNullOrEmpty(value.ThreadId))
@@ -14329,6 +14537,18 @@ public sealed partial class ViewModelTests
 
     private static Task RunCommandAsync(AsyncCommand command, object? parameter = null)
         => ((IAsyncCommand)command).ExecuteAsync(parameter, null!, CancellationToken.None);
+
+    private static void MarkSelectedThreadJoinedForFixture(ChatViewModel viewModel)
+    {
+        if (viewModel.SelectedThread is null)
+        {
+            throw new InvalidOperationException("A selected conversation is required to prepare a joined-thread fixture.");
+        }
+
+        PropertyInfo joinedProperty = typeof(ChatViewModel).GetProperty(nameof(ChatViewModel.IsThreadJoined))
+            ?? throw new InvalidOperationException("Could not find IsThreadJoined.");
+        joinedProperty.SetValue(viewModel, true);
+    }
 
     private static void SetWorkingDirectory(ChatViewModel viewModel, string path)
     {

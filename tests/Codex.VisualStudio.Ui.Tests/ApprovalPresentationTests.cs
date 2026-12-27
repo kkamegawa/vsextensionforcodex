@@ -16,6 +16,7 @@ public sealed partial class ViewModelTests
         MethodInfo resolved = typeof(ChatViewModel).GetMethod(
             "OnApprovalResolvedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         vm.SelectedThread = new ThreadSummary { Id = "thread" };
+        MarkSelectedThreadJoinedForFixture(vm);
 
         static ApprovalRequest Request(string id, string thread, string turn, string item) => new()
         {
@@ -71,6 +72,8 @@ public sealed partial class ViewModelTests
         await (Task)resolved.Invoke(vm, [Notification("a2")])!;
         Assert.AreEqual(4, vm.PendingInteractions.Count);
         vm.SelectedThread = new ThreadSummary { Id = "other-thread" };
+        Assert.AreEqual(0, vm.PendingInteractions.Count);
+        MarkSelectedThreadJoinedForFixture(vm);
         Assert.AreEqual("d1", vm.PendingInteractions.Single().RequestId);
     }
 
@@ -81,6 +84,7 @@ public sealed partial class ViewModelTests
         MethodInfo requested = typeof(ChatViewModel).GetMethod(
             "OnApprovalRequestedAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         vm.SelectedThread = new ThreadSummary { Id = "thread" };
+        MarkSelectedThreadJoinedForFixture(vm);
         await (Task)requested.Invoke(vm, [Notification(new ApprovalRequest
         {
             RequestId = "pending",

@@ -304,7 +304,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             LoadMoreAsync,
             () => initialized && nextCursor is not null && !IsThreadListRequestActive);
         LoadOlderHistoryCommand = new AsyncCommand(LoadOlderHistoryAsync, () => SelectedThread is not null && canLoadOlderHistory && !isHistoryLoading && !historyIsStale);
-        JoinThreadCommand = new AsyncCommand(JoinSelectedThreadAsync, () => SelectedThread is not null && !IsThreadJoined && !IsRecovering && Status.State == WorkerConnectionState.Ready);
+        JoinThreadCommand = new AsyncCommand(JoinSelectedThreadAsync, CanJoinSelectedThread);
         RefreshHistoryCommand = new AsyncCommand(RefreshSelectedHistoryAsync, () => SelectedThread is not null && historyIsStale && !isHistoryLoading && Status.State == WorkerConnectionState.Ready);
         MarkSelectedThreadReadCommand = new AsyncCommand(
             () => UpdateSelectedThreadReadStateAsync(markRead: true),
@@ -2266,6 +2266,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
             if (selectionChanged)
             {
+                // History selection never inherits the previous conversation's join.
+                IsThreadJoined = false;
                 InvalidateMcpCompletion();
                 CloseMcpLoginSuggestions();
                 InteractionAuthStatus?.InvalidateMcpLoginChoices(value?.Id ?? Status.ThreadId);
@@ -2302,7 +2304,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
                 if (value is not null)
                 {
-                    IsThreadJoined = false;
                     Items.Clear();
                     ThreadAttachments.Clear();
                     ThreadAttachmentsStatusText = string.Empty;
@@ -2320,7 +2321,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
                 else
                 {
-                    IsThreadJoined = false;
                     Items.Clear();
                     ThreadAttachments.Clear();
                     ThreadAttachmentsStatusText = string.Empty;
@@ -2993,6 +2993,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref field, value))
             {
+                RefreshInteractionProjection();
                 OnPropertyChanged(nameof(IsHistoryOnly));
                 NotifyThreadManagementCanExecuteChanged();
                 NotifyInterruptibilityChanged();
@@ -3996,20 +3997,33 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         return null;
     }
 
+    private bool CanJoinSelectedThread()
+    {
+        if (SelectedThread is not { } thread || IsThreadJoined || IsRecovering)
+        {
+            return false;
+        }
+
+        // A pending request can keep the active conversation busy until the user rejoins it.
+        bool sameThread = string.Equals(Status.ThreadId, thread.Id, StringComparison.Ordinal);
+        return Status.State switch
+        {
+            WorkerConnectionState.Ready => Status.TurnId is null || sameThread,
+            WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval => sameThread,
+            _ => false,
+        };
+    }
+
     private async Task JoinSelectedThreadAsync()
     {
+        long selectionGeneration = Interlocked.Read(ref selectedThreadGeneration);
         ThreadSummary? thread = SelectedThread;
-        if (thread is null || IsThreadJoined || IsRecovering)
+        if (thread is null || !CanJoinSelectedThread())
         {
             return;
         }
 
         OwnerSnapshot owner = CaptureOwnerSnapshot();
-        if (Status.TurnId is not null && !string.Equals(Status.ThreadId, thread.Id, StringComparison.Ordinal))
-        {
-            return;
-        }
-
         ThreadSummary? resumed = null;
         Exception? resumeRejection = null;
         bool joined = await RunTrackedMutationAsync("Join conversation", owner, async () =>
@@ -4039,7 +4053,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             // The history row is kept and the resume is not retried automatically.
             await OnUiAsync(() =>
             {
-                if (IsCurrentOwner(owner))
+                if (IsCurrentOwner(owner) && selectionGeneration == Interlocked.Read(ref selectedThreadGeneration))
                 {
                     if (providerErrorCode is not null
                         && string.Equals(SelectedThread?.Id, thread.Id, StringComparison.Ordinal))
@@ -4051,14 +4065,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     RaiseCommandStates();
                 }
             }).ConfigureAwait(false);
-            if (providerErrorCode is not null)
+            if (providerErrorCode is not null && selectionGeneration == Interlocked.Read(ref selectedThreadGeneration))
             {
                 await ReadSelectedThreadHistoryAsync(thread, recoveryText).ConfigureAwait(false);
             }
             return;
         }
 
-        if (!joined || resumed is null)
+        if (!joined || resumed is null || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration))
         {
             return;
         }
@@ -4066,6 +4080,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         await OnUiAsync(() =>
         {
             if (!IsCurrentOwner(owner)
+                || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration)
                 || !string.Equals(SelectedThread?.Id, thread.Id, StringComparison.Ordinal))
             {
                 return;
@@ -4103,6 +4118,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 ? "Conversation joined. Sending and turn controls are enabled."
                 : $"Conversation joined. Sending and turn controls are enabled. {settingsNotice}";
         }).ConfigureAwait(false);
+
+        if (selectionGeneration != Interlocked.Read(ref selectedThreadGeneration) || !IsCurrentOwner(owner))
+        {
+            return;
+        }
 
         await RefreshThreadReadStateAfterLifecycleAsync(thread.Id, owner).ConfigureAwait(false);
         if (permissionRecovery.IsHeld(thread.Id))
@@ -10915,6 +10935,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string threadId,
         bool allowUnassignedServerRequest = false)
         => IsCurrentQuestionOwner(owner)
+            && !IsHistoryOnly
             && ((allowUnassignedServerRequest && selectedThread is null && string.IsNullOrWhiteSpace(threadId))
                 || string.Equals(CurrentInteractionThreadId, threadId, StringComparison.Ordinal));
 
