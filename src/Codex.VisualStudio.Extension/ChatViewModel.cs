@@ -4189,7 +4189,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     ResetSelectedHistoryState(thread);
                 }
 
-                thread.Name = read.Thread.Name;
+                thread.Name = string.IsNullOrWhiteSpace(read.Thread.Name) ? thread.Name : read.Thread.Name;
                 thread.Preview = string.IsNullOrWhiteSpace(read.Thread.Preview) ? thread.Preview : read.Thread.Preview;
                 thread.Cwd = read.Thread.Cwd;
                 thread.UpdatedAt = read.Thread.UpdatedAt;

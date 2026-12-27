@@ -1490,6 +1490,53 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ThreadRead_PreservesExistingSavedNameWhenResponseOmitsNameAndAcceptsRenameAsync()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(OwnerStatus("thread-read-saved-name", 1, 1));
+        var thread = new ThreadSummary
+        {
+            Id = "named-history",
+            Name = "Saved conversation name",
+            Preview = "Opening prompt",
+        };
+        vm.Threads.Add(thread);
+
+        vm.SelectedThread = thread;
+        await WaitUntilAsync(() => bridge.ReadThreadCallCount > 0 && !IsHistoryLoading(vm));
+
+        Assert.AreEqual("Saved conversation name", thread.Name,
+            "A thread/read response without a name must not erase the name already loaded from history.");
+        Assert.AreEqual("Saved conversation name", vm.ThreadRows.Single().Preview);
+
+        bridge.ReadThreadHandler = (request, _) => Task.FromResult(new ThreadReadResult
+        {
+            Thread = new ThreadSummary { Id = request.ThreadId, Name = "  ", Preview = "Updated prompt" },
+        });
+        await ReadSelectedThreadHistoryForTestsAsync(vm, thread);
+
+        Assert.AreEqual("Saved conversation name", thread.Name,
+            "A blank thread/read name must preserve the last nonblank saved name.");
+        Assert.AreEqual("Saved conversation name", vm.ThreadRows.Single().Preview);
+
+        bridge.ReadThreadHandler = (request, _) => Task.FromResult(new ThreadReadResult
+        {
+            Thread = new ThreadSummary { Id = request.ThreadId, Name = "Renamed conversation", Preview = "Updated prompt" },
+        });
+        await ReadSelectedThreadHistoryForTestsAsync(vm, thread);
+
+        Assert.AreEqual("Renamed conversation", thread.Name,
+            "A nonblank thread/read name must update the saved name.");
+        Assert.AreEqual("Renamed conversation", vm.ThreadRows.Single().Preview);
+    }
+
+    private static Task ReadSelectedThreadHistoryForTestsAsync(ChatViewModel viewModel, ThreadSummary thread)
+        => (Task)typeof(ChatViewModel)
+            .GetMethod("ReadSelectedThreadHistoryAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(viewModel, [thread, null, false, null])!;
+
+    [TestMethod]
     public async Task ThreadSearch_SecondPagePartialHitsAreReplacedByThatPagesFinalResults()
     {
         var secondPageStarted = new TaskCompletionSource<ThreadSearchRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
