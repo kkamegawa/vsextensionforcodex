@@ -112,8 +112,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private const int MaximumPendingCompletedTurnIds = 16;
     // Earlier messages scanned for a choice prompt when the turn's last message holds none.
     private const int MaximumEarlierAgentMessages = 16;
-    // Turns this owner started in Plan mode; a completion consumes its entry.
-    private readonly HashSet<string> planModeTurnIds = new(StringComparer.Ordinal);
     private const string ImplementPlanOptionId = "implement";
     internal const string ImplementPlanPrompt = "Implement the plan.";
     // The turn's agent messages in arrival order, bounded so a long turn cannot grow memory unbounded.
@@ -2127,7 +2125,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         modelCommandServiceTier = null;
         planModeThreads.Clear();
         unassignedPlanModeEnabled = false;
-        planModeTurnIds.Clear();
+        ClearQuestionCaptureState();
         initialized = false;
         nextCursor = null;
         ResetThreadListScope();
@@ -10433,9 +10431,67 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
 
             OwnerSnapshot eventOwner = NotificationOwner(notification);
+            if (value.Kind == ConversationEventKind.TurnStarted)
+            {
+                ClearPartialChoicePromptTurnScopesForStartedTurn(eventOwner, value.ThreadId, value.TurnId);
+                TrackChoicePromptTurn(eventOwner, value.ThreadId, value.TurnId, isActive: true);
+            }
+            else if (value.Kind is ConversationEventKind.AgentMessageDelta or ConversationEventKind.ItemCompleted)
+            {
+                TrackChoicePromptTurn(eventOwner, value.ThreadId, value.TurnId, isActive: true);
+            }
+            ObservePlanQuestionState(value);
+            if (value.Kind is ConversationEventKind.AgentMessageDelta or ConversationEventKind.ItemCompleted
+                && IsAgentRawTurnConsumed(value))
+            {
+                DiscardChoicePromptAgentMessage(eventOwner, value.ThreadId, value.TurnId, value.ItemId);
+            }
+            else if (value.Kind == ConversationEventKind.AgentMessageDelta && !string.IsNullOrEmpty(value.Text))
+            {
+                CaptureChoicePromptAgentDelta(eventOwner, value);
+            }
+            else if (value.Kind == ConversationEventKind.ItemCompleted && value.IsAgentMessage)
+            {
+                AgentMessageDisplayDecision? decision = ResolveAgentMessageDisplayDecision(
+                    value.AgentMessageDisplayDecision,
+                    GetRestrictedAgentDisplayDecision(eventOwner, value.ThreadId, value.TurnId, value.ItemId));
+                if (IsFallbackOnly(value.Parts, value.Text)
+                    || decision is { Mode: not AgentMessageDisplayMode.Show })
+                {
+                    DiscardChoicePromptAgentMessage(
+                        eventOwner,
+                        value.ThreadId,
+                        value.TurnId,
+                        value.ItemId,
+                        hasDisplayText: !string.IsNullOrWhiteSpace(value.Text)
+                            || (!string.IsNullOrWhiteSpace(decision?.DisplayText)
+                                && !string.Equals(
+                                    decision.DisplayText,
+                                    DefaultHiddenAgentMessageDisplayText,
+                                    StringComparison.Ordinal)));
+                }
+                else
+                {
+                    CompleteChoicePromptAgentMessage(eventOwner, value);
+                }
+            }
+
             if (isTurnCompleted)
             {
                 RetireCompletedLocalTurn(eventOwner, value);
+                MarkAgentRawTurnConsumed(value);
+                if (TryResolveChoicePromptTurn(eventOwner, value, out ChoicePromptTurnKey completedChoicePromptTurn))
+                {
+                    TrackChoicePromptTurn(eventOwner, completedChoicePromptTurn.ThreadId, completedChoicePromptTurn.TurnId, isActive: false);
+                    activeChoicePromptTurns.Remove(completedChoicePromptTurn);
+                    partiallyCompletedTurns.Remove(completedChoicePromptTurn);
+                    RetireChoicePromptTurnScope(
+                        eventOwner,
+                        completedChoicePromptTurn.ThreadId,
+                        completedChoicePromptTurn.TurnId);
+                    TryDetectChoicePrompt(completedChoicePromptTurn);
+                }
+                TryOfferPlanImplementation(value, eventOwner);
             }
             else if (value.Kind == ConversationEventKind.TurnStarted)
             {
@@ -10594,10 +10650,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     AppendAgentRaw(GetAgentRawKey(value), value.Text);
                     break;
                 case ConversationEventKind.TurnCompleted:
-                    MarkAgentRawTurnConsumed(value);
                     DiscardPendingAgentRawText();
-                    TryDetectChoicePrompt(NotificationOwner(notification), value.ThreadId, value.TurnId);
-                    TryOfferPlanImplementation(value, NotificationOwner(notification));
                     itemRawText.Clear();
                     break;
             }
@@ -12533,6 +12586,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void RemoveSyntheticUserInputForAgentMessage(OwnerSnapshot owner, string? threadId, string? turnId, string? itemId)
     {
+        DiscardChoicePromptAgentMessage(owner, threadId, turnId, itemId);
         lock (interactionPresentationGate)
         {
             foreach (KeyValuePair<QuestionInteractionKey, InteractionCardViewModel> pair in questionInteractions
@@ -12565,6 +12619,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private void RemoveSyntheticUserInputsForOwner(OwnerSnapshot owner)
     {
+        ClearChoicePromptCapturesForOwner(owner);
         lock (interactionPresentationGate)
         {
             foreach (KeyValuePair<QuestionInteractionKey, InteractionCardViewModel> pair in questionInteractions
@@ -12879,89 +12934,48 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
     }
 
-    // On turn completion (codex is now waiting for the user), promote a detected choice prompt into the
-    // same selection card. The last agent message is checked first; codex often follows its question
-    // with status messages ("waiting for your answer"), so earlier messages of the turn are then checked
-    // from newest to oldest, accepting only questions that carry their own option lists.
-    private void TryDetectChoicePrompt(OwnerSnapshot owner, string? threadId, string? turnId)
-    {
-        if (lastAgentRawKey is null)
-        {
-            return;
-        }
-
-        string lastKey = lastAgentRawKey;
-        KeyValuePair<string, StringBuilder>[] earlierMessages = agentRawText.Entries
-            .Where(entry => !string.Equals(entry.Key, lastKey, StringComparison.Ordinal))
-            .Reverse()
-            .ToArray();
-        agentRawText.TryGetValue(lastKey, out StringBuilder? builder);
-        string raw = builder?.ToString() ?? string.Empty;
-        agentRawText.Clear();
-        pendingAgentRawKeys.Clear();
-        lastAgentRawKey = null;
-        UserInputRequest synthesized = new();
-        bool foundPrompt = ChoicePromptParser.TryParse(raw, out synthesized);
-        string? sourceItemId = foundPrompt ? lastKey : null;
-        if (!foundPrompt)
-        {
-            foreach (KeyValuePair<string, StringBuilder> entry in earlierMessages)
-            {
-                if (ChoicePromptParser.TryParseOptionQuestions(entry.Value.ToString(), out synthesized))
-                {
-                    sourceItemId = entry.Key;
-                    foundPrompt = true;
-                    break;
-                }
-            }
-        }
-
-        if (foundPrompt)
-        {
-            synthesized.ThreadId = threadId ?? string.Empty;
-            synthesized.TurnId = turnId ?? string.Empty;
-            synthesized.ItemId = sourceItemId;
-            UserInputViewModel? synthesizedInput = null;
-            synthesizedInput = new UserInputViewModel(
-                synthesized,
-                (requestId, answers, action) => ResolveSyntheticUserInputAsync(synthesized, requestId, answers, action, owner, synthesizedInput),
-                markdown,
-                threadId,
-                owner.ConnectionGeneration)
-            {
-                IsSynthetic = true,
-                SourceAgentMessageThreadId = threadId,
-                SourceAgentMessageTurnId = turnId,
-                SourceAgentMessageItemId = sourceItemId,
-            };
-            EnqueueUserInput(owner, synthesizedInput);
-        }
-    }
-
     // Codex parity: a completed Plan-mode turn that produced a proposed plan offers to implement
     // it. The offer is local (no server request) and expires with its conversation or turn.
     private void TryOfferPlanImplementation(ConversationEvent value, OwnerSnapshot owner)
     {
         // Eligibility comes from the mode the completed turn was started with: unchecking Plan
         // while the turn runs affects only later turns.
-        string? threadId = value.ThreadId;
-        if (threadId is null
-            || value.TurnId is null
-            || !planModeTurnIds.Remove(value.TurnId)
-            || !string.Equals(selectedThread?.Id, threadId, StringComparison.Ordinal)
-            || !Items.Any(item => item.IsProposedPlan
-                && item.IsPlanComplete
-                && string.Equals(item.ThreadId, threadId, StringComparison.Ordinal)
-                && string.Equals(item.TurnId, value.TurnId, StringComparison.Ordinal)))
+        string? turnId = !string.IsNullOrWhiteSpace(value.TurnId) ? value.TurnId : value.Plan?.TurnId;
+        string? threadId = !string.IsNullOrWhiteSpace(value.ThreadId) ? value.ThreadId : value.Plan?.ThreadId;
+        if (string.IsNullOrWhiteSpace(threadId) || string.IsNullOrWhiteSpace(turnId))
+        {
+            return;
+        }
+
+        var planTurnKey = new PlanTurnKey(threadId, turnId);
+        bool startedInPlan = planModeTurnIds.Remove(planTurnKey);
+        bool hadStructuredPlanTurn = structuredPlanTurns.Remove(planTurnKey);
+        bool hadItemlessStructuredPlanTurn = itemlessStructuredPlanTurns.Remove(planTurnKey);
+        bool reportedCompletedProposedPlan = completedProposedPlanTurns.Remove(planTurnKey);
+        bool explicitlyCompletedProposedPlan = explicitlyCompletedProposedPlanTurns.Remove(planTurnKey);
+        bool hasCompletedProposedPlan = explicitlyCompletedProposedPlan
+            || (!hadItemlessStructuredPlanTurn
+                && (reportedCompletedProposedPlan
+                    || (!hadStructuredPlanTurn && Items.Any(item => item.IsProposedPlan
+                        && item.IsPlanComplete
+                        && string.Equals(item.ThreadId, threadId, StringComparison.Ordinal)
+                        && string.Equals(item.TurnId, turnId, StringComparison.Ordinal)))));
+        if (!string.IsNullOrWhiteSpace(value.ItemId))
+        {
+            var planItemKey = new PlanItemKey(threadId, turnId, value.ItemId);
+            structuredPlanItems.Remove(planItemKey);
+            proposedPlanItems.Remove(planItemKey);
+        }
+        if (!startedInPlan || !hasCompletedProposedPlan)
         {
             return;
         }
 
         var request = new UserInputRequest
         {
-            RequestId = ImplementPlanRequestPrefix + value.TurnId,
+            RequestId = ImplementPlanRequestPrefix + turnId,
             ThreadId = threadId,
-            TurnId = value.TurnId,
+            TurnId = turnId,
             IsBlocking = true,
             Questions =
             [
@@ -13056,9 +13070,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private void RecordStartedTurnMode(StartTurnRequest request, string turnId)
     {
         if (string.Equals(request.CollaborationMode?.Mode, "plan", StringComparison.Ordinal)
-            && !string.IsNullOrEmpty(turnId))
+            && !string.IsNullOrWhiteSpace(request.ThreadId)
+            && !string.IsNullOrWhiteSpace(turnId))
         {
-            planModeTurnIds.Add(turnId);
+            planModeTurnIds.Add(new PlanTurnKey(request.ThreadId, turnId));
         }
     }
 
