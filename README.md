@@ -85,15 +85,15 @@ Both roots are required: local paths for the working directory and attachments a
 
 ## Codex CLI 0.180.0 support
 
-Codex CLI 0.180.0 is the app-server contract and CI schema target. The user-facing recommendation remains 0.177.3 until the required live checks pass. The extension's CLI 0.180 integration covers these behaviors:
+Codex CLI 0.180.0 is the app-server contract and CI schema target. We recommend 0.177.3 until all required automated and live checks pass.
 
-- Eligible automatic reviewer defaults and explicit reviewer choices.
-- Progress updates attached to the matching long-running MCP task.
-- Remote file citations that open only after a trusted local path is resolved.
-- Gateway-backed account and workspace announcements with scoped dismissal.
-- Clearly labeled delegated and scheduled prompt messages.
-- Safe preview of supported generated images.
-- Reasoning summaries and Windows sandbox diagnostics that respect effective-configuration origin exclusions.
+- Choose who reviews approvals, or let the server select the default for an eligible Custom session.
+- Follow a long-running MCP task on its tool card.
+- Open file citations from a remote reply when they map to a trusted local file.
+- Dismiss a gateway announcement across clients that share a Codex home and scope.
+- Identify delegated prompts and scheduled runs in conversation history.
+- Preview generated images and open saved files inside the trusted workspace.
+- Read the effective settings for reasoning summaries and Windows sandbox diagnostics without requesting their origin metadata on supported servers.
 
 See the detailed [Codex CLI setup and usage guide](doc/codex-cli-setup.md#cli-0180-support) for behavior, limitations and the acceptance checklist.
 
