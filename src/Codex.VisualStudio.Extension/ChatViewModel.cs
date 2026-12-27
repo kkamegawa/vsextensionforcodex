@@ -4503,7 +4503,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 GetRestrictedAgentDisplayDecision(owner, threadId, historyItem.TurnId, historyItem.Id))
             : null;
         string displayText = historyItem.IsActiveMcpToolCall
-            ? "MCP tool call started."
+            ? LocalizedStrings.Get("McpTool.Started")
             : missingReasoningSummary
             ? MissingReasoningSummaryText
             : GetHistoryDisplayText(historyItem, agentMessageDisplayDecision);

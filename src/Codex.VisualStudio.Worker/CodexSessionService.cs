@@ -2458,7 +2458,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                     historyItem.McpToolCallProgressText = progressText;
                     if (historyItem.IsActiveMcpToolCall)
                     {
-                        historyItem.Text = "MCP tool call started.";
+                        historyItem.Text = LocalizedStrings.Get("McpTool.Started");
                     }
                 }
                 else if (toolStatus is "completed" or "failed")
@@ -5965,7 +5965,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             if (startedType == "mcpToolCall")
             {
                 output.McpToolCallProgressText = initialMcpToolCallProgress;
-                output.Text = "MCP tool call started.";
+                output.Text = LocalizedStrings.Get("McpTool.Started");
             }
             else
             {

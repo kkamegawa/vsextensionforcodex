@@ -1627,7 +1627,7 @@
                              Text="{Binding McpToolCallProgressText, Mode=OneWay}"
                              TextWrapping="Wrap"
                              Visibility="{Binding HasMcpToolCallProgress, Converter={StaticResource BoolToVis}}"
-                             AutomationProperties.Name="MCP tool progress"
+                             AutomationProperties.Name="{Binding McpToolCallProgressAutomationName, Mode=OneWay}"
                              AutomationProperties.LiveSetting="Polite" />
 
                   <!-- Plan step list — shown only for PlanUpdated items. -->

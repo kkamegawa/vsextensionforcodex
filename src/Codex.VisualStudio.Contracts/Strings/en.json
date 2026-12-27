@@ -79,5 +79,8 @@
   "WorkspaceAnnouncement.Count": "{0} of {1}",
   "WorkspaceAnnouncement.Dismiss": "Dismiss",
   "WorkspaceAnnouncement.Next": "Next",
-  "WorkspaceAnnouncement.Stale": "Previously received announcement"
+  "WorkspaceAnnouncement.Stale": "Previously received announcement",
+  "McpTool.Role": "MCP tool",
+  "McpTool.Started": "MCP tool call started.",
+  "McpTool.ProgressLabel": "MCP tool progress"
 }
