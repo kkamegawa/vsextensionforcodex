@@ -884,8 +884,8 @@ public sealed partial class CodexSessionServiceTests
             .Where(value => value.Kind == ConversationEventKind.ItemCompleted)
             .ToArray();
         Assert.AreEqual(7, items.Length);
-        ConversationEvent started = events.Single(value => value.Kind == ConversationEventKind.ItemStarted
-            && string.Equals(value.ItemId, "agent-1", StringComparison.Ordinal));
+        ConversationEvent started = events.Single(value => value.Kind == ConversationEventKind.ItemStarted);
+        Assert.AreEqual("started-agent", started.ItemId);
         Assert.IsTrue(started.IsAgentMessage);
         Assert.IsNull(started.PayloadJson);
         Assert.IsFalse(started.Text!.Contains("private started body", StringComparison.Ordinal));
