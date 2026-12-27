@@ -27,6 +27,7 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
     private long publishedRevision;
     private bool processing;
     private bool suspended = true;
+    private bool hasSuccessfulReadForOwner;
     private bool disposed;
     private int failures;
     private DateTimeOffset? firstFailure;
@@ -196,16 +197,22 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
                 return;
             }
 
+            bool ownerChanged = !string.Equals(ownerIdentity, identity, StringComparison.Ordinal);
             ownerIdentity = identity;
-            scopeId = Guid.NewGuid().ToString("N");
             suspended = suspend;
             epoch++;
             requested++;
             sharedRead = null;
             latestRead = null;
             processing = false;
-            entries = [];
-            ResetFailureLocked();
+            if (ownerChanged)
+            {
+                scopeId = Guid.NewGuid().ToString("N");
+                entries = [];
+                hasSuccessfulReadForOwner = false;
+                ResetFailureLocked();
+            }
+
             snapshot = SnapshotLocked();
         }
 
@@ -214,6 +221,30 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
         {
             Refresh();
         }
+    }
+
+    public void Suspend()
+    {
+        ManagedWorkspaceAnnouncements? snapshot = null;
+        lock (gate)
+        {
+            if (disposed || suspended)
+            {
+                return;
+            }
+
+            // Keep the last successful owner snapshot and its dismissal identity while account
+            // verification is pending. A confirmed owner change will clear it in SetOwner.
+            suspended = true;
+            epoch++;
+            requested++;
+            sharedRead = null;
+            latestRead = null;
+            processing = false;
+            snapshot = SnapshotLocked();
+        }
+
+        Publish(snapshot);
     }
 
     public ManagedWorkspaceAnnouncements GetSnapshot()
@@ -305,6 +336,7 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
                                     ? old.ActionId : Guid.NewGuid().ToString("N");
                             return new Entry(item.Id, item.Title, item.Message, contentHash, action);
                         }).ToList();
+                        hasSuccessfulReadForOwner = true;
                         ResetFailureLocked();
                     }
                     else
@@ -387,8 +419,10 @@ internal sealed class ManagedWorkspaceAnnouncementStore(
     {
         Revision = ++revision,
         ScopeId = scopeId,
-        IsStale = firstFailure is not null && entries.Count > 0,
-        Items = entries.Select(item => new ManagedWorkspaceAnnouncement
+        // Preserve the failure marker after expiry. An empty snapshot after failed reads is not
+        // proof that the administrator removed every announcement.
+        IsStale = suspended || !hasSuccessfulReadForOwner || firstFailure is not null,
+        Items = (suspended ? Enumerable.Empty<Entry>() : entries).Select(item => new ManagedWorkspaceAnnouncement
         {
             ActionId = item.ActionId,
             SessionDismissalKey = Hash(scopeId, item.Id),

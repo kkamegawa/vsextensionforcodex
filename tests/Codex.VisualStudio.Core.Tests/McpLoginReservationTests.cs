@@ -124,6 +124,146 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task CanceledTurnStartAfterCompletionDoesNotRestoreUnconfirmedState()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, token) =>
+            {
+                if (method == "turn/start")
+                {
+                    started.TrySetResult();
+                    return response.Task.WaitAsync(token);
+                }
+
+                return Task.FromResult(method == "mcpServer/oauth/login"
+                    ? JsonSerializer.SerializeToElement(new { loginId = "login-a", authorizationUrl = "https://login.example.test/a" })
+                    : McpLoginFixtureResponse(method));
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        using var cancellation = new CancellationTokenSource();
+        Task<string> turn = service.StartTurnAsync(
+            new StartTurnRequest { ThreadId = "thread-1", Text = "hello" }, cancellation.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await connection.EmitNotificationAsync("turn/completed", new { threadId = "thread-1", turn = new { id = "turn-1" } });
+        cancellation.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await turn);
+
+        McpOAuthLoginStatus login = await service.StartMcpOAuthLoginAsync(new StartMcpOAuthLoginRequest
+        {
+            ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        }, CancellationToken.None);
+
+        Assert.AreEqual(InteractionAuthState.LoginPending, login.State);
+        Assert.AreEqual(1, connection.Requests.Count(item => item.Method == "mcpServer/oauth/login"));
+    }
+
+    [TestMethod]
+    public async Task CanceledTurnStartIgnoresCompletionForPreviouslyKnownTurn()
+    {
+        int startCount = 0;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var response = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, token) =>
+            {
+                if (method == "turn/start")
+                {
+                    if (Interlocked.Increment(ref startCount) == 1)
+                    {
+                        return Task.FromResult(JsonSerializer.SerializeToElement(new { turn = new { id = "old-turn" } }));
+                    }
+
+                    started.TrySetResult();
+                    return response.Task.WaitAsync(token);
+                }
+
+                return Task.FromResult(method == "mcpServer/oauth/login"
+                    ? JsonSerializer.SerializeToElement(new { loginId = "login-a", authorizationUrl = "https://login.example.test/a" })
+                    : McpLoginFixtureResponse(method));
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        await service.StartTurnAsync(new StartTurnRequest { ThreadId = "thread-1", Text = "previous" }, CancellationToken.None);
+        await connection.EmitNotificationAsync("turn/started", new { threadId = "thread-1", turn = new { id = "old-turn" } });
+        using var cancellation = new CancellationTokenSource();
+        Task<string> turn = service.StartTurnAsync(
+            new StartTurnRequest { ThreadId = "thread-1", Text = "hello" }, cancellation.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await connection.EmitNotificationAsync("turn/completed", new { threadId = "thread-1", turn = new { id = "old-turn" } });
+        cancellation.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await turn);
+
+        var request = new StartMcpOAuthLoginRequest
+        {
+            ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        };
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.StartMcpOAuthLoginAsync(request, CancellationToken.None));
+        await connection.EmitNotificationAsync("turn/completed", new { threadId = "thread-1", turn = new { id = "new-turn" } });
+        McpOAuthLoginStatus login = await service.StartMcpOAuthLoginAsync(request, CancellationToken.None);
+
+        Assert.AreEqual(InteractionAuthState.LoginPending, login.State);
+    }
+
+    [TestMethod]
+    public async Task CanceledTurnStartDoesNotTreatPriorUnconfirmedCompletionAsCurrent()
+    {
+        int startCount = 0;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondResponse = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            AsyncHandler = (method, _, token) =>
+            {
+                if (method == "turn/start")
+                {
+                    if (Interlocked.Increment(ref startCount) == 1)
+                    {
+                        return Task.FromException<JsonElement>(new TaskCanceledException("first start timed out"));
+                    }
+
+                    started.TrySetResult();
+                    return secondResponse.Task.WaitAsync(token);
+                }
+
+                return Task.FromResult(method == "mcpServer/oauth/login"
+                    ? JsonSerializer.SerializeToElement(new { loginId = "login-a", authorizationUrl = "https://login.example.test/a" })
+                    : McpLoginFixtureResponse(method));
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        await Assert.ThrowsExactlyAsync<TurnStartOutcomeUnknownException>(() => service.StartTurnAsync(
+            new StartTurnRequest { ThreadId = "thread-1", Text = "first" }, CancellationToken.None));
+
+        using var cancellation = new CancellationTokenSource();
+        Task<string> secondTurn = service.StartTurnAsync(
+            new StartTurnRequest { ThreadId = "thread-1", Text = "second" }, cancellation.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await connection.EmitNotificationAsync("turn/completed", new { threadId = "thread-1", turn = new { id = "first-turn" } });
+        cancellation.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(async () => await secondTurn);
+
+        var request = new StartMcpOAuthLoginRequest
+        {
+            ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        };
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => service.StartMcpOAuthLoginAsync(request, CancellationToken.None));
+        await connection.EmitNotificationAsync("turn/completed", new { threadId = "thread-1", turn = new { id = "second-turn" } });
+        McpOAuthLoginStatus login = await service.StartMcpOAuthLoginAsync(request, CancellationToken.None);
+
+        Assert.AreEqual(InteractionAuthState.LoginPending, login.State);
+    }
+
+    [TestMethod]
     public async Task InteractionAuthSnapshotsHaveIncreasingRevisions()
     {
         await using var service = CreateService();
@@ -219,6 +359,40 @@ public sealed partial class CodexSessionServiceTests
         }, CancellationToken.None);
         Assert.AreEqual(InteractionAuthState.LoginPending, result.State);
         Assert.IsNotNull(result.OpenAuthorizationActionId);
+    }
+
+    [TestMethod]
+    public async Task McpLoginEarlyCompletionReturnsFinalStatusWhenPublicationFails()
+    {
+        var connection = new RecordingConnection();
+        connection.AsyncHandler = async (method, _, _) =>
+            {
+                if (method == "mcpServer/oauth/login")
+                {
+                    await connection.EmitNotificationAsync("mcpServer/oauthLogin/completed", new
+                    {
+                        name = "docs", threadId = "thread-1", environmentId = "env-a", loginId = "login-a", success = false,
+                    });
+                    return JsonSerializer.SerializeToElement(new
+                    {
+                        loginId = "login-a", authorizationUrl = "https://login.example.test/a",
+                    });
+                }
+
+                return McpLoginFixtureResponse(method);
+            };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        service.InteractionAuthStatusChanged += (status, _) => status.McpServers.Any(server => server.State == InteractionAuthState.Failed)
+            ? throw new InvalidOperationException("notification failed")
+            : Task.CompletedTask;
+
+        McpOAuthLoginStatus result = await service.StartMcpOAuthLoginAsync(new StartMcpOAuthLoginRequest
+        {
+            ServerName = "docs", ThreadId = "thread-1", HasRegistrationIdentity = true, EnvironmentId = "env-a",
+        }, CancellationToken.None);
+
+        Assert.AreEqual(InteractionAuthState.Failed, result.State);
     }
 
     [TestMethod]

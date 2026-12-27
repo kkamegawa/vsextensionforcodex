@@ -17,19 +17,22 @@ public sealed partial class ChatViewModel
 
     private void ClearInteractionAuthConnectionState()
     {
-        interactionAuthStatus = null;
-        lastGatewayAuthSnapshotRevision = 0;
-        lastMcpAuthSnapshotRevision = 0;
-        InteractionAuthStatus = null;
-        IsInteractionAuthStatusExpanded = false;
-        OnPropertyChanged(nameof(InteractionAuthStatus));
-        OnPropertyChanged(nameof(HasInteractionAuthStatus));
-        OnPropertyChanged(nameof(ShowGatewayOAuthLogin));
-        OnPropertyChanged(nameof(ShowGatewayOAuthCancel));
-        ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
-        LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
-        CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
-        OpenGatewayAuthorizationCommand.RaiseCanExecuteChanged();
+        lock (interactionAuthSnapshotGate)
+        {
+            interactionAuthStatus = null;
+            lastGatewayAuthSnapshotRevision = 0;
+            lastMcpAuthSnapshotRevision = 0;
+            InteractionAuthStatus = null;
+            IsInteractionAuthStatusExpanded = false;
+            OnPropertyChanged(nameof(InteractionAuthStatus));
+            OnPropertyChanged(nameof(HasInteractionAuthStatus));
+            OnPropertyChanged(nameof(ShowGatewayOAuthLogin));
+            OnPropertyChanged(nameof(ShowGatewayOAuthCancel));
+            ReadGatewayOAuthCommand.RaiseCanExecuteChanged();
+            LoginGatewayOAuthCommand.RaiseCanExecuteChanged();
+            CancelGatewayOAuthCommand.RaiseCanExecuteChanged();
+            OpenGatewayAuthorizationCommand.RaiseCanExecuteChanged();
+        }
     }
 
     private void InvalidateMcpCompletion()

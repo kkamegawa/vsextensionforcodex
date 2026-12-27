@@ -51,6 +51,54 @@ public sealed class PermissionRecoveryStateTests
     }
 
     [TestMethod]
+    public void SelectingModeClearsPreviouslyAcceptedReportedPermissions()
+    {
+        var recovery = new PermissionRecoveryState();
+        EffectiveApprovalState permissions = Permissions("thread-1", "root-a");
+        recovery.Hold("thread-1");
+
+        Assert.IsTrue(recovery.UseReported("thread-1", permissions));
+        Assert.IsTrue(recovery.UsesReported("thread-1", permissions));
+
+        recovery.SelectMode("thread-1");
+
+        Assert.IsFalse(recovery.UsesReported("thread-1", permissions));
+        Assert.IsTrue(recovery.CanSend("thread-1", permissions));
+    }
+
+    [TestMethod]
+    public async Task ConcurrentRecoveryTransitionsRemainSafe()
+    {
+        var recovery = new PermissionRecoveryState();
+        EffectiveApprovalState permissions = Permissions("thread-1", "root-a");
+        StartTurnRequest request = new() { ThreadId = "thread-1", ApprovalPolicy = "on-request" };
+        Task[] transitions = Enumerable.Range(0, 12).Select(worker => Task.Run(() =>
+        {
+            for (int index = 0; index < 250; index++)
+            {
+                var operation = Guid.NewGuid();
+                recovery.Begin(operation, "thread-1", request, permissions);
+                _ = recovery.IsHeld("thread-1");
+                if ((index & 1) == 0)
+                {
+                    recovery.Disconnected();
+                }
+
+                recovery.End(operation, outcomeUnknown: true);
+                _ = recovery.CanSend("thread-1", permissions);
+                _ = recovery.UseReported("thread-1", permissions);
+                _ = recovery.Reconcile("thread-1", permissions);
+                if ((index & 3) == 0)
+                {
+                    _ = recovery.DiscardHolds();
+                }
+            }
+        })).ToArray();
+
+        await Task.WhenAll(transitions);
+    }
+
+    [TestMethod]
     public void AutomaticallyReconciledPermissionsAreCheckedAgainBeforeSending()
     {
         var recovery = new PermissionRecoveryState();
