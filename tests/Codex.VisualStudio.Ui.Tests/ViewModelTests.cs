@@ -5009,7 +5009,7 @@ public sealed partial class ViewModelTests
         await RaiseAgentMessageAsync(vm, "agent-questions", "「黒」はどちらのイメージですか？（補足）\n\n- ダークテーマ\n- アクセント色\n\nテーマ切替UIはどこに置きますか？\n\n- 全ページ共通\n- ホーム画面だけ");
         await RaiseAgentMessageAsync(vm, "agent-status", "選択UIの場所と黒テーマの意味について回答を待っています。");
         await RaiseAgentMessageAsync(vm, "agent-final", "仕様を決めるため、次の2点を確認中です。\n\n- 黒の意味\n- 切替UIの場所\n\n回答をもとに実装計画をまとめます。");
-        await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted });
+        await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted, TurnId = "test-turn" });
 
         UserInputViewModel card = vm.ActiveUserInput ?? throw new AssertFailedException("The earlier question message should produce a card.");
         Assert.IsTrue(card.IsSynthetic);
@@ -5025,7 +5025,7 @@ public sealed partial class ViewModelTests
         await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnStarted });
         await RaiseAgentMessageAsync(vm, "agent-early", "Which database?\n- PostgreSQL\n- SQLite");
         await RaiseAgentMessageAsync(vm, "agent-last", "Which deployment target?\n1. Azure\n2. On-premises\n3. Both");
-        await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted });
+        await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted, TurnId = "test-turn" });
 
         Assert.IsNotNull(vm.ActiveUserInput);
         Assert.AreEqual(1, vm.ActiveUserInput!.Questions.Count);
@@ -5040,7 +5040,7 @@ public sealed partial class ViewModelTests
         await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnStarted });
         await RaiseAgentMessageAsync(vm, "agent-early", "MIT ライセンスで進めてよいですか？");
         await RaiseAgentMessageAsync(vm, "agent-last", "MIT ライセンスで作成しました。");
-        await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted });
+        await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted, TurnId = "test-turn" });
 
         Assert.IsFalse(vm.HasActiveUserInput, "A settled confirmation question in an earlier message must not produce a card.");
     }
@@ -5086,7 +5086,7 @@ public sealed partial class ViewModelTests
         }
 
         await RaiseAgentMessageAsync(vm, "agent-final", "I will continue after your answer.");
-        await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted });
+        await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted, TurnId = "test-turn" });
 
         Assert.IsNotNull(vm.ActiveUserInput, "The question is the sixteenth message before the last one.");
         Assert.AreEqual("Which database?", vm.ActiveUserInput!.Questions[0].Question);
@@ -5119,7 +5119,7 @@ public sealed partial class ViewModelTests
             AgentMessageDisplayDecision = new AgentMessageDisplayDecision { Mode = AgentMessageDisplayMode.Show },
             Text = question,
         });
-        await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted });
+        await RaiseConversationEventAsync(vm, new ConversationEvent { Kind = ConversationEventKind.TurnCompleted, TurnId = "test-turn" });
 
         Assert.IsTrue(vm.HasActiveUserInput);
         Assert.IsNotNull(vm.ActiveUserInput);
