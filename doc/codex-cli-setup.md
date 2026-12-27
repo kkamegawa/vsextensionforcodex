@@ -2,11 +2,12 @@
 
 [日本語](codex-cli-setup_ja.md) · [README](../README.md)
 
-This guide covers the extension's current implementation with a formal minimum of 0.171.0. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible. Versions below 0.170.0 and prereleases below stable 0.171.0 (including 0.171.0 prereleases) are rejected. Compatibility evaluation targets the 0.171.0 minimum and the 0.179.0 CI maximum; intermediate versions are not evaluated. The recommended CLI remains 0.177.3 until the required live approval, permission and connection checks are complete. The internal app-server contract/schema target is 0.179.0. Start with local mode. The Connection target flyout selects where App Server runs; it does not install Codex or choose a CLI executable. When it says Connected to: Local and No remote profiles, a remote profile is unnecessary for normal use.
+This guide covers the extension's current implementation with a formal minimum of 0.171.0. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible. Versions below 0.170.0 and prereleases below stable 0.171.0 (including 0.171.0 prereleases) are rejected. Compatibility evaluation targets the 0.171.0 minimum and the 0.180.0 CI maximum; intermediate versions are not evaluated. The recommended CLI remains 0.177.3 until the required live approval, permission and connection checks are complete. The internal app-server contract/schema target is 0.180.0. Start with local mode. The Connection target flyout selects where App Server runs; it does not install Codex or choose a CLI executable. When it says Connected to: Local and No remote profiles, a remote profile is unnecessary for normal use.
 
 ## Contents
 
 - [GPT-6.3 Astra](#gpt-63-astra)
+- [Codex CLI 0.180.0 support](#cli-0180-support)
 - [1. Choose the connection mode](#1-choose-the-connection-mode)
 - [2. Install the complete Windows CLI package](#2-install-the-complete-windows-cli-package)
 - [3. Authenticate the same CLI](#3-authenticate-the-same-cli)
@@ -24,7 +25,7 @@ When you sign in with ChatGPT, GPT-6.3 Astra requires Codex CLI **0.177.1 or lat
 
 For Astra on Windows x64, use the [complete 0.177.3 package](https://github.com/openai/codex/releases/tag/rust-v0.177.3). In local mode, set `CODEX_PATH` to the new package's `bin\codex.exe` and restart Visual Studio. In remote mode, have the server operator update the CLI on the App Server host, then reconnect. Select **GPT-6.3 Astra** in a new conversation once it appears in the model list.
 
-A previous Astra-specific smoke check on Windows x64 used 0.177.1 and 0.177.3. Each version returned Astra in the extension Worker's model list, and its App Server completed a short text turn using Astra with ChatGPT sign-in. That check covered the local Worker and App Server; Visual Studio rendering, Windows Arm64 and remote sessions were outside its scope. Compatibility evaluation targets 0.171.0 and 0.179.0; intermediate versions are not evaluated. The internal app-server contract/schema target is 0.179.0.
+A previous Astra-specific smoke check on Windows x64 used 0.177.1 and 0.177.3. Each version returned Astra in the extension Worker's model list, and its App Server completed a short text turn using Astra with ChatGPT sign-in. That check covered the local Worker and App Server; Visual Studio rendering, Windows Arm64 and remote sessions were outside its scope. Compatibility evaluation targets 0.171.0 and 0.180.0; intermediate versions are not evaluated. The internal app-server contract/schema target is 0.180.0.
 
 ## 1. Choose the connection mode
 
@@ -197,6 +198,45 @@ Use **Next** to cycle through managed workspace announcements and **Dismiss** to
 
 For release verification, follow the [manual acceptance checklist](manual-acceptance-0-8-0.md).
 
+<a id="cli-0180-support"></a>
+### Codex CLI 0.180.0 support
+
+The contract target is 0.180.0, while the user-facing recommendation remains 0.177.3 until all required checks pass. CI evaluates the minimum 0.171.0 and the 0.180.0 endpoint; intermediate versions are not systematically evaluated. The notes below describe extension behavior for the 0.180.0 target and retain the established 0.179 behavior. A CLI version by itself is not evidence that a particular local or remote scenario passed.
+
+| Feature | What to expect |
+|---|---|
+| Approval reviewer | Chat remains read-only and uses user review. In Agent mode, Ask sends the user reviewer and Auto sends automatic review. Custom leaves the reviewer override unset; on an eligible `workspace-write` session, the server may choose automatic review as the default. Full access still requires confirmation. The permission picker shows your requested mode; the effective-permissions view shows only a reviewer confirmed for the current thread, or **Unconfirmed** while a change is pending. A server default is not saved as your choice. |
+| Long-running MCP calls | Progress text appears on the matching MCP tool card while the CLI polls the task. It does not create a second notice or request input. The card's progress clears when the call or turn ends, or when its connection owner changes. |
+| File citations | A citation can describe a remote executor even when the App Server connection is local. Links stay inactive while a message streams. After completion, a link is enabled only when its path resolves unambiguously inside the current trusted workspace mapping, and it is checked again when clicked; missing or ambiguous mapping leaves it as text. The stable API exposes no authoritative executor ID, so a successful mapping does not prove that the local target is the original remote file. Older history without executor metadata uses the existing source-thread resolver. |
+| Gateway announcements | Gateway announcements appear separately from existing configuration-requirement notices. **Dismiss** records the displayed publication for its gateway scope in the server's Codex home; another client sharing that home and scope can observe the dismissal on refresh. A new publication can appear again. Announcement links remain inert text. |
+| Delegated and scheduled prompts | History and previews identify delegated prompts and supported cron or heartbeat runs. For a recognized scheduled run whose body is malformed, uses an unfamiliar wrapper or is non-text, only the localized source label is shown in the transcript; the body is omitted from the transcript, turn summaries, thread previews and search indexing/results. The extension displays history and does not add scheduling controls. |
+| Generated images | The CLI setting `tools.image_generation.storage` controls where images are saved. Its default is `codex_home`; `workspace` writes under `generated_images` in the executor's working directory, which may differ from the thread directory. File actions are limited to an allowed trusted workspace mapping. If no usable saved file is available, a valid inline PNG/JPEG can be previewed only when it is at most 10 MiB after Base64 decoding, 4,096 pixels per side and 16,000,000 pixels total; a `fileId` alone does not enable file actions. |
+| Effective configuration reads | There is no new user setting. For reasoning summaries and Windows sandbox diagnostics, the extension requests effective values while excluding overridden origins; layered preset reads keep their existing behavior. An unsupported-parameter response permits one safe read retry for that connection. |
+
+To request workspace image storage, add the setting to the appropriate Codex configuration layer:
+
+~~~toml
+[tools.image_generation]
+storage = "workspace"
+~~~
+
+For remote execution, confirm that the server's reported destination maps inside the trusted local workspace before using file actions. Do not assume the thread directory is the executor's working directory.
+
+### 0.180.0 acceptance checklist
+
+For a specific build, use the [manual acceptance checklist](manual-acceptance-0-8-0.md) and evaluate these criteria:
+
+- Verify the official package and executable hashes, generate stable and experimental schemas at 0.171.0 and 0.180.0, and complete a warning-free Release build plus Core and UI suites.
+- Confirm version boundaries and existing 0.179.0 behavior, including the session-approval retry warning for peers below 0.179.0.
+- Check reviewer state on a fresh Custom thread and after an overridden thread changes mode; verify it becomes unconfirmed until matching thread evidence arrives.
+- Exercise concurrent long MCP calls, early progress, duplicate and late updates, completion and reconnect/owner changes; confirm only the matching card changes.
+- Check completed and historical file citations for local and mapped remote executors, missing metadata, ambiguous paths and workspace-boundary rejection.
+- Test gateway announcements with a shared Codex home and with separate homes, including successful dismissal, failed dismissal and refresh.
+- Check delegated, cron and heartbeat history in transcript, preview, summary and search, including malformed and non-text samples.
+- Check generated images at allowed and denied destinations, including inline-only preview and invalid or oversized image data.
+- Compare effective configuration values and preset order with and without excluded origins; verify the normal path adds no request and the explicit fallback performs one safe read.
+- Check local and mapped remote use in Visual Studio 2026 with Light, Dark and narrow layouts, and confirm that controls and information remain clear.
+
 ### Windows sandbox
 
 The **Windows sandbox** panel selects the local app-server backend: **Follow Codex configuration**, **Prefer MXC**, **Require MXC**, or **Do not use MXC**. The choice applies the next time the local app-server starts. **Check sandbox status** reports windows.allow_mxc when available and shows managed requirements; missing values are unknown, and the App Server does not expose whether MXC is required. **Start setup** runs the legacy elevated/unelevated setup; MXC needs no setup. **Do not use MXC** requires CLI 0.170.0 or later and passes windows.allow_mxc=false to local startup. These are local-only operations; they do not configure a remote host. See the [README FAQ](../README.md#faq) for what each backend setting does.
@@ -361,7 +401,7 @@ The local CLI child forwards a fixed environment allowlist including `PATH`, `PA
 - [README](../README.md): official release links, current requirements and abbreviated setup.
 - [Slash commands](slash-commands.md): command syntax and permission semantics.
 - [Remote connection design](secure-remote-connection-design.md), [path/owner isolation](path-state-isolation-design.md) and [connection/history recovery](connection-history-recovery-design.md): implementation boundaries.
-- Pinned contract (app-server-contract.json): formal minimum 0.171.0, stable 0.170.0 compatibility release, targetVersion 0.179.0, and CI maximum 0.179.0. Runtime compatibility evaluation uses only the minimum and maximum endpoints; intermediate CLI versions are not evaluated.
+- Pinned contract (app-server-contract.json): formal minimum 0.171.0, stable 0.170.0 compatibility release, targetVersion 0.180.0, and CI maximum 0.180.0. Runtime compatibility evaluation uses only the minimum and maximum endpoints; intermediate CLI versions are not evaluated.
 - Official OpenAI documentation topics: **Codex CLI**, **Authentication**, **Config basics**, **Codex App Server**. Deployment-specific endpoints in this guide are placeholders; replace them with operator-provided values. Scripts prompt for actual values.
 
-This guide was checked against source, CLI 0.159.1 `app-server --help` and official guidance. The 2026-10-12 same-PC loopback test initially found a product bug: credential loading changed the owner partition without advancing its generation, leaving the UI at **Connecting / Checking account**. The repaired source advances that owner generation and publishes the finalized Connecting before initialization events. Retesting the SDK-deployed extension 0.2.1.0 with the complete 0.159.1 Windows package and an existing ChatGPT login passed UI health checks, Local-to-Remote connection (**Ready / Signed in**), a real model response, a read of the test workspace marker, and manual reconnect after correcting a rejected bearer token. The externally managed server stayed running throughout. A separate fresh IDE launch with the remote profile already selected rendered **Ready / Signed in**, CLI 0.159.1 and **Connected to: Loopback test**, with the Worker connected to the external listener and no local CLI child. This test did not cover a different computer, TLS, cross-OS mapping, attachments, server-side token rotation, or a fresh provider login. For the 0.162.1 contract, `codex app-server --help` was confirmed identical to 0.159.1, and the official 0.162.1 Windows x64 executable completed `initialize`. The loopback, TLS and remote scenarios above were not repeated with 0.162.1. These connection tests are historical and do not establish the current CLI support policy. The formal minimum is 0.171.0. Stable 0.170.x remains accepted unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. Compatibility evaluation targets 0.171.0 and 0.179.0; intermediate versions are not evaluated. The user-facing recommended version remains 0.177.3 pending the required live approval, permission and connection checks. The internal app-server contract/schema target is 0.179.0.
+This guide was checked against source, CLI 0.159.1 `app-server --help` and official guidance. The 2026-10-12 same-PC loopback test initially found a product bug: credential loading changed the owner partition without advancing its generation, leaving the UI at **Connecting / Checking account**. The repaired source advances that owner generation and publishes the finalized Connecting before initialization events. Retesting the SDK-deployed extension 0.2.1.0 with the complete 0.159.1 Windows package and an existing ChatGPT login passed UI health checks, Local-to-Remote connection (**Ready / Signed in**), a real model response, a read of the test workspace marker, and manual reconnect after correcting a rejected bearer token. The externally managed server stayed running throughout. A separate fresh IDE launch with the remote profile already selected rendered **Ready / Signed in**, CLI 0.159.1 and **Connected to: Loopback test**, with the Worker connected to the external listener and no local CLI child. This test did not cover a different computer, TLS, cross-OS mapping, attachments, server-side token rotation, or a fresh provider login. For the 0.162.1 contract, `codex app-server --help` was confirmed identical to 0.159.1, and the official 0.162.1 Windows x64 executable completed `initialize`. The loopback, TLS and remote scenarios above were not repeated with 0.162.1. These connection tests are historical and do not establish the current CLI support policy. The formal minimum is 0.171.0. Stable 0.170.x remains accepted unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. Compatibility evaluation targets 0.171.0 and 0.180.0; intermediate versions are not evaluated. The user-facing recommended version remains 0.177.3 pending the required live approval, permission and connection checks. The internal app-server contract/schema target is 0.180.0.

@@ -21,7 +21,7 @@ The recommended CLI is still **0.177.3**. The minimum remains **0.171.0**.
 
 - Windows (x64 or Arm64)
 - Visual Studio 2026 18.12 or later (Community, Professional, or Enterprise)
-- The official Windows Codex CLI 0.177.3 package (x64 or Arm64) from the [rust-v0.177.3 release](https://github.com/openai/codex/releases/tag/rust-v0.177.3). The formal minimum is 0.171.0. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. Compatibility evaluation covers only the 0.171.0 minimum and 0.179.0 CI maximum; intermediate versions are not evaluated. Use 0.177.3 as the recommended version. It has a limited Windows x64 Astra smoke check. Keep this recommendation until live approval, permission and connection checks pass on 0.179.0.
+- The official Windows Codex CLI 0.177.3 package (x64 or Arm64) from the [rust-v0.177.3 release](https://github.com/openai/codex/releases/tag/rust-v0.177.3). The formal minimum is 0.171.0. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. Compatibility evaluation covers only the 0.171.0 minimum and 0.180.0 CI maximum; intermediate versions are not evaluated. Use 0.177.3 as the recommended version. It has a limited Windows x64 Astra smoke check. Keep this recommendation until live approval, permission and connection checks pass on 0.180.0.
 - A ChatGPT account that can sign in with `codex login`
 - For GPT-6.3 Astra with ChatGPT sign-in, use Codex CLI 0.177.1 or later. We recommend 0.177.3 for Astra on Windows x64. See [GPT-6.3 Astra setup](doc/codex-cli-setup.md#gpt-63-astra).
 
@@ -29,7 +29,7 @@ The recommended CLI is still **0.177.3**. The minimum remains **0.171.0**.
 
 See the detailed [Codex CLI setup and usage guide](doc/codex-cli-setup.md) for installation, authentication, configuration files, every Connection target field, remote server preparation, connection and diagnosis.
 
-1. Download the complete Windows package for your machine from the [Codex CLI 0.177.3 release](https://github.com/openai/codex/releases/tag/rust-v0.177.3): `codex-package-x86_64-pc-windows-msvc.tar.gz` on x64 or `codex-package-aarch64-pc-windows-msvc.tar.gz` on Arm64. Use the complete package instead of the standalone executable because Codex needs helper programs beside `codex.exe`. winget is not required and may lag behind the latest release. The formal minimum is 0.171.0; stable 0.170.x remains accepted unless a required operation is demonstrably incompatible. Versions below 0.170.0 and prereleases below stable 0.171.0 are rejected. Only 0.171.0 and 0.179.0 are evaluated; intermediate versions are not evaluated.
+1. Download the complete Windows package for your machine from the [Codex CLI 0.177.3 release](https://github.com/openai/codex/releases/tag/rust-v0.177.3): `codex-package-x86_64-pc-windows-msvc.tar.gz` on x64 or `codex-package-aarch64-pc-windows-msvc.tar.gz` on Arm64. Use the complete package instead of the standalone executable because Codex needs helper programs beside `codex.exe`. winget is not required and may lag behind the latest release. The formal minimum is 0.171.0; stable 0.170.x remains accepted unless a required operation is demonstrably incompatible. Versions below 0.170.0 and prereleases below stable 0.171.0 are rejected. Only 0.171.0 and 0.180.0 are evaluated; intermediate versions are not evaluated.
 
    ```powershell
    $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'aarch64' } else { 'x86_64' }
@@ -83,10 +83,24 @@ The token file must contain one bearer token of at least 32 characters (at most 
 
 Both roots are required: local paths for the working directory and attachments are mapped from the local root to the server root, and an attachment outside the local root is rejected before the turn starts. If the remote connection drops or the server stops answering, the status becomes degraded. Select **Reconnect remote app-server** (the restart button in the toolbar) to reopen only this window's connection; the remote server is not restarted. A reconnect is refused if the applied profile has changed or has unsaved edits; save it and select **Connect with this profile** again. For the local app-server the same button is **Restart local app-server**. Select **Use local app-server** to go back to the local process.
 
+## Codex CLI 0.180.0 support
+
+Codex CLI 0.180.0 is the app-server contract and CI schema target. The user-facing recommendation remains 0.177.3 until the required live checks pass. The extension's CLI 0.180 integration covers these behaviors:
+
+- Eligible automatic reviewer defaults and explicit reviewer choices.
+- Progress updates attached to the matching long-running MCP task.
+- Remote file citations that open only after a trusted local path is resolved.
+- Gateway-backed account and workspace announcements with scoped dismissal.
+- Clearly labeled delegated and scheduled prompt messages.
+- Safe preview of supported generated images.
+- Reasoning summaries and Windows sandbox diagnostics that respect effective-configuration origin exclusions.
+
+See the detailed [Codex CLI setup and usage guide](doc/codex-cli-setup.md#cli-0180-support) for behavior, limitations and the acceptance checklist.
+
 ## Limitations
 
 - **Validation limits:** Enterprise environments, including SSO, are not tested because they are unavailable to the project. Workspace switching is not tested because multiple workspaces are unavailable. Experimental features are implemented with minimal testing and may not work as expected. The fine-grained runtime combinations listed in [ADR-021](doc/adr/ADR-021-validation-policy.md) are not tested proactively; reproduce them if an issue is reported or encountered. Visual Studio Experimental Instance is a test host and is separate from Codex experimental features.
-- **Codex CLI version policy:** The formal minimum is 0.171.0. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. Compatibility evaluation runs only at the 0.171.0 minimum and 0.179.0 CI maximum; intermediate versions are not evaluated. The recommended CLI version is 0.177.3, pending live approval, permission and connection checks on 0.179.0. Other accepted but unevaluated versions may have app-server protocol differences that cause requests to fail or events to be omitted.
+- **Codex CLI version policy:** The formal minimum is 0.171.0. Stable 0.170.x remains accepted in compatibility mode unless a required operation is demonstrably incompatible; versions below 0.170.0 and prereleases below stable 0.171.0, including 0.171.0 prereleases, are rejected. Compatibility evaluation runs only at the 0.171.0 minimum and 0.180.0 CI maximum; intermediate versions are not evaluated. The recommended CLI version is 0.177.3, pending live approval, permission and connection checks on 0.180.0. Other accepted but unevaluated versions may have app-server protocol differences that cause requests to fail or events to be omitted.
   Issues reproduced only on unsupported versions below 0.170.0 or on prereleases below stable 0.171.0 (including 0.171.0 prereleases) are out of scope; stable 0.170.x is the compatibility exception.
 - **Multiple Codex installations can select the wrong version.** Version managers (mise), winget, npm, and the Codex desktop app each place a `codex` executable in a different location, and the one that wins on `PATH` is not necessarily the newest. The worker resolves the executable in this order:
   1. the `CODEX_PATH` environment variable
@@ -102,7 +116,7 @@ Both roots are required: local paths for the working directory and attachments a
   slash menu keeps working with built-in commands only for the rest of the session. Skill icons
   declared by `interface.iconSmall` are not rendered; every row uses a fixed glyph. Skill-specific
   approval requests are declined rather than granted.
-- The app-server contract/schema target is 0.179.0. CI evaluates compatibility only at the 0.171.0 minimum and 0.179.0 CI maximum: it generates stable and experimental schemas, compares the endpoint schemas, and smoke-tests the four Windows sandbox configuration choices. Intermediate CLI versions are not evaluated. Release builds generate the minimum 0.171.0 cache with the matching CLI and the separate 0.179.0 target cache with its pinned CLI. Use 0.177.3 for regular CLI operation.
+- The app-server contract/schema target is 0.180.0. CI evaluates compatibility only at the 0.171.0 minimum and 0.180.0 CI maximum: it generates stable and experimental schemas, compares the endpoint schemas, and smoke-tests the four Windows sandbox configuration choices. Intermediate CLI versions are not evaluated. Release builds generate the minimum 0.171.0 cache with the matching CLI and the separate 0.180.0 target cache with its pinned CLI. Use 0.177.3 for regular CLI operation.
 - The extension is Windows-only and targets Visual Studio; there is no Visual Studio Code or cross-platform host.
 
 ## FAQ
@@ -169,7 +183,7 @@ For CLI versions below 0.179.0 or with an unknown version, session approval warn
 Use `/mcp` to inspect status and `/mcp login` to choose a registration. You can also use `/mcp login <server>` when the name identifies a single registration. Sign-in starts only when no turn is active. Open the authorization page explicitly, or cancel the local wait. The CLI listener may remain active after cancellation. If it is busy, check status and retry manually later. See [slash commands](doc/slash-commands.md).
 
 **How are managed workspace announcements shown?**
-The conversation displays one announcement at a time. Use Next to cycle through them or Dismiss to hide the current one. Announcements are inert text. After a refresh failure, the last known announcements are marked stale and disappear after three failures or 15 minutes. Dismissals are stored as scoped hashes when a stable identity and settings storage are available. Otherwise they last for the current connection. Changed content can appear again. See [slash commands and session behavior](doc/slash-commands.md).
+The conversation displays one announcement at a time. Use Next to cycle through them or Dismiss to hide the current one. Announcements are inert text. Gateway-backed account and workspace announcements are dismissed through the app server and the dismissal is stored under its `CODEX_HOME`, shared by clients using the same home and scope. The existing configuration-requirement announcements keep their refresh behavior. See [slash commands and session behavior](doc/slash-commands.md) and the [Codex CLI setup guide](doc/codex-cli-setup.md#cli-0180-support).
 
 **How do I run one of my Codex skills?**
 Type `/` in the chat input. Built-in commands come first, then a `Skills` group listing the skills the
@@ -232,18 +246,18 @@ if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
 The `schemas/` directory contains generated output from the Apache-2.0-licensed Codex CLI and is intentionally excluded from this MIT-licensed repository. Caches are separated as `schemas/<version>/<stable|experimental>/` and are reused only when the CLI version, surface, generator arguments, metadata, and schema sentinel all match. The protocol project validates `schemas/0.171.0/stable/codex_app_server_protocol.schemas.json`. If this minimum cache is missing or stale, regenerate it with the matching 0.171.0 CLI before restoring and building:
 
 ```powershell
-# Optional: generate the pinned 0.179.0 app-server contract target schema.
-$contractCodexRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\0.179.0'
+# Optional: generate the pinned 0.180.0 app-server contract target schema.
+$contractCodexRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\0.180.0'
 $env:CODEX_PATH = Join-Path $contractCodexRoot 'bin\codex.exe'
 $version = & $env:CODEX_PATH --version
-if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne 'codex-cli 0.179.0') {
-    throw 'The optional contract schema generation requires Codex CLI 0.179.0.'
+if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne 'codex-cli 0.180.0') {
+    throw 'The optional contract schema generation requires Codex CLI 0.180.0.'
 }
-pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version 0.179.0 -Surface stable -CodexPath $env:CODEX_PATH
+pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version 0.180.0 -Surface stable -CodexPath $env:CODEX_PATH
 if ($LASTEXITCODE -ne 0) { throw 'Optional contract schema generation failed.' }
 ```
 
-The generator prefers `CODEX_PATH` when set and otherwise resolves `codex` from `PATH`. It accepts the schema contract pins, the stable 0.170.0 compatibility release, and the separately declared 0.171.0 minimum boundary. CI validates `app-server-contract.json` (schema version 6) and evaluates compatibility only at 0.171.0 and 0.179.0. It generates stable and experimental schemas for those endpoints, compares the endpoint schemas, and does not evaluate intermediate CLI versions. The release workflow also generates the internal 0.179.0 target cache with its matching CLI; this target is separate from the latest user-facing CLI recommendation of 0.177.3.
+The generator prefers `CODEX_PATH` when set and otherwise resolves `codex` from `PATH`. It accepts the schema contract pins, the stable 0.170.0 compatibility release, and the separately declared 0.171.0 minimum boundary. CI validates `app-server-contract.json` (schema version 6) and evaluates compatibility only at 0.171.0 and 0.180.0. It generates stable and experimental schemas for those endpoints, compares the endpoint schemas, and does not evaluate intermediate CLI versions. The release workflow also generates the internal 0.180.0 target cache with its matching CLI; this target is separate from the latest user-facing CLI recommendation of 0.177.3.
 
 Run the unit tests:
 

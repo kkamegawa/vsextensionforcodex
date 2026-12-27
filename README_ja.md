@@ -22,7 +22,7 @@
 
 - Windows (x64 または Arm64)
 - Visual Studio 2026 18.12 以降 (Community / Professional / Enterprise)
-- [rust-v0.177.3 リリース](https://github.com/openai/codex/releases/tag/rust-v0.177.3)に含まれる公式 Windows 版 Codex CLI 0.177.3 package (x64 または Arm64)。正式な最低バージョンは 0.171.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。動作評価は最低版 0.171.0 と CI 上限版 0.179.0 だけで行い、中間バージョンは評価しません。推奨版は 0.177.3 です。Windows x64 で Astra の限定的な動作確認を行っています。0.179.0 の承認・権限・接続の実機確認が完了するまで推奨を維持します。
+- [rust-v0.177.3 リリース](https://github.com/openai/codex/releases/tag/rust-v0.177.3)に含まれる公式 Windows 版 Codex CLI 0.177.3 package (x64 または Arm64)。正式な最低バージョンは 0.171.0 です。安定版 0.170.x は、必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョンと、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）は拒否します。動作評価は最低版 0.171.0 と CI 上限版 0.180.0 だけで行い、中間バージョンは評価しません。推奨版は 0.177.3 です。Windows x64 で Astra の限定的な動作確認を行っています。0.180.0 の承認・権限・接続の実機確認が完了するまで推奨を維持します。
 - `codex login` でサインインできる ChatGPT アカウント
 - ChatGPT でサインインして GPT-6.3 Astra を使う場合は Codex CLI 0.177.1 以降が必要です。Windows x64 で Astra を使う場合は 0.177.3 を推奨します。[GPT-6.3 Astra の設定](doc/codex-cli-setup_ja.md#gpt-63-astra)を参照してください。
 
@@ -30,7 +30,7 @@
 
 詳しい手順は [Codex CLI の設定・利用ガイド](doc/codex-cli-setup_ja.md)を参照してください。CLI の導入・認証・設定ファイル、Connection target の全項目、リモートサーバーの準備、接続と診断を説明しています。
 
-1. [Codex CLI 0.177.3 リリース](https://github.com/openai/codex/releases/tag/rust-v0.177.3)から、使用するマシンに合った完全版 Windows package をダウンロードします。x64 は `codex-package-x86_64-pc-windows-msvc.tar.gz`、Arm64 は `codex-package-aarch64-pc-windows-msvc.tar.gz` です。単体 executable ではなく完全版を使ってください。Codex のツール実行には `codex.exe` と同じ場所に補助プログラムが必要です。winget は不要で、最新リリースより遅れる場合があります。正式な最低版は 0.171.0 です。安定版 0.170.x は必須操作との明確な非互換が確認されない限り受け入れます。0.170.0 未満と安定版 0.171.0 より前のプレリリースは拒否します。動作評価は 0.171.0 と 0.179.0 だけで行い、中間バージョンは評価しません。
+1. [Codex CLI 0.177.3 リリース](https://github.com/openai/codex/releases/tag/rust-v0.177.3)から、使用するマシンに合った完全版 Windows package をダウンロードします。x64 は `codex-package-x86_64-pc-windows-msvc.tar.gz`、Arm64 は `codex-package-aarch64-pc-windows-msvc.tar.gz` です。単体 executable ではなく完全版を使ってください。Codex のツール実行には `codex.exe` と同じ場所に補助プログラムが必要です。winget は不要で、最新リリースより遅れる場合があります。正式な最低版は 0.171.0 です。安定版 0.170.x は必須操作との明確な非互換が確認されない限り受け入れます。0.170.0 未満と安定版 0.171.0 より前のプレリリースは拒否します。動作評価は 0.171.0 と 0.180.0 だけで行い、中間バージョンは評価しません。
 
    ```powershell
    $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'aarch64' } else { 'x86_64' }
@@ -86,10 +86,24 @@
 
 ルートは両方必須です。作業ディレクトリや添付ファイルのローカルパスはローカルルートからサーバールートへ変換され、ローカルルート外の添付ファイルはターン開始前に拒否されます。リモート接続が切断されるか、サーバーが応答しなくなると状態が degraded になります。ツールバーの再起動ボタン（**Reconnect remote app-server**）を選択すると、このウィンドウの接続だけを開き直します。リモートサーバーは再起動されません。適用中のプロフィールが変更されているか未保存の編集がある場合、再接続は拒否されます。保存してから **Connect with this profile** を選択し直してください。ローカル app-server の場合、同じボタンは **Restart local app-server** です。ローカルプロセスに戻すには **Use local app-server** を選択します。
 
+## Codex CLI 0.180.0 のサポート
+
+app-server 契約と CI schema の対象は Codex CLI 0.180.0 です。必須の実機確認が完了するまで、利用者向けの推奨版は 0.177.3 のままです。拡張機能の CLI 0.180 対応では、次の挙動をサポートします。
+
+- 条件を満たす場合の reviewer 自動既定値と明示的な reviewer 選択。
+- 長時間実行される MCP タスクの進捗を、対応するツールカードに表示。
+- 信頼できるローカルパスを解決してから開くリモートファイル引用。
+- gateway が返す account / workspace のお知らせと scope 単位の非表示。
+- 委譲・スケジュールされたプロンプトの明示的な表示。
+- 対応する生成画像の安全なプレビュー。
+- 有効設定の origin 除外を尊重する reasoning summary と Windows sandbox 診断。
+
+挙動、制約、受け入れチェックリストは[Codex CLI 設定・利用ガイド](doc/codex-cli-setup_ja.md#cli-0180-support)を参照してください。
+
 ## 制限事項
 
 - **検証上の制限:** SSO を含むエンタープライズ環境は、プロジェクトで利用できないためテストしません。ワークスペース切り替えは、複数のワークスペースを利用できないためテストしません。experimental 機能は実装しますが、テストは最小限にとどまり、期待どおりに動作しない場合があります。[ADR-021](doc/adr/ADR-021-validation-policy_ja.md) に記載した細かな実行状態の組み合わせは事前に網羅テストせず、Issue が報告された場合または問題に遭遇した場合に再現します。Visual Studio Experimental Instance はテスト用の実行環境であり、Codex の experimental 機能とは別です。
-- **Codex CLI のバージョン方針:** 正式な最低バージョンは 0.171.0 です。安定版 0.170.x は必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョン、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）、バージョンを判定できないサーバーは拒否します。動作評価は最低版 0.171.0 と CI 上限版 0.179.0 だけで行い、中間バージョンは評価しません。推奨版は 0.177.3 です。Windows x64 で Astra の限定的な動作確認を行っています。0.179.0 の承認・権限・接続の実機確認が完了するまで推奨を維持します。その他の受け入れ対象だが未評価の CLI では、app-server のプロトコル形状の違いにより要求が失敗したりイベントが欠落したりすることがあります。
+- **Codex CLI のバージョン方針:** 正式な最低バージョンは 0.171.0 です。安定版 0.170.x は必須操作との明確な非互換が確認されない限り互換モードで受け入れます。0.170.0 未満のバージョン、安定版 0.171.0 より前のプレリリース（0.171.0 のプレリリースを含む）、バージョンを判定できないサーバーは拒否します。動作評価は最低版 0.171.0 と CI 上限版 0.180.0 だけで行い、中間バージョンは評価しません。推奨版は 0.177.3 です。Windows x64 で Astra の限定的な動作確認を行っています。0.180.0 の承認・権限・接続の実機確認が完了するまで推奨を維持します。その他の受け入れ対象だが未評価の CLI では、app-server のプロトコル形状の違いにより要求が失敗したりイベントが欠落したりすることがあります。
   安定版 0.170.x の互換例外を除き、0.171.0 未満の未対応バージョンだけで再現する問題は対象外です。
 - **Codex CLI を複数インストールしていると、意図しないバージョンが選択されることがあります。**
   バージョン管理ツール (mise)、winget、npm、Codex デスクトップアプリはそれぞれ別の場所に `codex`実行ファイルを配置し、`PATH` 上で先に見つかるものが最新とは限りません。ワーカーは次の順序で実行ファイルを解決します。
@@ -104,7 +118,7 @@
   未実装の場合、`Skills` グループにはカタログが利用できない旨が表示され、そのセッションの間は組み込み
   コマンドのみでスラッシュメニューが動作します。`interface.iconSmall` で宣言されたスキルアイコンは
   描画されず、すべての行が固定グリフを使用します。スキル固有の承認要求は許可せず拒否します。
-- app-server の契約・schema 対象は 0.179.0 です。CI の動作評価は最低版 0.171.0 と CI 上限版 0.179.0 だけで行い、両端の stable / experimental schema を生成・比較し、Windows sandbox の4種類の設定で起動確認します。中間 CLI バージョンは評価しません。Release build では最低版 0.171.0 の cache と、内部対象版 0.179.0 の cache を、それぞれ対応する CLI で生成します。通常利用では 0.177.3 を推奨します。
+- app-server の契約・schema 対象は 0.180.0 です。CI の動作評価は最低版 0.171.0 と CI 上限版 0.180.0 だけで行い、両端の stable / experimental schema を生成・比較し、Windows sandbox の4種類の設定で起動確認します。中間 CLI バージョンは評価しません。Release build では最低版 0.171.0 の cache と、内部対象版 0.180.0 の cache を、それぞれ対応する CLI で生成します。通常利用では 0.177.3 を推奨します。
 - 本拡張は Windows 上の Visual Studio 専用です。Visual Studio Code 版やクロスプラットフォーム版はありません。
 
 ## FAQ
@@ -235,18 +249,18 @@ if ($LASTEXITCODE -ne 0) { throw 'ビルドに失敗しました。' }
 
 
 ```powershell
-# 任意: 固定された 0.179.0 app-server 契約対象スキーマを生成します。
-$contractCodexRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\0.179.0'
+# 任意: 固定された 0.180.0 app-server 契約対象スキーマを生成します。
+$contractCodexRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\Codex\0.180.0'
 $env:CODEX_PATH = Join-Path $contractCodexRoot 'bin\codex.exe'
 $version = & $env:CODEX_PATH --version
-if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne 'codex-cli 0.179.0') {
-    throw '契約スキーマ生成には Codex CLI 0.179.0 が必要です。'
+if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne 'codex-cli 0.180.0') {
+    throw '契約スキーマ生成には Codex CLI 0.180.0 が必要です。'
 }
-pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version 0.179.0 -Surface stable -CodexPath $env:CODEX_PATH
+pwsh -NoProfile -File scripts/generate-schemas.ps1 -OutputDirectory schemas -Version 0.180.0 -Surface stable -CodexPath $env:CODEX_PATH
 if ($LASTEXITCODE -ne 0) { throw '契約スキーマの任意生成に失敗しました。' }
 ```
 
-generator は `CODEX_PATH` を優先し、未設定時は `PATH` 上の `codex` を参照します。CI は `app-server-contract.json` (schema version 6) を検証し、0.171.0 と 0.179.0 だけで互換性を評価します。両端の stable / experimental schema を生成・比較し、中間 CLI バージョンは評価しません。Release workflow は内部対象版 0.179.0 の cache も同版 CLI で別途生成します。利用者向けの最新推奨 CLI は 0.177.3 です。
+generator は `CODEX_PATH` を優先し、未設定時は `PATH` 上の `codex` を参照します。CI は `app-server-contract.json` (schema version 6) を検証し、0.171.0 と 0.180.0 だけで互換性を評価します。両端の stable / experimental schema を生成・比較し、中間 CLI バージョンは評価しません。Release workflow は内部対象版 0.180.0 の cache も同版 CLI で別途生成します。利用者向けの最新推奨 CLI は 0.177.3 です。
 
 単体テストの実行:
 
