@@ -744,6 +744,9 @@ public sealed class ThreadSummary
     public string Id { get; set; } = string.Empty;
 
     [DataMember]
+    public string? Name { get; set; }
+
+    [DataMember]
     public string? Preview { get; set; }
 
     [DataMember]

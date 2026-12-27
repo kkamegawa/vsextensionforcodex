@@ -4189,6 +4189,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     ResetSelectedHistoryState(thread);
                 }
 
+                thread.Name = read.Thread.Name;
                 thread.Preview = string.IsNullOrWhiteSpace(read.Thread.Preview) ? thread.Preview : read.Thread.Preview;
                 thread.Cwd = read.Thread.Cwd;
                 thread.UpdatedAt = read.Thread.UpdatedAt;
@@ -15311,7 +15312,14 @@ public sealed partial class ThreadHistoryRowViewModel : ObservableObject
     public string Id => thread.Id;
 
     [DataMember]
-    public string Preview => markdown.ToSafeText(thread.Preview ?? string.Empty);
+    public string Preview
+    {
+        get
+        {
+            string name = SafeMarkdownService.ToSafeLiteralText(thread.Name ?? string.Empty).Trim();
+            return name.Length > 0 ? name : markdown.ToSafeText(thread.Preview ?? string.Empty);
+        }
+    }
 
     [DataMember]
     public string Cwd => markdown.ToSafeText(thread.Cwd ?? string.Empty);

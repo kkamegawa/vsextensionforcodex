@@ -1125,6 +1125,7 @@ public sealed partial class ChatViewModel
             var displayThread = new ThreadSummary
             {
                 Id = source.Id,
+                Name = source.Name,
                 Preview = source.Preview,
                 Cwd = source.Cwd,
                 UpdatedAt = source.UpdatedAt,

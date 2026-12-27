@@ -1414,7 +1414,11 @@ public sealed partial class ViewModelTests
             ConnectionGeneration = bridge.LastThreadSearchRequest.ConnectionGeneration,
         });
 
-        var partialHit = new ThreadSearchHit { Thread = new ThreadSummary { Id = "partial", Preview = "Partial" }, Snippet = "partial\0 snippet" };
+        var partialHit = new ThreadSearchHit
+        {
+            Thread = new ThreadSummary { Id = "partial", Name = "Partial saved name", Preview = "Partial opening prompt" },
+            Snippet = "partial\0 snippet",
+        };
         await bridge.RaiseThreadSearchPartialAsync(new WorkerNotification<ThreadSearchPartialEvent>
         {
             Value = new ThreadSearchPartialEvent
@@ -1427,11 +1431,19 @@ public sealed partial class ViewModelTests
             ConnectionGeneration = bridge.LastThreadSearchRequest.ConnectionGeneration,
         });
         Assert.AreEqual("partial snippet", vm.ThreadRows.Single().SearchSnippet);
+        Assert.AreEqual("Partial saved name", vm.ThreadRows.Single().Preview, "Search results should display the saved conversation name.");
         Assert.IsNull(partialHit.Thread.SearchSnippet, "Snippet rendering must not mutate a shared worker DTO.");
 
         completion.SetResult(new ThreadSearchResult
         {
-            Results = [new ThreadSearchHit { Thread = new ThreadSummary { Id = "final", Preview = "Final" }, Snippet = "final snippet" }],
+            Results =
+            [
+                new ThreadSearchHit
+                {
+                    Thread = new ThreadSummary { Id = "final", Name = "Final saved name", Preview = "Final opening prompt" },
+                    Snippet = "final snippet",
+                },
+            ],
         });
 #pragma warning disable VSTHRD003
         await search;
@@ -1439,6 +1451,7 @@ public sealed partial class ViewModelTests
 
         Assert.AreEqual("final", vm.ThreadRows.Single().Id);
         Assert.AreEqual("final snippet", vm.ThreadRows.Single().SearchSnippet);
+        Assert.AreEqual("Final saved name", vm.ThreadRows.Single().Preview, "Final search rows should keep the saved conversation name.");
         await bridge.RaiseThreadSearchPartialAsync(new WorkerNotification<ThreadSearchPartialEvent>
         {
             Value = new ThreadSearchPartialEvent { RequestId = bridge.LastThreadSearchRequest!.RequestId!, Results = [new ThreadSearchHit { Thread = new ThreadSummary { Id = "stale-after-completion" } }] },
@@ -1447,6 +1460,33 @@ public sealed partial class ViewModelTests
             ConnectionGeneration = bridge.LastThreadSearchRequest.ConnectionGeneration,
         });
         Assert.AreEqual("final", vm.ThreadRows.Single().Id, "A partial hit after completion must not repopulate a finished search.");
+    }
+
+    [TestMethod]
+    public void ThreadHistoryRow_PrefersSavedNameAndUpdatesAfterRefresh()
+    {
+        var thread = new ThreadSummary
+        {
+            Id = "named-history",
+            Name = "Saved conversation name",
+            Preview = "Opening prompt",
+        };
+        var row = new ThreadHistoryRowViewModel(thread);
+
+        Assert.AreEqual("Saved conversation name", row.Preview);
+        Assert.AreEqual("Saved conversation name", row.AccessibilityName);
+
+        thread.Name = "  ";
+        row.UpdateThread(thread);
+        Assert.AreEqual("Opening prompt", row.Preview.TrimEnd(), "A blank saved name should fall back to the opening prompt.");
+
+        row.UpdateThread(new ThreadSummary
+        {
+            Id = "named-history",
+            Name = "Renamed conversation",
+            Preview = "Updated opening prompt",
+        });
+        Assert.AreEqual("Renamed conversation", row.Preview, "Refreshing a history row should surface the latest saved name.");
     }
 
     [TestMethod]
