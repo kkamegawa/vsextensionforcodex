@@ -51,7 +51,10 @@ public sealed partial class ChatViewModel
             }
 
             bool isNewItem = item is null;
-            item ??= new ChatItemViewModel("MCP tool", "MCP tool call started.", ConversationEventKind.ItemStarted)
+            item ??= new ChatItemViewModel(
+                LocalizedStrings.Get("McpTool.Role"),
+                LocalizedStrings.Get("McpTool.Started"),
+                ConversationEventKind.ItemStarted)
             {
                 ItemId = value.ItemId,
                 ThreadId = value.ThreadId,

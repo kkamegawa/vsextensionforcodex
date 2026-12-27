@@ -2920,7 +2920,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
             if (IsPermissionEvidenceUnconfirmedAfterDispatch(selectedThread?.Id ?? effective.ThreadId))
             {
-                return "Unconfirmed by the app-server";
+                return LocalizedStrings.Get("Approval.UnconfirmedByAppServer");
             }
 
             if (!string.IsNullOrWhiteSpace(effective.ActivePermissionProfile))
@@ -4509,7 +4509,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 GetRestrictedAgentDisplayDecision(owner, threadId, historyItem.TurnId, historyItem.Id))
             : null;
         string displayText = historyItem.IsActiveMcpToolCall
-            ? "MCP tool call started."
+            ? LocalizedStrings.Get("McpTool.Started")
             : missingReasoningSummary
             ? MissingReasoningSummaryText
             : GetHistoryDisplayText(historyItem, agentMessageDisplayDecision);

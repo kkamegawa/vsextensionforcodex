@@ -36,6 +36,23 @@ public sealed class WorkerUiCultureTests
     }
 
     [TestMethod]
+    public void ApprovalUnconfirmedStatusUsesTheUiCulture()
+    {
+        CultureInfo original = CultureInfo.CurrentUICulture;
+        try
+        {
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("en-US");
+            Assert.AreEqual("Unconfirmed by the app-server", LocalizedStrings.Get("Approval.UnconfirmedByAppServer"));
+            CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("ja-JP");
+            Assert.AreEqual("app-server による確認待ち", LocalizedStrings.Get("Approval.UnconfirmedByAppServer"));
+        }
+        finally
+        {
+            CultureInfo.CurrentUICulture = original;
+        }
+    }
+
+    [TestMethod]
     public void ConfigureIgnoresMissingOrInvalidCultureNames()
     {
         CultureInfo originalCurrentUiCulture = CultureInfo.CurrentUICulture;
