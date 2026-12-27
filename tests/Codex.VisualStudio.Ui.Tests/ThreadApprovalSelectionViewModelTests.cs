@@ -115,7 +115,7 @@ public sealed partial class ViewModelTests
 
         AssertApprovalTuple(bridge.LastStartTurnRequest, "thread-a", "on-request", "user", "workspaceWrite");
         Assert.IsFalse(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed ?? true);
-        Assert.AreEqual("Unconfirmed by the app-server", vm.EffectiveApprovalModeText);
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText);
 
         long resumeFence = (long)typeof(ChatViewModel).GetMethod("CapturePermissionEvidenceResumeFence",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
@@ -136,7 +136,7 @@ public sealed partial class ViewModelTests
                 ApprovalsReviewer = "auto_review",
                 SandboxMode = "workspaceWrite",
             }, true, resumeFence]);
-        Assert.AreEqual("Unconfirmed by the app-server", vm.EffectiveApprovalModeText,
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
             "A resume that completes before turn/start cannot confirm the reviewer.");
 
         await PublishEffectiveApprovalAsync(vm, bridge, new EffectiveApprovalState
@@ -151,7 +151,7 @@ public sealed partial class ViewModelTests
             ApprovalsReviewer = "auto_review",
             SandboxMode = "workspaceWrite",
         });
-        Assert.AreEqual("Unconfirmed by the app-server", vm.EffectiveApprovalModeText,
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
             "A delayed higher revision cannot reconfirm the reviewer before the Worker boundary is known.");
 
         await PublishEffectiveApprovalAsync(vm, bridge, new EffectiveApprovalState
@@ -172,14 +172,14 @@ public sealed partial class ViewModelTests
             ApprovalsReviewer = "auto_review",
             SandboxMode = "workspaceWrite",
         });
-        Assert.AreEqual("Unconfirmed by the app-server", vm.EffectiveApprovalModeText,
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
             "A confirmation at the dispatch boundary is stale as well.");
 
         finishStart.TrySetResult("turn-override");
 #pragma warning disable VSTHRD003 // This is the send task under test, released by the fake Worker handler.
         await send;
 #pragma warning restore VSTHRD003
-        Assert.AreEqual("Unconfirmed by the app-server", vm.EffectiveApprovalModeText,
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
             "The successful turn/start response does not report effective permission state.");
 
         typeof(ChatViewModel).GetMethod("ApplyPermissionEvidence",
@@ -196,7 +196,7 @@ public sealed partial class ViewModelTests
                 ApprovalsReviewer = "user",
                 SandboxMode = "workspaceWrite",
             }, true, resumeFence]);
-        Assert.AreEqual("Unconfirmed by the app-server", vm.EffectiveApprovalModeText,
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
             "A resume that began before the override finished cannot confirm it after its reply arrives.");
 
         await PublishEffectiveApprovalAsync(vm, bridge, new EffectiveApprovalState
@@ -211,7 +211,7 @@ public sealed partial class ViewModelTests
             ApprovalsReviewer = "user",
             SandboxMode = "workspaceWrite",
         });
-        Assert.AreEqual("Unconfirmed by the app-server", vm.EffectiveApprovalModeText,
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
             "A higher-revision settings notification has no request correlation and cannot confirm the override.");
 
         bridge.ResumeThreadHandler = (request, _) => Task.FromResult(new ThreadSummary
@@ -260,7 +260,7 @@ public sealed partial class ViewModelTests
         bridge.StartTurnException = new WorkerRpcUnavailableException();
         await SendMessageAsync(vm, "dispatch an override", clearComposer: false);
         Assert.AreEqual(1, bridge.StartTurnCallCount);
-        Assert.AreEqual("Unconfirmed by the app-server", vm.EffectiveApprovalModeText);
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText);
         var staleResume = new EffectiveApprovalState
         {
             ThreadId = "thread-a",
@@ -276,7 +276,7 @@ public sealed partial class ViewModelTests
         typeof(ChatViewModel).GetMethod("ApplyPermissionEvidence",
             System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
             .Invoke(vm, [vm.SelectedThread!, staleResume, true, 0L]);
-        Assert.AreEqual("Unconfirmed by the app-server", vm.EffectiveApprovalModeText,
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
             "A resume without a dispatch correlation cannot clear the invalidation.");
 
         bridge.ResumeThreadHandler = (request, _) => Task.FromResult(new ThreadSummary
