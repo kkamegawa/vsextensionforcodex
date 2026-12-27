@@ -311,12 +311,21 @@ internal static class DeliveredPromptHistoryProjectionReader
     {
         foreach (string rawLine in text.Split('\n'))
         {
-            string line = rawLine.TrimStart().TrimEnd('\r');
-            while (line.StartsWith('…') || line.StartsWith("...", StringComparison.Ordinal))
+            ReadOnlySpan<char> line = rawLine.AsSpan().TrimStart().TrimEnd('\r');
+            while (true)
             {
-                line = line.StartsWith("...", StringComparison.Ordinal)
-                    ? line[3..].TrimStart()
-                    : line[1..].TrimStart();
+                if (line.StartsWith("…", StringComparison.Ordinal))
+                {
+                    line = line[1..].TrimStart();
+                }
+                else if (line.StartsWith("...", StringComparison.Ordinal))
+                {
+                    line = line[3..].TrimStart();
+                }
+                else
+                {
+                    break;
+                }
             }
 
             if (line.StartsWith("Automation ID:", StringComparison.Ordinal)
@@ -325,7 +334,8 @@ internal static class DeliveredPromptHistoryProjectionReader
                 || line.StartsWith("<automation_id", StringComparison.Ordinal)
                 || line.StartsWith("<current_time_iso", StringComparison.Ordinal)
                 || line.StartsWith("<codex_delegation", StringComparison.Ordinal)
-                || IsLastRunTimestampLine(line))
+                || IsLastRunTimestampLine(line)
+                || ContainsMultipleMetadataMarkers(line))
             {
                 return true;
             }
@@ -334,7 +344,7 @@ internal static class DeliveredPromptHistoryProjectionReader
         return false;
     }
 
-    private static bool IsLastRunTimestampLine(string line)
+    private static bool IsLastRunTimestampLine(ReadOnlySpan<char> line)
     {
         const string lastRunPrefix = "Last run:";
         if (!line.StartsWith(lastRunPrefix, StringComparison.Ordinal))
@@ -342,12 +352,30 @@ internal static class DeliveredPromptHistoryProjectionReader
             return false;
         }
 
-        string value = line[lastRunPrefix.Length..].Trim().TrimEnd('…', '.');
+        ReadOnlySpan<char> value = line[lastRunPrefix.Length..].Trim();
+        while (!value.IsEmpty && value[^1] is '…' or '.')
+        {
+            value = value[..^1];
+        }
+
         return DateTimeOffset.TryParse(
-            value,
+            value.ToString(),
             System.Globalization.CultureInfo.InvariantCulture,
             System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
             out _);
+    }
+
+    private static bool ContainsMultipleMetadataMarkers(ReadOnlySpan<char> line)
+    {
+        int markerCount = 0;
+        markerCount += line.IndexOf("Automation ID:", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("Automation memory:", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("Automation:", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("Last run:", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("<automation_id", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("<current_time_iso", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("<codex_delegation", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        return markerCount >= 2;
     }
 
     private static string? ReadIdentity(JsonElement item, string propertyName)

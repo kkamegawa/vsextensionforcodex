@@ -122,6 +122,7 @@ public sealed partial class CodexSessionServiceTests
                         new { id = "ordinary-preview", preview = ordinary, name = "Ordinary title" },
                         new { id = "automation-title", preview = "Home Automation: fix the dashboard", name = "Home Automation: fix" },
                         new { id = "embedded-marker-preview", preview = "This example mentions Automation ID: as a field name.", name = "Prompt field examples" },
+                        new { id = "flattened-metadata-preview", preview = "… task title Automation ID: hidden-flattened-run Automation memory: hidden-flattened-memory Last run: 2026-12-27T10:00:00Z", name = "Flattened task" },
                     },
                 }),
                 "thread/search" or "thread/search/stream" => JsonSerializer.SerializeToElement(new
@@ -137,6 +138,7 @@ public sealed partial class CodexSessionServiceTests
                         new { thread = new { id = "ordinary-search", preview = ordinary }, snippet = ordinary },
                         new { thread = new { id = "automation-title-search", name = "Home Automation: fix", preview = "Keep this Home Automation: fix note." }, snippet = "Explain <codex_delegation as ordinary documentation text." },
                         new { thread = new { id = "embedded-marker-search", preview = "The Automation ID: field appears in a log." }, snippet = "Use Automation memory: as a label in the guide." },
+                        new { thread = new { id = "flattened-metadata-search", preview = "… task title Automation ID: hidden-search-flat-run Automation memory: hidden-search-flat-memory Last run: 2026-12-27T10:00:00Z" }, snippet = "… title Automation ID: hidden-snippet-run Automation memory: hidden-snippet-memory Last run: 2026-12-27T10:00:00Z" },
                     },
                     nextCursor = (string?)null,
                 }),
@@ -161,6 +163,7 @@ public sealed partial class CodexSessionServiceTests
         Assert.AreEqual("Home Automation: fix", threads["automation-title"].Name);
         Assert.AreEqual("Home Automation: fix the dashboard", threads["automation-title"].Preview);
         Assert.AreEqual("This example mentions Automation ID: as a field name.", threads["embedded-marker-preview"].Preview);
+        Assert.IsNull(threads["flattened-metadata-preview"].Preview);
         Assert.AreEqual("Check the latest result.", hits["safe-search"].Thread.Preview);
         Assert.AreEqual("Preview instruction.", hits["safe-search"].Snippet);
         Assert.IsNull(hits["malformed-search"].Thread.Preview);
@@ -180,6 +183,8 @@ public sealed partial class CodexSessionServiceTests
         Assert.AreEqual("Explain <codex_delegation as ordinary documentation text.", hits["automation-title-search"].Snippet);
         Assert.AreEqual("The Automation ID: field appears in a log.", hits["embedded-marker-search"].Thread.Preview);
         Assert.AreEqual("Use Automation memory: as a label in the guide.", hits["embedded-marker-search"].Snippet);
+        Assert.IsNull(hits["flattened-metadata-search"].Thread.Preview);
+        Assert.AreEqual(string.Empty, hits["flattened-metadata-search"].Snippet);
 
         string serialized = JsonSerializer.Serialize(new { threadPage, search });
         Assert.IsFalse(serialized.Contains("preview-run-sentinel", StringComparison.Ordinal));
@@ -197,6 +202,12 @@ public sealed partial class CodexSessionServiceTests
         Assert.IsFalse(serialized.Contains("hidden-heartbeat-id-sentinel", StringComparison.Ordinal));
         Assert.IsFalse(serialized.Contains("hidden-search-id-sentinel", StringComparison.Ordinal));
         Assert.IsFalse(serialized.Contains("hidden-search-memory-line-sentinel", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-flattened-run", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-flattened-memory", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-search-flat-run", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-search-flat-memory", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-snippet-run", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-snippet-memory", StringComparison.Ordinal));
     }
 
     [TestMethod]
