@@ -207,6 +207,8 @@ public sealed partial class ChatViewModel
                         permissionEvidence = null;
                         permissionEvidenceOwner = null;
                         permissionEvidenceConflict = false;
+                        permissionEvidenceDispatchFences.Clear();
+                        permissionEvidenceResumeGuards.Clear();
                         NotifyPermissionRecoveryChanged();
                     }
                 }).ConfigureAwait(false);
