@@ -77,6 +77,13 @@ public sealed partial class ViewModelTests
         vm.HistorySearchText = "needle";
         await RunCommandAsync(vm.SearchHistoryCommand);
         Assert.AreEqual("match", vm.Threads.Single().Id);
+        vm.SelectedThreadListScopeId = ChatViewModel.AllConversationsScopeId;
+        Assert.AreEqual(2, vm.Threads.Count);
+        vm.SelectedThreadListScopeId = ChatViewModel.CurrentSolutionScopeId;
+        Assert.AreEqual("match", vm.Threads.Single().Id);
+        Assert.AreEqual("needle", vm.HistorySearchText);
+        Assert.IsTrue(vm.ShowArchivedThreads);
+        Assert.AreEqual("selected", vm.SelectedThreadSectionId);
     }
 
     [TestMethod]
@@ -94,6 +101,11 @@ public sealed partial class ViewModelTests
                     new ThreadSummary { Id = "thread-1", Cwd = directory.Root },
                     new ThreadSummary { Id = "legacy", Cwd = directory.Root },
                 ],
+                ReadStatesAvailable = true,
+                ReadStates = new Dictionary<string, ThreadReadStateSnapshot>(StringComparer.Ordinal)
+                {
+                    ["thread-1"] = new() { Kind = ThreadReadStateKind.UnreadTurn, Revision = "unread" },
+                },
             }),
         };
         using var vm = new ChatViewModel(CreateBridge(), autoConnect: false,
@@ -111,9 +123,11 @@ public sealed partial class ViewModelTests
         vm.SelectedThreadListScopeId = ChatViewModel.AllConversationsScopeId;
         Assert.AreEqual("sample.slnx", vm.ThreadRows.Single(row => row.Id == "thread-1").OriginLabel);
         Assert.IsTrue(vm.ThreadRows.Single(row => row.Id == "legacy").HasOriginLabel);
+        Assert.IsTrue(vm.ThreadRows.Single(row => row.Id == "thread-1").IsUnread);
 
         await vm.ObserveWorkspaceAsync(sample);
         Assert.AreEqual("thread-1", vm.Threads.Single().Id);
+        Assert.IsTrue(vm.ThreadRows.Single().IsUnread);
     }
 
     private sealed class TemporaryHistoryDirectory : IDisposable
