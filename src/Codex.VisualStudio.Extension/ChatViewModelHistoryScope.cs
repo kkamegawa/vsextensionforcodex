@@ -25,17 +25,21 @@ public sealed class ThreadListScopeOption
 public sealed partial class ChatViewModel
 {
     internal const string AllConversationsScopeId = "all";
+    internal const string CurrentSolutionScopeId = "currentSolution";
     internal const string CurrentFolderScopeId = "currentFolder";
     internal const string RepositoryWorktreesScopeId = "repositoryWorktrees";
     private const int MinimumWorktreesForScope = 2;
 
     private string selectedThreadListScopeId = AllConversationsScopeId;
     private ThreadListScopesResult? threadListScopes;
-    private OwnerSnapshot? threadListScopesOwner;
+    private ScopeLookup? completedScopeLookup;
     private IReadOnlyList<string>? threadListWorkingDirectories;
     private long threadListScopeGeneration;
     private long threadListScopeSelectionGeneration;
     private int threadListReloadPending;
+
+    internal bool IsSolutionScope
+        => string.Equals(selectedThreadListScopeId, CurrentSolutionScopeId, StringComparison.Ordinal);
 
     [DataMember]
     public ObservableCollection<ThreadListScopeOption> ThreadListScopes { get; } = [];
@@ -44,6 +48,87 @@ public sealed partial class ChatViewModel
     {
         ThreadListScopes.Add(new ThreadListScopeOption(AllConversationsScopeId, IsJapaneseUi ? "すべて" : "All"));
     }
+
+    private void SelectDefaultHistoryScope()
+    {
+        // Keep the built-in options alive across worker changes. Clearing ItemsSource
+        // can leave the remote selector blank even after its value has been restored.
+        ThreadListScopeOption? solution = ThreadListScopes.FirstOrDefault(option => option.Id == CurrentSolutionScopeId);
+        if (CurrentSolutionPath is not null && solution is null)
+        {
+            ThreadListScopes.Insert(0, new ThreadListScopeOption(
+                CurrentSolutionScopeId, IsJapaneseUi ? "現在のソリューション" : "Current solution"));
+        }
+
+        selectedThreadListScopeId = CurrentSolutionPath is null ? AllConversationsScopeId : CurrentSolutionScopeId;
+        OnPropertyChanged(nameof(SelectedThreadListScopeId));
+        OnPropertyChanged(nameof(ShowHistoryDetails));
+        if (CurrentSolutionPath is null && solution is not null)
+        {
+            ThreadListScopes.Remove(solution);
+        }
+    }
+
+    private bool IsInHistoryScope(ThreadSummary thread) => !IsSolutionScope || BelongsToCurrentSolution(thread);
+
+    private void ApplySolutionHistoryBoundary()
+    {
+        lock (threadApprovalSelectionGate)
+        {
+            ClearOutOfScopePreviewUnderSelectionLock();
+            lock (threadHistoryStateGate)
+            {
+                FilterSolutionHistoryRowsUnderLock();
+            }
+        }
+    }
+
+    // SelectedThread takes the selection lock before the history lock. Finish the
+    // selection change before locking the rows, including when reopening History.
+    private void ClearOutOfScopePreviewUnderSelectionLock()
+    {
+        if (!IsSolutionScope || SelectedThread is not { } preview || BelongsToCurrentSolution(preview))
+        {
+            return;
+        }
+
+        if (!IsThreadJoined)
+        {
+            SelectedThread = null;
+            CanLoadOlderHistory = false;
+            IsHistoryStale = false;
+            HistoryStatusText = string.Empty;
+        }
+        ClearHistoryRowSelection();
+        ClearRelatedConversationsForHistoryReset();
+        ClearPendingThreadMutation();
+        IsHistoryDetailsExpanded = false;
+    }
+
+    private void FilterSolutionHistoryRowsUnderLock()
+    {
+        if (IsSolutionScope)
+        {
+            if (Threads.Count > 0 && !Threads.Any(IsInHistoryScope))
+            {
+                Threads.Clear();
+            }
+            else
+            {
+                for (int i = Threads.Count - 1; i >= 0; i--)
+                {
+                    if (!IsInHistoryScope(Threads[i]))
+                    {
+                        Threads.RemoveAt(i);
+                    }
+                }
+            }
+        }
+        OnPropertyChanged(nameof(ShowHistoryDetails));
+    }
+
+    [DataMember]
+    public bool ShowHistoryDetails => SelectedThread is { } selected && IsInHistoryScope(selected);
 
     [DataMember]
     public string ThreadListScopeToolTipText => IsJapaneseUi ? "会話履歴の表示範囲を選択" : "Conversations to list";
@@ -58,20 +143,39 @@ public sealed partial class ChatViewModel
         get => selectedThreadListScopeId;
         set
         {
-            if (value is not null && SetProperty(ref selectedThreadListScopeId, value))
+            // Remote UI can echo a deselection while it updates the available options.
+            if (value == selectedThreadListScopeId)
             {
-                long selectionGeneration = Interlocked.Increment(ref threadListScopeSelectionGeneration);
-                _ = ApplyThreadListScopeAsync(value, selectionGeneration);
+                return;
             }
+            if (string.IsNullOrWhiteSpace(value) || !ThreadListScopes.Any(option => option.Id == value)
+                || (value == CurrentSolutionScopeId && CurrentSolutionPath is null))
+            {
+                OnPropertyChanged(nameof(SelectedThreadListScopeId));
+                return;
+            }
+
+            long selectionGeneration = Interlocked.Increment(ref threadListScopeSelectionGeneration);
+            selectedThreadListScopeId = value;
+            OnPropertyChanged(nameof(SelectedThreadListScopeId));
+            _ = ApplyThreadListScopeAsync(value, selectionGeneration);
         }
     }
+
+    private sealed record ScopeLookup(OwnerSnapshot Owner, long Revision);
+    private ScopeLookup? pendingScopeLookup;
 
     private async Task RefreshThreadListScopesAsync()
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
-        if (threadListScopesOwner == owner)
+        var lookup = new ScopeLookup(owner, Interlocked.Read(ref workspaceRevision));
+        lock (threadHistoryStateGate)
         {
-            return;
+            if (completedScopeLookup == lookup || pendingScopeLookup == lookup)
+            {
+                return;
+            }
+            pendingScopeLookup = lookup;
         }
 
         try
@@ -80,15 +184,22 @@ public sealed partial class ChatViewModel
                 StampOwner(new GetThreadListScopesRequest(), owner), lifetime.Token).ConfigureAwait(false);
             await OnUiAsync(() =>
             {
-                if (!IsCurrentOwner(owner))
+                if (!IsCurrentOwner(owner) || !ReferenceEquals(pendingScopeLookup, lookup)
+                    || lookup.Revision != Interlocked.Read(ref workspaceRevision))
                 {
                     return;
                 }
 
                 threadListScopes = scopes;
-                threadListScopesOwner = owner;
-                ThreadListScopes.Clear();
-                ThreadListScopes.Add(new ThreadListScopeOption(AllConversationsScopeId, IsJapaneseUi ? "すべて" : "All"));
+                completedScopeLookup = lookup;
+                // Keep the selected built-in options alive when the server adds its folder scopes.
+                for (int i = ThreadListScopes.Count - 1; i >= 0; i--)
+                {
+                    if (ThreadListScopes[i].Id is CurrentFolderScopeId or RepositoryWorktreesScopeId)
+                    {
+                        ThreadListScopes.RemoveAt(i);
+                    }
+                }
                 if (scopes.CurrentFolder is not null)
                 {
                     ThreadListScopes.Add(new ThreadListScopeOption(CurrentFolderScopeId, IsJapaneseUi ? "現在の作業フォルダー" : "Current working folder"));
@@ -98,6 +209,7 @@ public sealed partial class ChatViewModel
                 {
                     ThreadListScopes.Add(new ThreadListScopeOption(RepositoryWorktreesScopeId, IsJapaneseUi ? "同じリポジトリのワークツリー" : "Same repository worktrees"));
                 }
+                OnPropertyChanged(nameof(SelectedThreadListScopeId));
             }).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
@@ -108,10 +220,21 @@ public sealed partial class ChatViewModel
             // All stays available, and the next time the history opens tries again.
             ExtensionDiagnostics.Write($"History scope lookup failed ({ex.GetType().Name}).");
         }
+        finally
+        {
+            lock (threadHistoryStateGate)
+            {
+                if (ReferenceEquals(pendingScopeLookup, lookup))
+                {
+                    pendingScopeLookup = null;
+                }
+            }
+        }
     }
 
     private async Task ApplyThreadListScopeAsync(string scopeId, long selectionGeneration)
     {
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             bool applied = false;
@@ -130,6 +253,7 @@ public sealed partial class ChatViewModel
                     {
                         threadListWorkingDirectories = scopeId switch
                         {
+                            CurrentSolutionScopeId => null,
                             CurrentFolderScopeId when threadListScopes?.CurrentFolder is { } folder => [folder],
                             RepositoryWorktreesScopeId when threadListScopes is { WorktreeFolders.Count: >= MinimumWorktreesForScope } scopes => scopes.WorktreeFolders.ToArray(),
                             _ => null,
@@ -139,8 +263,12 @@ public sealed partial class ChatViewModel
                     }
                 }
                 CancelRetiredHistorySearch(retiredSearch);
+                ApplySolutionHistoryBoundary();
                 nextCursor = null;
+                historyHasAdditionalPages = false;
+                HistoryListMetrics? cached = PresentCachedHistory();
                 RaiseCommandStates();
+                LogHistoryPresentation("history_scope_presented", start, cached);
                 applied = true;
             }).ConfigureAwait(false);
 
@@ -188,26 +316,6 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private async Task ReloadPendingThreadListAsync()
-    {
-        if (Interlocked.Exchange(ref threadListReloadPending, 0) != 0)
-        {
-            await ReloadThreadsAsync().ConfigureAwait(false);
-        }
-    }
-
-    // Filtering never closes the open conversation, so its row stays even outside the scope.
-    private void KeepSelectedThreadRow()
-    {
-        if (threadListWorkingDirectories is not null
-            && selectedThread is { } selected
-            && string.IsNullOrWhiteSpace(selected.LinkedParentThreadId)
-            && !Threads.Any(thread => string.Equals(thread.Id, selected.Id, StringComparison.Ordinal)))
-        {
-            Threads.Insert(0, selected);
-        }
-    }
-
     private static void CancelRetiredHistorySearch(CancellationTokenSource? retiredSearch)
     {
         try
@@ -222,23 +330,39 @@ public sealed partial class ChatViewModel
 
     private void ResetThreadListScope()
     {
+        Interlocked.Increment(ref threadListScopeSelectionGeneration);
         threadListScopes = null;
-        threadListScopesOwner = null;
+        lock (threadHistoryStateGate)
+        {
+            completedScopeLookup = null;
+            pendingScopeLookup = null;
+            historyHasAdditionalPages = false;
+        }
+        InvalidateHistorySummaryCache();
+        Interlocked.Exchange(ref historyRefreshDeferredForAccount, 0);
+        originHistoryRequested = false;
+        historyAccountRefreshPending = false;
+        historySignInPending = false;
         CancellationTokenSource? retiredSearch;
         lock (threadHistoryStateGate)
         {
             lock (historySearchCancellationGate)
             {
                 threadListWorkingDirectories = null;
+                nextCursor = null;
                 Interlocked.Increment(ref threadListScopeGeneration);
                 retiredSearch = RetireHistorySearchAndAdvanceGenerationLocked();
             }
         }
         CancelRetiredHistorySearch(retiredSearch);
-        Volatile.Write(ref threadListReloadPending, 0);
-        ThreadListScopes.Clear();
-        ThreadListScopes.Add(new ThreadListScopeOption(AllConversationsScopeId, IsJapaneseUi ? "すべて" : "All"));
-        selectedThreadListScopeId = AllConversationsScopeId;
-        OnPropertyChanged(nameof(SelectedThreadListScopeId));
+        RetireHistoryRequests();
+        SelectDefaultHistoryScope();
+        for (int i = ThreadListScopes.Count - 1; i >= 0; i--)
+        {
+            if (ThreadListScopes[i].Id is CurrentFolderScopeId or RepositoryWorktreesScopeId)
+            {
+                ThreadListScopes.RemoveAt(i);
+            }
+        }
     }
 }

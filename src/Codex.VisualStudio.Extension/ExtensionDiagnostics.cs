@@ -59,8 +59,9 @@ internal static partial class ExtensionDiagnostics
         string direction = "local",
         long? correlationId = null,
         string? outcome = null,
-        double? elapsedMilliseconds = null)
-        => EventWriter?.Write(eventName, stage, direction, correlationId, outcome, elapsedMilliseconds);
+        double? elapsedMilliseconds = null,
+        HistoryListMetrics? history = null)
+        => EventWriter?.Write(eventName, stage, direction, correlationId, outcome, elapsedMilliseconds, history);
 
     internal static IDisposable CaptureWrites(Action<string> sink)
     {
