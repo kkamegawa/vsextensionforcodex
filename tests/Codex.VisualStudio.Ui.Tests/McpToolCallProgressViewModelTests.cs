@@ -290,8 +290,7 @@ public sealed partial class ViewModelTests
 
         Assert.AreSame(card, viewModel.Items.Single(item => item.ItemId == "mcp-item"));
         Assert.AreEqual("MCP fixture / search (completed).", card.Text.TrimEnd('\r', '\n'));
-        Assert.AreEqual(1000, card.StartedAtMs);
-        Assert.AreEqual(2500, card.CompletedAtMs);
+        Assert.AreEqual(ChatItemViewModel.FormatTiming(1000, 2500), card.TimingText);
         Assert.IsTrue(card.IsHistoryCompleted);
         Assert.AreEqual(string.Empty, card.McpToolCallProgressText);
     }
@@ -327,8 +326,7 @@ public sealed partial class ViewModelTests
         ChatItemViewModel card = viewModel.Items.Single(item => item.ItemId == "mcp-item");
         Assert.AreEqual(LocalizedStrings.Get("McpTool.Role"), card.Role);
         Assert.AreEqual(completionText, card.Text.TrimEnd('\r', '\n'));
-        Assert.AreEqual(1000, card.StartedAtMs);
-        Assert.AreEqual(2500, card.CompletedAtMs);
+        Assert.AreEqual(ChatItemViewModel.FormatTiming(1000, 2500), card.TimingText);
         Assert.IsTrue(card.IsMcpToolCall);
         Assert.IsTrue(card.IsHistoryCompleted);
     }
