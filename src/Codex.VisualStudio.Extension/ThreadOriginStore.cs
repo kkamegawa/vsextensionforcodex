@@ -12,16 +12,21 @@ internal sealed class ThreadOriginStore
 {
     private const int FormatVersion = 1;
     private const int MaximumRecordBytes = 16 * 1024;
+    private const int MaximumMissingCacheEntries = 1024;
     private const string Domain = "Codex.VisualStudio.ThreadOrigin/v1";
+    private static readonly TimeSpan MissingCacheLifetime = TimeSpan.FromSeconds(2);
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { MaxDepth = 4 };
 
     private readonly Lock gate = new();
     private readonly Dictionary<string, string?> cache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> missingCache = new(StringComparer.Ordinal);
+    private readonly TimeProvider timeProvider;
     private readonly string? root;
 
-    internal ThreadOriginStore(string? directory = null)
+    internal ThreadOriginStore(string? directory = null, TimeProvider? timeProvider = null)
     {
+        this.timeProvider = timeProvider ?? TimeProvider.System;
         string applicationData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         root = directory ?? (string.IsNullOrWhiteSpace(applicationData)
             ? null
@@ -43,8 +48,19 @@ internal sealed class ThreadOriginStore
                 return cached;
             }
 
+            if (IsMissingCached(key))
+            {
+                return null;
+            }
+
             string? recordPath = GetRecordPath(key);
-            return recordPath is null || !File.Exists(recordPath) ? null : ReadAndCache(recordPath, key);
+            if (recordPath is null || !File.Exists(recordPath))
+            {
+                CacheMissing(key);
+                return null;
+            }
+
+            return ReadAndCache(recordPath, key);
         }
     }
 
@@ -58,6 +74,7 @@ internal sealed class ThreadOriginStore
 
         lock (gate)
         {
+            missingCache.Remove(key);
             if (cache.ContainsKey(key))
             {
                 return;
@@ -110,6 +127,32 @@ internal sealed class ThreadOriginStore
                 }
             }
         }
+    }
+
+    private bool IsMissingCached(string key)
+    {
+        if (!missingCache.TryGetValue(key, out long storedAt))
+        {
+            return false;
+        }
+
+        if (timeProvider.GetElapsedTime(storedAt) < MissingCacheLifetime)
+        {
+            return true;
+        }
+
+        missingCache.Remove(key);
+        return false;
+    }
+
+    private void CacheMissing(string key)
+    {
+        if (!missingCache.ContainsKey(key) && missingCache.Count >= MaximumMissingCacheEntries)
+        {
+            missingCache.Clear();
+        }
+
+        missingCache[key] = timeProvider.GetTimestamp();
     }
 
     private string? GetRecordPath(string key)

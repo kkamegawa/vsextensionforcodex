@@ -15686,6 +15686,8 @@ public sealed partial class ViewModelTests
 
         public ThreadSectionsResult ThreadSectionsResult { get; set; } = new();
 
+        public Func<GetThreadListScopesRequest, CancellationToken, Task<ThreadSectionsResult>>? ListThreadSectionsHandler { get; set; }
+
         public bool PreserveThreadManagementResultOwner { get; set; }
 
         public int ListThreadSectionsCallCount => Volatile.Read(ref listThreadSectionsCallCount);
@@ -16021,6 +16023,11 @@ public sealed partial class ViewModelTests
         public Task<ThreadSectionsResult> ListThreadSectionsAsync(GetThreadListScopesRequest request, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref listThreadSectionsCallCount);
+            if (ListThreadSectionsHandler is { } handler)
+            {
+                return handler(request, cancellationToken);
+            }
+
             ThreadSectionsResult source = ThreadSectionsResult;
             var result = new ThreadSectionsResult
             {

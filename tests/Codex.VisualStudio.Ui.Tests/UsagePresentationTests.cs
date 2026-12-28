@@ -475,10 +475,22 @@ public sealed class UsagePresentationTests
             .Single(value => value.Attribute("AutomationProperties.Name")?.Value == "{Binding ThreadListScopeAutomationName}");
         Assert.AreEqual("{Binding ThreadListScopes}", scopePicker.Attribute("ItemsSource")?.Value);
         Assert.AreEqual("DisplayText", scopePicker.Attribute("DisplayMemberPath")?.Value);
-        Assert.AreEqual("{Binding SelectedThreadListScope, Mode=TwoWay}", scopePicker.Attribute("SelectedItem")?.Value);
+        Assert.AreEqual("Id", scopePicker.Attribute("SelectedValuePath")?.Value);
+        AssertHistorySelectorBindsWhenVisibleAndPopulated(
+            scopePicker, "{Binding SelectedThreadListScopeId, Mode=TwoWay}", presentation);
+        Assert.IsNull(scopePicker.Attribute("SelectedItem"),
+            "The selector writes the stable scope id back to the view model instead of deserializing an option object.");
         Assert.AreEqual("{Binding ThreadListScopeToolTipText}", scopePicker.Attribute("ToolTip")?.Value);
         Assert.AreEqual("{Binding ThreadListScopeAutomationName}", scopePicker.Attribute("AutomationProperties.Name")?.Value);
         Assert.AreEqual("{Binding ThreadListScopeHelpText}", scopePicker.Attribute("AutomationProperties.HelpText")?.Value);
+
+        XElement sectionPicker = historyPanel.Descendants(presentation + "ComboBox")
+            .Single(value => value.Attribute("AutomationProperties.Name")?.Value == "{Binding ThreadSectionsAutomationName}");
+        Assert.AreEqual("{Binding ThreadSections}", sectionPicker.Attribute("ItemsSource")?.Value);
+        Assert.AreEqual("Name", sectionPicker.Attribute("DisplayMemberPath")?.Value);
+        Assert.AreEqual("Id", sectionPicker.Attribute("SelectedValuePath")?.Value);
+        AssertHistorySelectorBindsWhenVisibleAndPopulated(
+            sectionPicker, "{Binding SelectedThreadSectionId, Mode=TwoWay}", presentation);
 
         XElement mutationConfirmation = historyPanel.Descendants(presentation + "Border")
             .Single(value => value.Attribute("Visibility")?.Value == "{Binding IsThreadMutationConfirmationOpen, Converter={StaticResource BoolToVis}}");
@@ -508,4 +520,29 @@ public sealed class UsagePresentationTests
 
     private static RateLimitsResult Result(RateLimitInfo rateLimit)
         => new() { RateLimits = rateLimit };
+
+    private static void AssertHistorySelectorBindsWhenVisibleAndPopulated(
+        XElement selector, string expectedBinding, XNamespace presentation)
+    {
+        Assert.IsNull(selector.Attribute("SelectedValue"),
+            "The SelectedValue binding must stay inactive while its history control is hidden or empty.");
+        XElement style = selector.Element(presentation + "ComboBox.Style")?
+            .Element(presentation + "Style")
+            ?? throw new AssertFailedException("The history selector must define a style.");
+        XElement trigger = style.Element(presentation + "Style.Triggers")?
+            .Elements(presentation + "MultiTrigger")
+            .Single()
+            ?? throw new AssertFailedException("The history selector must use one readiness trigger.");
+        var conditions = trigger.Elements(presentation + "MultiTrigger.Conditions")
+            .Elements(presentation + "Condition")
+            .Select(condition => (Property: condition.Attribute("Property")?.Value, Value: condition.Attribute("Value")?.Value))
+            .ToArray();
+        CollectionAssert.AreEquivalent(
+            new[] { (Property: "IsVisible", Value: "True"), (Property: "HasItems", Value: "True") },
+            conditions);
+
+        XElement selectedValueSetter = trigger.Elements(presentation + "Setter")
+            .Single(setter => setter.Attribute("Property")?.Value == "SelectedValue");
+        Assert.AreEqual(expectedBinding, selectedValueSetter.Attribute("Value")?.Value);
+    }
 }
