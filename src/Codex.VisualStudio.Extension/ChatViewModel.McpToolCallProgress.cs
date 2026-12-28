@@ -16,9 +16,8 @@ public sealed partial class ChatViewModel
             item.IsHistoryCompleted = false;
             item.SetMcpToolCallProgress(historyItem.McpToolCallProgressText);
         }
-        else if (item.IsMcpToolCall)
+        else
         {
-            item.IsHistoryCompleted = true;
             item.SetMcpToolCallProgress(null);
             item.IsHistoryCompleted = true;
         }

@@ -10015,7 +10015,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
             cwd = normalizedCwd.Value;
         }
 
-        var workspaceRoots = new List<string>();
+        var workspaceRoots = new List<ServerPath>();
         if (!value.TryGetProperty("workspaceRoots", out JsonElement rootsValue)
             || rootsValue.ValueKind != JsonValueKind.Array
             || rootsValue.GetArrayLength() > MaxMessageFileEnvironmentRoots)
@@ -10032,12 +10032,15 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
                 return snapshot;
             }
 
-            workspaceRoots.Add(normalizedRoot.Value);
+            workspaceRoots.Add(normalizedRoot);
         }
 
         snapshot.EnvironmentId = environmentId;
         snapshot.Cwd = cwd;
-        snapshot.WorkspaceRoots = workspaceRoots.Distinct(StringComparer.Ordinal).ToArray();
+        snapshot.WorkspaceRoots = workspaceRoots
+            .DistinctBy(static root => root.IdentityValue, StringComparer.Ordinal)
+            .Select(static root => root.Value)
+            .ToArray();
         snapshot.IsValid = true;
         return snapshot;
     }
