@@ -334,6 +334,8 @@ internal static class DeliveredPromptHistoryProjectionReader
             if (line.StartsWith("Automation ID:", StringComparison.Ordinal)
                 || line.StartsWith("Automation memory:", StringComparison.Ordinal)
                 || line.StartsWith("Automation:", StringComparison.Ordinal)
+                || line.StartsWith("<heartbeat", StringComparison.Ordinal)
+                || line.StartsWith("</heartbeat>", StringComparison.Ordinal)
                 || line.StartsWith("<automation_id", StringComparison.Ordinal)
                 || line.StartsWith("<current_time_iso", StringComparison.Ordinal)
                 || line.StartsWith("<codex_delegation", StringComparison.Ordinal)
@@ -376,6 +378,8 @@ internal static class DeliveredPromptHistoryProjectionReader
         markerCount += line.IndexOf("Automation memory:", StringComparison.Ordinal) >= 0 ? 1 : 0;
         markerCount += line.IndexOf("Automation:", StringComparison.Ordinal) >= 0 ? 1 : 0;
         markerCount += line.IndexOf("Last run:", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("<heartbeat", StringComparison.Ordinal) >= 0 ? 1 : 0;
+        markerCount += line.IndexOf("</heartbeat>", StringComparison.Ordinal) >= 0 ? 1 : 0;
         markerCount += line.IndexOf("<automation_id", StringComparison.Ordinal) >= 0 ? 1 : 0;
         markerCount += line.IndexOf("<current_time_iso", StringComparison.Ordinal) >= 0 ? 1 : 0;
         markerCount += line.IndexOf("<codex_delegation", StringComparison.Ordinal) >= 0 ? 1 : 0;
@@ -387,6 +391,8 @@ internal static class DeliveredPromptHistoryProjectionReader
             || line.IndexOf("Automation memory:", StringComparison.Ordinal) >= 0
             || line.IndexOf("Automation:", StringComparison.Ordinal) >= 0
             || line.IndexOf("Last run:", StringComparison.Ordinal) >= 0
+            || line.IndexOf("<heartbeat", StringComparison.Ordinal) >= 0
+            || line.IndexOf("</heartbeat>", StringComparison.Ordinal) >= 0
             || line.IndexOf("<automation_id", StringComparison.Ordinal) >= 0
             || line.IndexOf("<current_time_iso", StringComparison.Ordinal) >= 0
             || line.IndexOf("<codex_delegation", StringComparison.Ordinal) >= 0;
