@@ -117,16 +117,16 @@ public sealed partial class ChatViewModel
         return page is not null && !WorkspaceChanging && page.Key == CurrentHistoryKey() ? page : null;
     }
 
-    private bool PresentCachedHistory()
+    private HistoryListMetrics? PresentCachedHistory()
     {
         lock (threadHistoryStateGate)
         {
             if (GetHistoryPage() is not { } page || timeProvider.GetUtcNow() >= page.ExpiresAt)
             {
-                return false;
+                return null;
             }
 
-            ReconcileHistoryRows(page.Rows.Select(row => CopyHistorySummary(row.Summary)), trackLinkedRelationships: false);
+            int filtered = ReconcileHistoryRows(page.Rows.Select(row => CopyHistorySummary(row.Summary)), trackLinkedRelationships: false);
             foreach (CachedHistoryRow row in page.Rows)
             {
                 if (row.Sequence == GetThreadReadStateSequence(row.Summary.Id))
@@ -136,11 +136,15 @@ public sealed partial class ChatViewModel
             }
             nextCursor = page.NextCursor;
             historyHasAdditionalPages = false;
-            return true;
+            return new HistoryListMetrics(selectedThreadListScopeId, page.Rows.Length, filtered, ThreadRows.Count);
         }
     }
 
-    private static void LogHistoryTiming(string stage, long start, string? cacheStatus = null)
+    private void LogHistoryPresentation(string stage, long start, HistoryListMetrics? cached)
+        => LogHistoryTiming(stage, start, cached ?? new HistoryListMetrics(selectedThreadListScopeId, 0, 0, ThreadRows.Count),
+            cached.HasValue ? "hit" : "miss");
+
+    private static void LogHistoryTiming(string stage, long start, HistoryListMetrics? metrics, string? cacheStatus = null)
         => ExtensionDiagnostics.WriteEvent("thread/list", cacheStatus is null ? stage : $"{stage}_{cacheStatus}",
-            elapsedMilliseconds: Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+            elapsedMilliseconds: Stopwatch.GetElapsedTime(start).TotalMilliseconds, history: metrics);
 }

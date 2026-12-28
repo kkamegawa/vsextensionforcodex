@@ -1468,6 +1468,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        HistoryListMetrics? metrics = null;
         try
         {
             long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
@@ -1476,7 +1477,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             long scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
             IReadOnlyList<string>? workingDirectories = threadListWorkingDirectories;
             HistoryKey? historyKey = CurrentHistoryKey();
-            (ThreadPage first, ThreadPage page) = await ReadHistoryPageAsync(
+            (ThreadPage first, ThreadPage page, int fetched) = await ReadHistoryPageAsync(
                 owner, workingDirectories, null, scopeGeneration, historyGeneration, cancellationToken).ConfigureAwait(false);
             bool applied = false;
             IReadOnlyList<SlashCommandInvocation> canceled = Array.Empty<SlashCommandInvocation>();
@@ -1493,7 +1494,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         return;
                     }
 
-                    ReconcileHistoryRows(page.Threads);
+                    int filtered = ReconcileHistoryRows(page.Threads);
+                    metrics = new HistoryListMetrics(selectedThreadListScopeId, fetched, filtered, ThreadRows.Count);
                     CacheHistoryPages(historyKey, first, page, readStateWatermark);
                     historyHasAdditionalPages = false;
                     ApplyThreadReadStates(page, readStateWatermark);
@@ -1538,7 +1540,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         finally
         {
             bool reload = EndThreadListRequest(lease);
-            LogHistoryTiming("history_refresh_completed", start);
+            LogHistoryTiming("history_refresh_completed", start, metrics);
             await OnUiAsync(RaiseCommandStates).ConfigureAwait(false);
             if (reload)
             {
@@ -2552,23 +2554,33 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
-        IsHistoryOpen = isOpen;
         if (isOpen)
         {
-            // Ready already projected the rows. Do not replace a paged list on reopen.
-            CachedHistoryPage? page = GetHistoryPage();
-            bool expired = page is not null && timeProvider.GetUtcNow() >= page.ExpiresAt;
-            LogHistoryTiming("history_open_presented", start, page is not null && !expired ? "hit" : "miss");
+            // Recheck the live list before showing it. It may contain newer rows or additional
+            // pages, so replaying a cached first page here would discard local changes.
+            HistoryListMetrics metrics;
+            bool cacheHit;
+            lock (threadHistoryStateGate)
+            {
+                int inputCount = Threads.Count;
+                ApplySolutionHistoryBoundaryUnderLock();
+                cacheHit = GetHistoryPage() is { } page && timeProvider.GetUtcNow() < page.ExpiresAt;
+                metrics = new HistoryListMetrics(selectedThreadListScopeId, inputCount, Threads.Count, ThreadRows.Count);
+                IsHistoryOpen = true;
+            }
+            LogHistoryTiming("history_open_presented", start, metrics, cacheHit ? "hit" : "miss");
             OnThreadManagementHistoryOpened();
             _ = RefreshThreadListScopesAsync();
             if (!historyHasAdditionalPages && !IsThreadListRequestActive
-                && (expired || (page is null && originHistoryRequested && !WorkspaceChanging && CurrentHistoryKey() is not null)))
+                && !cacheHit && originHistoryRequested && !WorkspaceChanging
+                && (CurrentHistoryKey() is not null || Volatile.Read(ref historyRefreshDeferredForAccount) != 0))
             {
                 _ = ReloadThreadsAsync();
             }
         }
         else
         {
+            IsHistoryOpen = false;
             int focusGeneration = Volatile.Read(ref historyFocusGeneration);
             _ = RestoreHistoryToggleFocusAsync(focusGeneration);
         }
@@ -3855,12 +3867,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         bool isSignedIn = false;
+        bool deferHistoryUntilAccountResolved = false;
         await OnUiAsync(() =>
         {
             if (IsCurrentOwner(owner))
             {
                 UpdateAccountIfRevision(accountStatus, accountStatusRevision);
                 isSignedIn = IsUsageAvailable;
+                deferHistoryUntilAccountResolved = ShouldDeferReadyHistoryRefresh(reloadThreads);
             }
         }).ConfigureAwait(false);
         if (!IsCurrentOwner(owner))
@@ -3870,7 +3884,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         // Recovery synchronizes its own first page. Normal Ready can overlap the
         // authenticated list request with usage without delaying an open History panel.
-        Task history = reloadThreads switch
+        Task history = deferHistoryUntilAccountResolved ? Task.CompletedTask : reloadThreads switch
         {
             true => ReloadThreadsAsync(),
             false => LoadMoreAsync(),
@@ -3974,7 +3988,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
 
                 RememberOrigin(thread.Id);
-                Threads.Insert(0, thread);
+                if (IsInHistoryScope(thread))
+                {
+                    Threads.Insert(0, thread);
+                }
                 cleanApprovalThreads.Add(thread.Id);
                 if (sourceGeneration != Interlocked.Read(ref selectedThreadGeneration)
                     || !string.Equals(sourceThreadId, SelectedThread?.Id, StringComparison.Ordinal)
@@ -5880,6 +5897,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        HistoryListMetrics? metrics = null;
         try
         {
             await OnUiAsync(RaiseCommandStates).ConfigureAwait(false);
@@ -5888,7 +5906,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             long scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
             long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
             HistoryKey? historyKey = CurrentHistoryKey();
-            (ThreadPage first, ThreadPage page) = await ReadHistoryPageAsync(
+            (ThreadPage first, ThreadPage page, int fetched) = await ReadHistoryPageAsync(
                 owner, threadListWorkingDirectories, cursor, scopeGeneration, historyGeneration, lifetime.Token).ConfigureAwait(false);
             await OnUiAsync(() =>
             {
@@ -5903,7 +5921,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         return;
                     }
 
-                    AddDistinctThreads(page.Threads, skipExisting: true);
+                    int filtered = AddDistinctThreads(page.Threads);
+                    metrics = new HistoryListMetrics(selectedThreadListScopeId, fetched, filtered, ThreadRows.Count);
                     historyHasAdditionalPages = cursor is not null;
                     if (cursor is null)
                     {
@@ -5931,7 +5950,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         finally
         {
             bool reload = EndThreadListRequest(lease);
-            LogHistoryTiming("history_refresh_completed", start);
+            LogHistoryTiming("history_refresh_completed", start, metrics);
             await OnUiAsync(RaiseCommandStates).ConfigureAwait(false);
             if (reload)
             {
@@ -5984,28 +6003,26 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void AddDistinctThreads(IEnumerable<ThreadSummary> pageThreads, bool skipExisting, bool trackLinkedRelationships = true)
+    private int AddDistinctThreads(IEnumerable<ThreadSummary> pageThreads)
     {
-        var existingIds = skipExisting
-            ? new HashSet<string>(Threads.Select(static thread => thread.Id), StringComparer.Ordinal)
-            : new HashSet<string>(StringComparer.Ordinal);
+        int filteredCount = 0;
+        var existingIds = new HashSet<string>(Threads.Select(static thread => thread.Id), StringComparer.Ordinal);
         foreach (ThreadSummary thread in pageThreads)
         {
-            if (IsSolutionScope && !BelongsToCurrentSolution(thread))
+            if (!IsInHistoryScope(thread))
             {
                 continue;
             }
 
-            if (trackLinkedRelationships)
-            {
-                TrackLinkedForkRelationship(thread);
-            }
+            filteredCount++;
+            TrackLinkedForkRelationship(thread);
 
             if (string.IsNullOrWhiteSpace(thread.LinkedParentThreadId) && existingIds.Add(thread.Id))
             {
                 Threads.Add(thread);
             }
         }
+        return filteredCount;
     }
 
     private IReadOnlyList<SlashCommandInvocation> CancelMissingThreads(OwnerSnapshot owner)
@@ -8526,7 +8543,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
             RememberOrigin(result.Thread.Id, threadId);
             TrackLinkedForkRelationship(result.Thread);
-            if (!IsSolutionScope || BelongsToCurrentSolution(result.Thread))
+            if (IsInHistoryScope(result.Thread))
             {
                 Threads.Insert(0, result.Thread);
             }
@@ -8884,7 +8901,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             : OnUiAsync(() =>
             {
                 if (IsCurrentOwner(owner)
-                    && (!IsSolutionScope || BelongsToCurrentSolution(thread))
+                    && IsInHistoryScope(thread)
                     && string.IsNullOrWhiteSpace(thread.LinkedParentThreadId)
                     && !Threads.Any(existing => string.Equals(existing.Id, thread.Id, StringComparison.Ordinal)))
                 {

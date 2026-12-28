@@ -7,7 +7,7 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed partial class ViewModelTests
 {
     [TestMethod]
-    public async Task SolutionHistoryReappliesFilterWhenAccountArrivesAfterFirstPage()
+    public async Task SolutionHistoryDefersFirstPageUntilAccountIsVerified()
     {
         using var directory = new TemporaryHistoryDirectory();
         string solution = Path.Combine(directory.Root, "example.slnx");
@@ -29,6 +29,12 @@ public sealed partial class ViewModelTests
         viewModel.OriginStore.Remember("verified", target, "saved", solution);
         await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(solution, directory.Root));
         Assert.AreEqual(0, viewModel.Threads.Count);
+        Assert.AreEqual(0, bridge.ListThreadsCallCount,
+            "The initial Ready refresh should wait for the account owner before paging solution history.");
+
+        await viewModel.RefreshReadyStateAsync(reloadThreads: false);
+        Assert.AreEqual(0, bridge.ListThreadsCallCount,
+            "A Ready Load more request should also wait for account verification.");
 
         await bridge.PublishAccountAsync(new AccountStatus
         {
@@ -36,8 +42,141 @@ public sealed partial class ViewModelTests
             RecoveryOwnerIdentity = "verified",
         }, ready);
 
+        await WaitForAsync(() => viewModel.Threads.Any(thread => thread.Id == "saved"));
+        Assert.AreEqual(2, bridge.ListThreadsCallCount,
+            "Account verification should resume one solution refresh across its two needed pages.");
+        Assert.IsNull(bridge.ThreadListRequests.First().Cursor);
+        Assert.AreEqual("more", bridge.ThreadListRequests.Last().Cursor);
         Assert.AreEqual("saved", viewModel.Threads.Single().Id);
         Assert.AreEqual("example.slnx", viewModel.ThreadRows.Single().OriginLabel);
+    }
+
+    [TestMethod]
+    [DataRow(AccountState.SignedIn)]
+    [DataRow(AccountState.Unavailable)]
+    public async Task SessionOnlyAccountCheckPreservesManuallyLoadedHistoryPages(AccountState state)
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        var ready = new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            Target = new ConnectionTargetSnapshot { Kind = ConnectionTargetKind.Local },
+        };
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(ready),
+            AccountStatusResult = new AccountStatus { State = AccountState.Checking },
+            ListThreadsHandler = (cursor, _) => Task.FromResult(cursor is null
+                ? new ThreadPage { Threads = [new ThreadSummary { Id = "recent" }], NextCursor = "more" }
+                : new ThreadPage { Threads = [new ThreadSummary { Id = "older" }] }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(directory.Root, directory.Root));
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        await RunCommandAsync(vm.LoadMoreCommand);
+        Assert.AreEqual(2, vm.ThreadRows.Count);
+
+        await bridge.PublishAccountAsync(new AccountStatus { State = state }, ready);
+        Assert.AreEqual(2, bridge.ListThreadsCallCount);
+        Assert.AreEqual("recent,older", string.Join(",", vm.ThreadRows.Select(row => row.Id)));
+    }
+
+    [TestMethod]
+    public async Task UnavailableAfterInteractiveSignInRefreshesOpenHistoryWithoutDeferredPrefetch()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        var ready = new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            Target = new ConnectionTargetSnapshot { Kind = ConnectionTargetKind.Local },
+        };
+        string id = "previous";
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(ready),
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn },
+            ListThreadsHandler = (_, _) => Task.FromResult(new ThreadPage { Threads = [new ThreadSummary { Id = id }] }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(directory.Root, directory.Root));
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        Assert.AreEqual("previous", vm.ThreadRows.Single().Id);
+
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SigningIn }, ready);
+        Assert.AreEqual(0, vm.ThreadRows.Count);
+        id = "refreshed";
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.Unavailable }, ready);
+        await WaitForAsync(() => vm.ThreadRows.Any(row => row.Id == "refreshed"));
+        Assert.AreEqual("refreshed", vm.ThreadRows.Single().Id);
+    }
+
+    [TestMethod]
+    public async Task SessionOnlySignInDiscardsPagesLoadedBeforeSignInCompletes()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        var ready = new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            Target = new ConnectionTargetSnapshot { Kind = ConnectionTargetKind.Local },
+        };
+        bool signedIn = false;
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(ready),
+            AccountStatusResult = new AccountStatus { State = AccountState.SigningIn },
+            ListThreadsHandler = (cursor, _) => Task.FromResult(signedIn
+                ? new ThreadPage { Threads = [new ThreadSummary { Id = "new-account" }] }
+                : cursor is null
+                    ? new ThreadPage { Threads = [new ThreadSummary { Id = "recent" }], NextCursor = "more" }
+                    : new ThreadPage { Threads = [new ThreadSummary { Id = "older" }] }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(directory.Root, directory.Root));
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        await RunCommandAsync(vm.LoadMoreCommand);
+        Assert.AreEqual(2, vm.ThreadRows.Count);
+
+        signedIn = true;
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn }, ready);
+        await WaitForAsync(() => vm.ThreadRows.Any(row => row.Id == "new-account"));
+        Assert.AreEqual("new-account", vm.ThreadRows.Single().Id);
+        Assert.IsNull(bridge.ThreadListRequests.Last().Cursor);
+    }
+
+    [TestMethod]
+    public async Task OpeningHistoryWhileAccountCheckIsPendingStartsAnUncachedLiveRead()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        string solution = Path.Combine(directory.Root, "example.slnx");
+        var target = new ConnectionTargetSnapshot { Kind = ConnectionTargetKind.Local };
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(new WorkerStatus { State = WorkerConnectionState.Ready, Target = target }),
+            AccountStatusResult = new AccountStatus { State = AccountState.Checking },
+            ListThreadsHandler = (_, _) => Task.FromResult(new ThreadPage
+            {
+                Threads = [new ThreadSummary { Id = "unknown-while-checking" }],
+            }),
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()))
+        {
+            OriginStore = new ThreadOriginStore(directory.Root),
+        };
+
+        await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(solution, directory.Root));
+        Assert.AreEqual(0, bridge.ListThreadsCallCount);
+        await RunCommandAsync(viewModel.ToggleHistoryCommand);
+        await WaitForAsync(() => bridge.ListThreadsCallCount > 0);
+
+        Assert.IsTrue(viewModel.IsHistoryOpen);
+        Assert.AreEqual(1, bridge.ListThreadsCallCount,
+            "Opening History explicitly should fetch a live page even while account verification is unresolved.");
+        Assert.AreEqual(0, viewModel.ThreadRows.Count,
+            "The current-solution scope should keep rows with unknown origins hidden.");
     }
 
     [TestMethod]
@@ -161,12 +300,11 @@ public sealed partial class ViewModelTests
         ThreadListScopeOption all = vm.ThreadListScopes.Single();
         await vm.ObserveWorkspaceAsync(solution);
         await RunCommandAsync(vm.ToggleHistoryCommand);
-        ThreadListScopeOption current = vm.ThreadListScopes.Single(option => option.Id == ChatViewModel.CurrentSolutionScopeId);
-        Assert.AreSame(current, vm.SelectedThreadListScope);
+        Assert.AreEqual(ChatViewModel.CurrentSolutionScopeId, vm.SelectedThreadListScopeId);
         Assert.AreSame(all, vm.ThreadListScopes.Single(option => option.Id == ChatViewModel.AllConversationsScopeId));
         foreach (bool reset in new[] { false, true })
         {
-            vm.SelectedThreadListScope = all;
+            vm.SelectedThreadListScopeId = ChatViewModel.AllConversationsScopeId;
             ThreadHistoryRowViewModel stale = vm.ThreadRows.Single(row => row.Id == "other");
             vm.SelectedThreadRow = stale;
             vm.IsHistoryDetailsExpanded = true;
@@ -181,13 +319,13 @@ public sealed partial class ViewModelTests
             }
             else
             {
-                vm.SelectedThreadListScope = current;
+                vm.SelectedThreadListScopeId = ChatViewModel.CurrentSolutionScopeId;
             }
             failRefresh = false;
-            vm.SelectedThreadListScope = null;
+            vm.SelectedThreadListScopeId = null!;
             vm.SelectedThreadRow = stale;
             await RunCommandAsync(vm.OriginJoinCommand, prompt);
-            Assert.AreSame(current, vm.SelectedThreadListScope);
+            Assert.AreEqual(ChatViewModel.CurrentSolutionScopeId, vm.SelectedThreadListScopeId);
             Assert.AreEqual("current", vm.ThreadRows.Single().Id);
             Assert.IsNull(vm.SelectedThread);
             Assert.IsNull(vm.SelectedThreadRow);
@@ -197,7 +335,7 @@ public sealed partial class ViewModelTests
             Assert.IsNull(bridge.LastResumedThreadId);
         }
 
-        vm.SelectedThreadListScope = all;
+        vm.SelectedThreadListScopeId = ChatViewModel.AllConversationsScopeId;
         vm.SelectedThreadRow = vm.ThreadRows.Single(row => row.Id == "other");
         await RunCommandAsync(vm.JoinThreadCommand);
         await RunCommandAsync(vm.OriginJoinCommand, vm.OriginConfirmationId);
@@ -206,7 +344,7 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(vm.HasOriginBanner);
         Assert.IsFalse(vm.ShowHistoryDetails);
         Assert.AreEqual("current", vm.ThreadRows.Single().Id);
-        Assert.AreSame(current, vm.SelectedThreadListScope);
+        Assert.AreEqual(ChatViewModel.CurrentSolutionScopeId, vm.SelectedThreadListScopeId);
     }
 
     [TestMethod]

@@ -2021,7 +2021,7 @@ public sealed partial class ChatViewModel
 
     private void OnThreadManagementHistoryOpened()
     {
-        OnPropertyChanged(nameof(SelectedThreadListScope));
+        OnPropertyChanged(nameof(SelectedThreadListScopeId));
         _ = LoadThreadSectionsAsync();
     }
 

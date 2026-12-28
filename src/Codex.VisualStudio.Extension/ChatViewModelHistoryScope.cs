@@ -61,7 +61,7 @@ public sealed partial class ChatViewModel
         }
 
         selectedThreadListScopeId = CurrentSolutionPath is null ? AllConversationsScopeId : CurrentSolutionScopeId;
-        OnPropertyChanged(nameof(SelectedThreadListScope));
+        OnPropertyChanged(nameof(SelectedThreadListScopeId));
         OnPropertyChanged(nameof(ShowHistoryDetails));
         if (CurrentSolutionPath is null && solution is not null)
         {
@@ -69,7 +69,17 @@ public sealed partial class ChatViewModel
         }
     }
 
+    private bool IsInHistoryScope(ThreadSummary thread) => !IsSolutionScope || BelongsToCurrentSolution(thread);
+
     private void ApplySolutionHistoryBoundary()
+    {
+        lock (threadHistoryStateGate)
+        {
+            ApplySolutionHistoryBoundaryUnderLock();
+        }
+    }
+
+    private void ApplySolutionHistoryBoundaryUnderLock()
     {
         if (IsSolutionScope)
         {
@@ -89,7 +99,7 @@ public sealed partial class ChatViewModel
                 IsHistoryDetailsExpanded = false;
             }
 
-            if (Threads.Count > 0 && !Threads.Any(BelongsToCurrentSolution))
+            if (Threads.Count > 0 && !Threads.Any(IsInHistoryScope))
             {
                 Threads.Clear();
             }
@@ -97,7 +107,7 @@ public sealed partial class ChatViewModel
             {
                 for (int i = Threads.Count - 1; i >= 0; i--)
                 {
-                    if (!BelongsToCurrentSolution(Threads[i]))
+                    if (!IsInHistoryScope(Threads[i]))
                     {
                         Threads.RemoveAt(i);
                     }
@@ -108,8 +118,7 @@ public sealed partial class ChatViewModel
     }
 
     [DataMember]
-    public bool ShowHistoryDetails => SelectedThread is { } selected
-        && (!IsSolutionScope || BelongsToCurrentSolution(selected));
+    public bool ShowHistoryDetails => SelectedThread is { } selected && IsInHistoryScope(selected);
 
     [DataMember]
     public string ThreadListScopeToolTipText => IsJapaneseUi ? "会話履歴の表示範囲を選択" : "Conversations to list";
@@ -119,34 +128,27 @@ public sealed partial class ChatViewModel
     public string ThreadListScopeHelpText => IsJapaneseUi ? "履歴一覧に表示する会話の範囲を選択します。" : "Choose which conversations the history lists.";
 
     [DataMember]
-    public ThreadListScopeOption? SelectedThreadListScope
-    {
-        get => ThreadListScopes.FirstOrDefault(option => option.Id == selectedThreadListScopeId);
-        set
-        {
-            if (value is null || !ThreadListScopes.Contains(value))
-            {
-                // A late deselection must not broaden the scope to All.
-                OnPropertyChanged(nameof(SelectedThreadListScope));
-                return;
-            }
-
-            SelectedThreadListScopeId = value.Id;
-        }
-    }
-
-    internal string SelectedThreadListScopeId
+    public string SelectedThreadListScopeId
     {
         get => selectedThreadListScopeId;
         set
         {
-            if (ThreadListScopes.Any(option => option.Id == value)
-                && SetProperty(ref selectedThreadListScopeId, value))
+            // Remote UI can echo a deselection while it updates the available options.
+            if (value == selectedThreadListScopeId)
             {
-                OnPropertyChanged(nameof(SelectedThreadListScope));
-                long selectionGeneration = Interlocked.Increment(ref threadListScopeSelectionGeneration);
-                _ = ApplyThreadListScopeAsync(value, selectionGeneration);
+                return;
             }
+            if (string.IsNullOrWhiteSpace(value) || !ThreadListScopes.Any(option => option.Id == value)
+                || (value == CurrentSolutionScopeId && CurrentSolutionPath is null))
+            {
+                OnPropertyChanged(nameof(SelectedThreadListScopeId));
+                return;
+            }
+
+            long selectionGeneration = Interlocked.Increment(ref threadListScopeSelectionGeneration);
+            selectedThreadListScopeId = value;
+            OnPropertyChanged(nameof(SelectedThreadListScopeId));
+            _ = ApplyThreadListScopeAsync(value, selectionGeneration);
         }
     }
 
@@ -197,7 +199,7 @@ public sealed partial class ChatViewModel
                 {
                     ThreadListScopes.Add(new ThreadListScopeOption(RepositoryWorktreesScopeId, IsJapaneseUi ? "同じリポジトリのワークツリー" : "Same repository worktrees"));
                 }
-                OnPropertyChanged(nameof(SelectedThreadListScope));
+                OnPropertyChanged(nameof(SelectedThreadListScopeId));
             }).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
@@ -254,9 +256,9 @@ public sealed partial class ChatViewModel
                 ApplySolutionHistoryBoundary();
                 nextCursor = null;
                 historyHasAdditionalPages = false;
-                bool cached = PresentCachedHistory();
+                HistoryListMetrics? cached = PresentCachedHistory();
                 RaiseCommandStates();
-                LogHistoryTiming("history_scope_presented", start, cached ? "hit" : "miss");
+                LogHistoryPresentation("history_scope_presented", start, cached);
                 applied = true;
             }).ConfigureAwait(false);
 
@@ -327,8 +329,10 @@ public sealed partial class ChatViewModel
             historyHasAdditionalPages = false;
         }
         InvalidateHistorySummaryCache();
+        Interlocked.Exchange(ref historyRefreshDeferredForAccount, 0);
         originHistoryRequested = false;
         historyAccountRefreshPending = false;
+        historySignInPending = false;
         CancellationTokenSource? retiredSearch;
         lock (threadHistoryStateGate)
         {

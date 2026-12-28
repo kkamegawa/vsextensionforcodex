@@ -6,21 +6,23 @@ public sealed partial class ChatViewModel
 {
     private bool reconcilingHistoryRows;
 
-    private void ReconcileHistoryRows(IEnumerable<ThreadSummary> summaries, bool trackLinkedRelationships = true)
+    private int ReconcileHistoryRows(IEnumerable<ThreadSummary> summaries, bool trackLinkedRelationships = true)
     {
         ArgumentNullException.ThrowIfNull(summaries);
 
         lock (threadHistoryStateGate)
         {
+            int filteredCount = 0;
             var desired = new List<ThreadSummary>();
             var desiredIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (ThreadSummary thread in summaries)
             {
-                if (IsSolutionScope && !BelongsToCurrentSolution(thread))
+                if (!IsInHistoryScope(thread))
                 {
                     continue;
                 }
 
+                filteredCount++;
                 if (trackLinkedRelationships)
                 {
                     TrackLinkedForkRelationship(thread);
@@ -88,6 +90,7 @@ public sealed partial class ChatViewModel
             }
 
             OnPropertyChanged(nameof(SelectedThreadRow));
+            return filteredCount;
         }
     }
 }

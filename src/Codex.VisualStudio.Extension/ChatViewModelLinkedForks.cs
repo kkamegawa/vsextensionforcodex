@@ -367,7 +367,10 @@ public sealed partial class ChatViewModel
                     if (parent is null)
                     {
                         parent = read.Thread;
-                        Threads.Insert(0, parent);
+                        if (IsInHistoryScope(parent))
+                        {
+                            Threads.Insert(0, parent);
+                        }
                     }
 
                     inserted = true;

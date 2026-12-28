@@ -189,10 +189,24 @@ public sealed partial class ChatViewModel
                 return;
             }
 
+            if (!IsInHistoryScope(target))
+            {
+                IsHistoryOpen = true;
+                HistoryStatusText = IsJapaneseUi
+                    ? "この会話は現在のソリューションの履歴に含まれていません。表示範囲を「すべて」に切り替えてください。"
+                    : "This conversation is outside the current solution history. Switch the scope to All to find it.";
+                return;
+            }
+
             // Resolve every parent before changing selection. A missing or inaccessible parent
             // therefore leaves the current conversation and its draft untouched.
             foreach (ThreadSummary summary in chain.AsEnumerable().Reverse())
             {
+                if (!IsInHistoryScope(summary))
+                {
+                    continue;
+                }
+
                 int existingIndex = -1;
                 for (int index = 0; index < Threads.Count; index++)
                 {

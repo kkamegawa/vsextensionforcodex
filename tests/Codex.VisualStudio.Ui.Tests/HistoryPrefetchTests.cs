@@ -105,7 +105,7 @@ public sealed partial class ViewModelTests
 
         ThreadListScopeOption allScope = viewModel.ThreadListScopes.Single(
             option => option.Id == ChatViewModel.AllConversationsScopeId);
-        viewModel.SelectedThreadListScope = allScope;
+        viewModel.SelectedThreadListScopeId = allScope.Id;
         try
         {
             await WaitForAsync(() => bridge.ListThreadsCallCount == startupListCalls + 1);

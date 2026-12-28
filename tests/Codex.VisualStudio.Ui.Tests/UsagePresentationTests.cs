@@ -475,7 +475,10 @@ public sealed class UsagePresentationTests
             .Single(value => value.Attribute("AutomationProperties.Name")?.Value == "{Binding ThreadListScopeAutomationName}");
         Assert.AreEqual("{Binding ThreadListScopes}", scopePicker.Attribute("ItemsSource")?.Value);
         Assert.AreEqual("DisplayText", scopePicker.Attribute("DisplayMemberPath")?.Value);
-        Assert.AreEqual("{Binding SelectedThreadListScope, Mode=TwoWay}", scopePicker.Attribute("SelectedItem")?.Value);
+        Assert.AreEqual("Id", scopePicker.Attribute("SelectedValuePath")?.Value);
+        Assert.AreEqual("{Binding SelectedThreadListScopeId, Mode=TwoWay}", scopePicker.Attribute("SelectedValue")?.Value);
+        Assert.IsNull(scopePicker.Attribute("SelectedItem"),
+            "The selector writes the stable scope id back to the view model instead of deserializing an option object.");
         Assert.AreEqual("{Binding ThreadListScopeToolTipText}", scopePicker.Attribute("ToolTip")?.Value);
         Assert.AreEqual("{Binding ThreadListScopeAutomationName}", scopePicker.Attribute("AutomationProperties.Name")?.Value);
         Assert.AreEqual("{Binding ThreadListScopeHelpText}", scopePicker.Attribute("AutomationProperties.HelpText")?.Value);
