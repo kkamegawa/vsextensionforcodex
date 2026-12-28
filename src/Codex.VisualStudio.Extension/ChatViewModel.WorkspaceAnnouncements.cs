@@ -132,12 +132,12 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private Task OnWorkspaceAnnouncementsChangedAsync(WorkerNotification<ManagedWorkspaceAnnouncements> notification)
+    private Task OnWorkspaceAnnouncementsChangedAsync(IWorkerBridge eventBridge, WorkerNotification<ManagedWorkspaceAnnouncements> notification)
         => OnUiAsync(() =>
         {
             lock (announcementStateGate)
             {
-                if (!IsNotificationCurrent(notification))
+                if (!ReferenceEquals(eventBridge, bridge) || !IsNotificationCurrent(notification))
                 {
                     return;
                 }
@@ -551,6 +551,7 @@ public sealed partial class ChatViewModel
         }
 
         OwnerSnapshot owner = default;
+        IWorkerBridge source = bridge;
         AnnouncementPresentation? selected = null;
         await OnUiAsync(() =>
         {
@@ -564,25 +565,30 @@ public sealed partial class ChatViewModel
                 }
             }
         }).ConfigureAwait(false);
-        if (selected is null)
+        if (selected is null || WorkspaceChanging || !ReferenceEquals(source, bridge) || !IsCurrentOwner(owner))
         {
             return;
         }
 
         if (selected.Source == AnnouncementSource.Gateway)
         {
-            await DismissGatewayWorkspaceAnnouncementAsync(selected, owner).ConfigureAwait(false);
+            await DismissGatewayWorkspaceAnnouncementAsync(selected, owner, source).ConfigureAwait(false);
             return;
         }
 
         bool valid;
         try
         {
-            valid = await bridge.ValidateWorkspaceAnnouncementDismissalAsync(
+            valid = await source.ValidateWorkspaceAnnouncementDismissalAsync(
                 StampOwner(new DismissWorkspaceAnnouncementRequest { ActionId = selected.ActionId }, owner),
                 lifetime.Token).ConfigureAwait(false);
         }
         catch (Exception)
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(source, bridge) || !IsCurrentOwner(owner))
         {
             return;
         }
@@ -597,7 +603,7 @@ public sealed partial class ChatViewModel
         {
             lock (announcementStateGate)
             {
-                if (announcementsSuspended || announcementAwaitingSnapshot || !IsCurrentOwner(owner)
+                if (!ReferenceEquals(source, bridge) || announcementsSuspended || announcementAwaitingSnapshot || !IsCurrentOwner(owner)
                     || workspaceAnnouncements.Count == 0
                     || !string.Equals(workspaceAnnouncements[announcementIndex].ActionId, selected.ActionId, StringComparison.Ordinal))
                 {
@@ -629,12 +635,12 @@ public sealed partial class ChatViewModel
         }).ConfigureAwait(false);
     }
 
-    private async Task DismissGatewayWorkspaceAnnouncementAsync(AnnouncementPresentation selected, OwnerSnapshot owner)
+    private async Task DismissGatewayWorkspaceAnnouncementAsync(AnnouncementPresentation selected, OwnerSnapshot owner, IWorkerBridge source)
     {
         bool dismissed;
         try
         {
-            dismissed = await bridge.DismissGatewayWorkspaceAnnouncementAsync(
+            dismissed = await source.DismissGatewayWorkspaceAnnouncementAsync(
                 StampOwner(new DismissGatewayWorkspaceAnnouncementRequest
                 {
                     ScopeId = selected.GatewayScopeId!,
@@ -643,6 +649,11 @@ public sealed partial class ChatViewModel
                 lifetime.Token).ConfigureAwait(false);
         }
         catch (Exception)
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(source, bridge) || !IsCurrentOwner(owner))
         {
             return;
         }
@@ -657,7 +668,7 @@ public sealed partial class ChatViewModel
         {
             lock (announcementStateGate)
             {
-                if (announcementsSuspended || !IsCurrentOwner(owner))
+                if (!ReferenceEquals(source, bridge) || announcementsSuspended || !IsCurrentOwner(owner))
                 {
                     return;
                 }

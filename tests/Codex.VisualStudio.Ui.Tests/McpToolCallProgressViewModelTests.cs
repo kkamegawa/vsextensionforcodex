@@ -73,6 +73,61 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_DelayedMcpProgressFromRetiredWorkspaceBridgeIsIgnored()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"codex workspace mcp stale event {Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var initialBridge = new FakeWorkerBridge();
+            var replacementBridge = new FakeWorkerBridge();
+            using var viewModel = new ChatViewModel(
+                initialBridge,
+                autoConnect: false,
+                settingsStore: new MemorySettingsStore(new ExtensionSettings()),
+                bridgeFactory: () => replacementBridge);
+
+            Func<WorkerNotification<ConversationEvent>, Task> queuedInitialCallback;
+            await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(
+                Path.Combine(directory, "first.slnx"),
+                directory));
+            queuedInitialCallback = initialBridge.CaptureConversationEventHandler()
+                ?? throw new InvalidOperationException("The initial worker did not subscribe to conversation events.");
+
+            await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(
+                Path.Combine(directory, "second.slnx"),
+                directory));
+
+            await replacementBridge.PublishConversationEventAsync(new ConversationEvent
+            {
+                Kind = ConversationEventKind.ItemStarted,
+                ThreadId = "shared-thread",
+                TurnId = "shared-turn",
+                ItemId = "shared-mcp-item",
+                ItemType = "mcpToolCall",
+                McpToolCallProgressText = "Progress from the active workspace.",
+            });
+            ChatItemViewModel card = viewModel.Items.Single(item => item.ItemId == "shared-mcp-item");
+
+            await queuedInitialCallback(Notification(new ConversationEvent
+            {
+                Kind = ConversationEventKind.McpToolCallProgress,
+                ThreadId = "shared-thread",
+                TurnId = "shared-turn",
+                ItemId = "shared-mcp-item",
+                Text = "Delayed progress from the previous workspace.",
+            }));
+
+            Assert.AreEqual("Progress from the active workspace.", card.McpToolCallProgressText,
+                "A queued callback from the retired bridge must not update the replacement workspace's matching MCP item.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [TestMethod]
     [DataRow("en-US", "MCP tool", "MCP tool call started.")]
     [DataRow("ja-JP", "MCP ツール", "MCP ツール呼び出しを開始しました。")]
     public async Task ChatViewModel_McpToolCardLabelsFollowUiCulture(string cultureName, string expectedRole, string expectedStartedText)
