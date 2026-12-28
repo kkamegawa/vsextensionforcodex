@@ -15616,6 +15616,11 @@ public sealed partial class ViewModelTests
         public Task PublishWorkspaceAnnouncementsAsync(ManagedWorkspaceAnnouncements value, WorkerStatus? owner = null)
             => WorkspaceAnnouncementsChanged?.Invoke(Notification(value, owner ?? currentStatus)) ?? Task.CompletedTask;
 
+        public Func<WorkerNotification<ManagedWorkspaceAnnouncements>, Task>[] CaptureWorkspaceAnnouncementCallbacks()
+            => WorkspaceAnnouncementsChanged?.GetInvocationList()
+                .Cast<Func<WorkerNotification<ManagedWorkspaceAnnouncements>, Task>>()
+                .ToArray() ?? [];
+
         public event Func<WorkerNotification<ContextCompactionEvent>, Task>? ContextCompacted { add { } remove { } }
 
         public event Func<WorkerNotification<ReviewModeEvent>, Task>? ReviewModeChanged { add { } remove { } }
@@ -15838,6 +15843,9 @@ public sealed partial class ViewModelTests
 
         public Task PublishConversationEventAsync(ConversationEvent value, WorkerStatus? status = null)
             => ConversationEventReceived?.Invoke(Notification(value, status ?? currentStatus)) ?? Task.CompletedTask;
+
+        public Func<WorkerNotification<ConversationEvent>, Task>? CaptureConversationEventHandler()
+            => ConversationEventReceived;
 
         public Task PublishThreadReadStateChangedAsync(ThreadReadStateChangedEvent value, WorkerStatus? status = null)
             => ThreadReadStateChanged?.Invoke(Notification(value, status ?? currentStatus)) ?? Task.CompletedTask;
