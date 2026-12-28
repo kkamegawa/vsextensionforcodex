@@ -204,6 +204,79 @@ public sealed class EventDiagnosticsWriterTests
     }
 
     [TestMethod]
+    public async Task Write_ThreadListPersistsValidatedHistoryCountsWithoutConversationContent()
+    {
+        string directory = NewOutputDirectory();
+        string component = NewComponent("history");
+        try
+        {
+            await using (EventDiagnosticsWriter writer = CreateWriter(component, directory, captureAll: true))
+            {
+                writer.Write("thread/list", "history_refresh_completed", "local",
+                    elapsedMilliseconds: 12.3,
+                    history: new HistoryListMetrics("currentSolution", 25, 3, 3));
+                writer.Write("thread/list", "history_refresh_completed", "local",
+                    history: new HistoryListMetrics("all", 4, 4, 4));
+            }
+
+            EventRecordView[] records = ReadRecords(directory, component);
+            Assert.AreEqual(2, records.Length);
+            HistoryMetricsView firstHistory = records[0].History
+                ?? throw new AssertFailedException("The first thread-list event omitted its history metrics.");
+            Assert.AreEqual("currentSolution", firstHistory.Scope);
+            Assert.AreEqual(25, firstHistory.FetchedCount);
+            Assert.AreEqual(3, firstHistory.FilteredCount);
+            Assert.AreEqual(3, firstHistory.DisplayedCount);
+            Assert.AreEqual(12.3, records[0].ElapsedMilliseconds);
+            HistoryMetricsView secondHistory = records[1].History
+                ?? throw new AssertFailedException("The second thread-list event omitted its history metrics.");
+            Assert.AreEqual("all", secondHistory.Scope);
+            Assert.AreEqual(4, secondHistory.FetchedCount);
+            string json = File.ReadAllText(Directory.EnumerateFiles(directory, $"events-{component}-*.jsonl").Single());
+            using JsonDocument first = JsonDocument.Parse(json.Split('\n')[0]);
+            JsonElement history = first.RootElement.GetProperty("history");
+            CollectionAssert.AreEquivalent(new[] { "scope", "fetchedCount", "filteredCount", "displayedCount" },
+                history.EnumerateObject().Select(property => property.Name).ToArray());
+        }
+        finally
+        {
+            DeleteDirectory(directory);
+        }
+    }
+
+    [TestMethod]
+    public async Task Write_RejectsHistoryMetricsForOtherEventsAndInvalidValues()
+    {
+        string directory = NewOutputDirectory();
+        string component = NewComponent("history-invalid");
+        try
+        {
+            await using (EventDiagnosticsWriter writer = CreateWriter(component, directory, captureAll: true))
+            {
+                writer.Write("thread/list", "refresh", "local",
+                    history: new HistoryListMetrics("all", -1, 2, 2));
+                writer.Write("thread/list", "refresh", "local",
+                    history: new HistoryListMetrics("C:\\private\\solution.sln", 2, 2, 2));
+                writer.Write("thread/delete", "delete", "local",
+                    history: new HistoryListMetrics("all", 2, 2, 2));
+            }
+
+            EventRecordView[] records = ReadRecords(directory, component);
+            EventRecordView dropped = records.Single(static record => record.Event == "diagnostics/events-dropped");
+            Assert.AreEqual(3, dropped.DroppedEventCount);
+            string json = File.ReadAllText(Directory.EnumerateFiles(directory, $"events-{component}-*.jsonl").Single());
+            Assert.IsFalse(json.Contains("private", StringComparison.OrdinalIgnoreCase));
+            Assert.IsFalse(json.Contains("solution.sln", StringComparison.OrdinalIgnoreCase));
+            using JsonDocument summary = JsonDocument.Parse(json);
+            Assert.IsFalse(summary.RootElement.TryGetProperty("history", out _));
+        }
+        finally
+        {
+            DeleteDirectory(directory);
+        }
+    }
+
+    [TestMethod]
     public async Task Write_WhenFileLimitIsReached_RotatesAndRetainsOnlyConfiguredBackups()
     {
         string directory = NewOutputDirectory();
@@ -395,5 +468,26 @@ public sealed class EventDiagnosticsWriterTests
 
         [JsonPropertyName("outcome")]
         public string? Outcome { get; init; }
+
+        [JsonPropertyName("elapsedMilliseconds")]
+        public double? ElapsedMilliseconds { get; init; }
+
+        [JsonPropertyName("history")]
+        public HistoryMetricsView? History { get; init; }
+    }
+
+    private sealed class HistoryMetricsView
+    {
+        [JsonPropertyName("scope")]
+        public string Scope { get; init; } = string.Empty;
+
+        [JsonPropertyName("fetchedCount")]
+        public int FetchedCount { get; init; }
+
+        [JsonPropertyName("filteredCount")]
+        public int FilteredCount { get; init; }
+
+        [JsonPropertyName("displayedCount")]
+        public int DisplayedCount { get; init; }
     }
 }

@@ -12,6 +12,29 @@ namespace Codex.VisualStudio.Extension;
 public sealed partial class ChatViewModel
 {
     private const int MaximumThreadMutationMessageLength = 512;
+    private static readonly TimeSpan HistorySectionCacheLifetime = TimeSpan.FromSeconds(30);
+
+    private readonly object historySectionCacheGate = new();
+    private HistorySectionCacheEntry? historySectionCache;
+    private HistorySectionLoad? historySectionLoad;
+    private long historySectionCacheRevision;
+
+    private readonly record struct HistorySectionCacheKey(
+        OwnerSnapshot Owner,
+        long WorkspaceRevision,
+        AccountState AccountState,
+        string? AccountWorkspaceId,
+        string? OriginIdentity,
+        long CacheRevision);
+
+    private sealed record HistorySectionCacheEntry(
+        HistorySectionCacheKey Key,
+        DateTimeOffset ExpiresAt,
+        IReadOnlyList<ThreadSectionInfo> Sections);
+
+    private sealed record HistorySectionLoad(
+        HistorySectionCacheKey Key,
+        Task<IReadOnlyList<ThreadSectionInfo>?> Task);
 
     private enum ThreadDeletePromptChoice
     {
@@ -23,7 +46,7 @@ public sealed partial class ChatViewModel
 
     private bool showArchivedThreads;
     private string historySearchText = string.Empty;
-    private string? selectedThreadSectionId;
+    private string selectedThreadSectionId = string.Empty;
     private bool isHistoryDetailsExpanded;
     private string? selectedRevertTurnId;
     private string? pendingThreadMutation;
@@ -67,6 +90,7 @@ public sealed partial class ChatViewModel
         {
             if (SetProperty(ref showArchivedThreads, value))
             {
+                InvalidateHistorySummaryCache();
                 OnPropertyChanged(nameof(ThreadArchiveActionText));
                 _ = RefreshManagedThreadListAsync();
             }
@@ -82,6 +106,7 @@ public sealed partial class ChatViewModel
             string normalized = value ?? string.Empty;
             if (SetProperty(ref historySearchText, normalized))
             {
+                InvalidateHistorySummaryCache();
                 useThreadListTitleSearchFallback = false;
                 SearchHistoryCommand.RaiseCanExecuteChanged();
                 if (string.IsNullOrWhiteSpace(normalized))
@@ -99,8 +124,16 @@ public sealed partial class ChatViewModel
         get => selectedThreadSectionId;
         set
         {
-            if (SetProperty(ref selectedThreadSectionId, value))
+            // A selector can temporarily lose selection while Remote UI reconciles its items.
+            if (value is null && ThreadSections.Any(option => option.Id == selectedThreadSectionId))
             {
+                OnPropertyChanged(nameof(SelectedThreadSectionId));
+                return;
+            }
+
+            if (SetProperty(ref selectedThreadSectionId, value ?? string.Empty))
+            {
+                InvalidateHistorySummaryCache();
                 _ = RefreshManagedThreadListAsync();
             }
         }
@@ -579,7 +612,7 @@ public sealed partial class ChatViewModel
 
         if (IsHistoryOpen)
         {
-            await LoadThreadSectionsAsync().ConfigureAwait(false);
+            _ = LoadThreadSectionsAsync();
         }
 
         await RefreshManagedListForCurrentViewAsync(
@@ -591,16 +624,17 @@ public sealed partial class ChatViewModel
 
     private async Task ResetHistoryViewAsync()
     {
+        // Reset changes the view, not the account or its conversations. Keep the verified
+        // default pages available for scope switches while the live refresh is pending.
+        InvalidateHistorySectionCache();
         CancellationTokenSource? retiredSearch = null;
         await OnUiAsync(() =>
         {
             // Invalidate an already queued scope selection before applying the reset defaults.
             Interlocked.Increment(ref threadListScopeSelectionGeneration);
-            if (selectedThreadListScopeId != AllConversationsScopeId)
-            {
-                selectedThreadListScopeId = AllConversationsScopeId;
-                OnPropertyChanged(nameof(SelectedThreadListScopeId));
-            }
+            SelectDefaultHistoryScope();
+            SetOriginConfirmation(null);
+            ApplySolutionHistoryBoundary();
 
             if (showArchivedThreads)
             {
@@ -623,6 +657,7 @@ public sealed partial class ChatViewModel
 
             useThreadListTitleSearchFallback = false;
             nextCursor = null;
+            historyHasAdditionalPages = false;
             ClearHistoryRowSelection();
             SelectedRevertTurnId = null;
             ClearRelatedConversationsForHistoryReset();
@@ -676,25 +711,62 @@ public sealed partial class ChatViewModel
     private async Task LoadThreadSectionsAsync()
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
-        long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
+        HistorySectionCacheKey key;
+        TaskCompletionSource<IReadOnlyList<ThreadSectionInfo>?>? completion = null;
+        Task<IReadOnlyList<ThreadSectionInfo>?> loadTask;
+        IReadOnlyList<ThreadSectionInfo>? cachedSections = null;
+        lock (historySectionCacheGate)
+        {
+            key = new HistorySectionCacheKey(
+                owner,
+                Interlocked.Read(ref workspaceRevision),
+                Account.State,
+                Account.WorkspaceId,
+                OriginIdentity,
+                historySectionCacheRevision);
+            DateTimeOffset now = timeProvider.GetUtcNow();
+            if (historySectionCache is { } cache
+                && cache.Key == key
+                && now < cache.ExpiresAt)
+            {
+                cachedSections = cache.Sections;
+                loadTask = Task.FromResult<IReadOnlyList<ThreadSectionInfo>?>(cachedSections);
+            }
+            else if (historySectionLoad is { } existing && existing.Key == key)
+            {
+                loadTask = existing.Task;
+            }
+            else
+            {
+                completion = new TaskCompletionSource<IReadOnlyList<ThreadSectionInfo>?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                loadTask = completion.Task;
+                historySectionLoad = new HistorySectionLoad(key, loadTask);
+            }
+        }
+
+        if (completion is not null)
+        {
+            _ = FetchThreadSectionsAsync(key, owner, completion);
+        }
+
         try
         {
-            ThreadSectionsResult result = await bridge.ListThreadSectionsAsync(
-                StampOwner(new GetThreadListScopesRequest(), owner), lifetime.Token).ConfigureAwait(false);
+            IReadOnlyList<ThreadSectionInfo>? sections = await loadTask.ConfigureAwait(false);
+            if (sections is null || !IsCurrentHistorySectionCacheKey(key))
+            {
+                return;
+            }
+
             await OnUiAsync(() =>
             {
-                if (!IsCurrentOwner(owner) || historyGeneration != Interlocked.Read(ref historyManagementGeneration) || !MatchesOwner(result, owner))
+                if (!IsCurrentOwner(owner)
+                    || !IsCurrentHistorySectionCacheKey(key))
                 {
                     return;
                 }
 
-                threadSections = result.Sections;
-                ThreadSections.Clear();
-                ThreadSections.Add(new ThreadSectionOption(string.Empty, IsJapaneseUi ? "すべてのセクション" : "All sections"));
-                foreach (ThreadSectionInfo section in result.Sections)
-                {
-                    ThreadSections.Add(new ThreadSectionOption(section.Id, SafeMarkdownService.ToSafeLiteralText(section.Name)));
-                }
+                threadSections = sections;
+                ReconcileThreadSectionOptions(sections);
             }).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
@@ -703,6 +775,151 @@ public sealed partial class ChatViewModel
         catch (Exception ex)
         {
             ExtensionDiagnostics.Write($"Thread section list failed ({ex.GetType().Name}).");
+        }
+    }
+
+    private async Task FetchThreadSectionsAsync(
+        HistorySectionCacheKey key,
+        OwnerSnapshot owner,
+        TaskCompletionSource<IReadOnlyList<ThreadSectionInfo>?> completion)
+    {
+        try
+        {
+            ThreadSectionsResult result = await bridge.ListThreadSectionsAsync(
+                StampOwner(new GetThreadListScopesRequest(), owner), lifetime.Token).ConfigureAwait(false);
+            if (!MatchesOwner(result, owner) || !IsCurrentHistorySectionCacheKey(key))
+            {
+                completion.TrySetResult(null);
+                return;
+            }
+
+            IReadOnlyList<ThreadSectionInfo> sections = result.Sections.ToArray();
+            lock (historySectionCacheGate)
+            {
+                if (IsCurrentHistorySectionCacheKey(key))
+                {
+                    historySectionCache = new HistorySectionCacheEntry(
+                        key,
+                        timeProvider.GetUtcNow().Add(HistorySectionCacheLifetime),
+                        sections);
+                }
+            }
+            completion.TrySetResult(sections);
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        {
+            completion.TrySetResult(null);
+        }
+        catch (Exception ex)
+        {
+            ExtensionDiagnostics.Write($"Thread section list failed ({ex.GetType().Name}).");
+            completion.TrySetResult(null);
+        }
+        finally
+        {
+            lock (historySectionCacheGate)
+            {
+                if (historySectionLoad is { } current && current.Key == key && ReferenceEquals(current.Task, completion.Task))
+                {
+                    historySectionLoad = null;
+                }
+            }
+        }
+    }
+
+    private bool IsCurrentHistorySectionCacheKey(HistorySectionCacheKey key)
+        => key.Owner == CaptureOwnerSnapshot()
+            && key.WorkspaceRevision == Interlocked.Read(ref workspaceRevision)
+            && key.AccountState == Account.State
+            && string.Equals(key.AccountWorkspaceId, Account.WorkspaceId, StringComparison.Ordinal)
+            && string.Equals(key.OriginIdentity, OriginIdentity, StringComparison.Ordinal)
+            && key.CacheRevision == Interlocked.Read(ref historySectionCacheRevision);
+
+    private void InvalidateHistorySectionCache()
+    {
+        lock (historySectionCacheGate)
+        {
+            Interlocked.Increment(ref historySectionCacheRevision);
+            historySectionCache = null;
+        }
+    }
+
+    private void ClearHistorySectionsForOriginChange()
+    {
+        InvalidateHistorySectionCache();
+        threadSections = Array.Empty<ThreadSectionInfo>();
+        ResetThreadSectionOptions();
+    }
+
+    private ThreadSectionOption CreateAllSectionsOption()
+        => new(string.Empty, IsJapaneseUi ? "すべてのセクション" : "All sections");
+
+    private void ResetThreadSectionOptions()
+    {
+        // Keep the default option alive so the host always has a matching selection.
+        selectedThreadSectionId = string.Empty;
+        while (ThreadSections.Count > 1)
+        {
+            ThreadSections.RemoveAt(ThreadSections.Count - 1);
+        }
+        OnPropertyChanged(nameof(SelectedThreadSectionId));
+    }
+
+    private void ReconcileThreadSectionOptions(IReadOnlyList<ThreadSectionInfo> sections)
+    {
+        var desired = new List<ThreadSectionOption>(sections.Count + 1)
+        {
+            CreateAllSectionsOption(),
+        };
+        desired.AddRange(sections.Select(section => new ThreadSectionOption(
+            section.Id,
+            SafeMarkdownService.ToSafeLiteralText(section.Name))));
+
+        for (int index = 0; index < desired.Count; index++)
+        {
+            ThreadSectionOption option = desired[index];
+            if (index < ThreadSections.Count && string.Equals(ThreadSections[index].Id, option.Id, StringComparison.Ordinal))
+            {
+                if (!string.Equals(ThreadSections[index].Name, option.Name, StringComparison.Ordinal))
+                {
+                    ThreadSections[index] = option;
+                }
+                continue;
+            }
+
+            int existingIndex = -1;
+            for (int candidateIndex = index + 1; candidateIndex < ThreadSections.Count; candidateIndex++)
+            {
+                if (string.Equals(ThreadSections[candidateIndex].Id, option.Id, StringComparison.Ordinal))
+                {
+                    existingIndex = candidateIndex;
+                    break;
+                }
+            }
+
+            if (existingIndex >= 0)
+            {
+                ThreadSections.Move(existingIndex, index);
+                if (!string.Equals(ThreadSections[index].Name, option.Name, StringComparison.Ordinal))
+                {
+                    ThreadSections[index] = option;
+                }
+            }
+            else
+            {
+                ThreadSections.Insert(index, option);
+            }
+        }
+
+        while (ThreadSections.Count > desired.Count)
+        {
+            ThreadSections.RemoveAt(ThreadSections.Count - 1);
+        }
+
+        if (!string.IsNullOrWhiteSpace(selectedThreadSectionId)
+            && !desired.Any(option => string.Equals(option.Id, selectedThreadSectionId, StringComparison.Ordinal)))
+        {
+            SelectedThreadSectionId = string.Empty;
         }
     }
 
@@ -884,6 +1101,7 @@ public sealed partial class ChatViewModel
                                     ? (IsJapaneseUi ? "検索を100ページで停止し、取得済みの結果を表示しています。" : "Search stopped at the 100-page limit. Showing results retrieved so far.")
                                     : (IsJapaneseUi ? "検索を続けています…" : "Searching more results…");
                             nextCursor = null;
+                            historyHasAdditionalPages = false;
                             OnPropertyChanged(nameof(ThreadRows));
                         }
                     }).ConfigureAwait(false);
@@ -1118,11 +1336,11 @@ public sealed partial class ChatViewModel
 
     private void ApplyThreadSearchHits(IEnumerable<ThreadSearchHit> hits)
     {
-        Threads.Clear();
+        var displayThreads = new List<ThreadSummary>();
         foreach (ThreadSearchHit hit in hits)
         {
             ThreadSummary source = hit.Thread;
-            var displayThread = new ThreadSummary
+            displayThreads.Add(new ThreadSummary
             {
                 Id = source.Id,
                 Name = source.Name,
@@ -1141,11 +1359,10 @@ public sealed partial class ChatViewModel
                 Status = source.Status,
                 HasAuthoritativeTurnSettings = source.HasAuthoritativeTurnSettings,
                 DisabledPluginIds = source.DisabledPluginIds,
-            };
-            AddDistinctThreads([displayThread], skipExisting: true, trackLinkedRelationships: false);
+            });
         }
 
-        KeepSelectedThreadRow();
+        ReconcileHistoryRows(displayThreads, trackLinkedRelationships: false);
     }
 
     internal async Task<HashSet<string>?> LoadEligibleSearchThreadIdsAsync(
@@ -1211,8 +1428,9 @@ public sealed partial class ChatViewModel
         throw new InvalidDataException("The thread list exceeded the maximum page count.");
     }
 
-    private static IEnumerable<ThreadSearchHit> FilterEligibleSearchHits(IEnumerable<ThreadSearchHit> hits, HashSet<string>? eligible)
-        => eligible is null ? hits : hits.Where(hit => eligible.Contains(hit.Thread.Id));
+    private IEnumerable<ThreadSearchHit> FilterEligibleSearchHits(IEnumerable<ThreadSearchHit> hits, HashSet<string>? eligible)
+        => (eligible is null ? hits : hits.Where(hit => eligible.Contains(hit.Thread.Id)))
+            .Where(hit => !IsSolutionScope || BelongsToCurrentSolution(hit.Thread));
 
     private async Task ArchiveSelectedThreadAsync()
     {
@@ -1253,6 +1471,12 @@ public sealed partial class ChatViewModel
             if (!IsCurrentOwner(owner))
             {
                 return;
+            }
+
+            if (result.Succeeded)
+            {
+                InvalidateHistorySummaryCache();
+                InvalidateHistorySectionCache();
             }
 
             historyManagementStatusText = MutationStatusMessage(result, unarchive ? "unarchive" : "archive");
@@ -1739,6 +1963,8 @@ public sealed partial class ChatViewModel
             OnPropertyChanged(nameof(HasThreadManagementStatus));
             if (result.Succeeded && mutation == "delete")
             {
+                InvalidateHistorySummaryCache();
+                InvalidateHistorySectionCache();
                 RemoveThreadApprovalSelection(threadId);
                 if (SelectedThread?.Id == threadId)
                 {
@@ -1804,12 +2030,14 @@ public sealed partial class ChatViewModel
         OnPropertyChanged(nameof(ThreadManagementDeleteUnavailableText));
         OnPropertyChanged(nameof(ShowThreadManagementDeleteUnavailable));
         OnPropertyChanged(nameof(HasSelectedThread));
+        OnPropertyChanged(nameof(ShowHistoryDetails));
         OnPropertyChanged(nameof(ShowThreadRevertControls));
         OnPropertyChanged(nameof(ThreadArchiveActionText));
     }
 
     private void OnThreadManagementHistoryOpened()
     {
+        OnPropertyChanged(nameof(SelectedThreadListScopeId));
         _ = LoadThreadSectionsAsync();
     }
 
@@ -1830,6 +2058,7 @@ public sealed partial class ChatViewModel
         }
 
         OnPropertyChanged(nameof(HasSelectedThread));
+        OnPropertyChanged(nameof(ShowHistoryDetails));
         OnPropertyChanged(nameof(ShowThreadRevertControls));
         OnPropertyChanged(nameof(ThreadArchiveActionText));
         SelectedRevertTurnId = null;
@@ -1853,6 +2082,8 @@ public sealed partial class ChatViewModel
         }
 
         threadManagementOwner = owner;
+        InvalidateHistorySummaryCache();
+        InvalidateHistorySectionCache();
         threadManagementOwnerDataRefreshPending = true;
         CancelHistorySearchAndAdvanceGeneration();
         useThreadListTitleSearchFallback = false;
@@ -1867,8 +2098,7 @@ public sealed partial class ChatViewModel
         }
         ResetThreadListScope();
         threadSections = Array.Empty<ThreadSectionInfo>();
-        ThreadSections.Clear();
-        ThreadSections.Add(new ThreadSectionOption(string.Empty, IsJapaneseUi ? "すべてのセクション" : "All sections"));
+        ResetThreadSectionOptions();
         Interlocked.Increment(ref linkedForkRequestGeneration);
         RelatedConversations.Clear();
         relatedConversationsParentId = null;
@@ -1925,6 +2155,11 @@ public sealed partial class ChatViewModel
                 return;
             }
 
+            InvalidateHistorySummaryCache();
+            if (change.ChangeKind is "thread/section/changed" or "thread/created" or "thread/deleted" or "thread/archived" or "thread/unarchived")
+            {
+                InvalidateHistorySectionCache();
+            }
             lock (linkedForkIndexStateGate)
             {
                 EnsureLinkedForkStateOwner();
