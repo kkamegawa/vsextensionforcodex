@@ -13889,7 +13889,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         // The workspace name comes from the app-server and is shown in the account header.
         // Sanitize a copy once here; readers use Account.WorkspaceName as is.
         TryRestorePermissionRecovery(value);
-        OnThreadApprovalAccountChanged(value);
+        // Resolve account-sensitive state before publishing the new account, but defer history
+        // refreshes until Account.Update has made its state and workspace ID visible.
+        bool refreshOriginHistory = OnThreadApprovalAccountChanged(value);
         Account.Update(new AccountStatus
         {
             State = value.State,
@@ -13912,6 +13914,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
                 : null,
         });
+        if (refreshOriginHistory)
+        {
+            RefreshOriginHistory();
+        }
         OnPropertyChanged(nameof(CurrentWorkspaceText));
         OnPropertyChanged(nameof(ShowWorkspaceSwitcher));
         OnPropertyChanged(nameof(ShowWorkspaceSwitcherButton));

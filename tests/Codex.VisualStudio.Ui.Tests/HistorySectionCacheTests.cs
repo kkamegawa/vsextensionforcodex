@@ -164,4 +164,65 @@ public sealed partial class ViewModelTests
         await LoadThreadSectionsForTestAsync(vm);
         Assert.AreEqual(string.Empty, vm.SelectedThreadSectionId, "A removed section must fall back to All sections.");
     }
+
+    [TestMethod]
+    public async Task HistorySections_AccountCompletionRefreshUsesPublishedWorkspaceSnapshot()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        var ready = new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            Target = new ConnectionTargetSnapshot { Kind = ConnectionTargetKind.Local },
+        };
+        var checkingResponse = new TaskCompletionSource<ThreadSectionsResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var signedInResponse = new TaskCompletionSource<ThreadSectionsResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var requests = new System.Collections.Concurrent.ConcurrentQueue<GetThreadListScopesRequest>();
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(ready),
+            AccountStatusResult = new AccountStatus { State = AccountState.Checking },
+            ListThreadSectionsHandler = (request, token) =>
+            {
+                requests.Enqueue(request);
+                Task<ThreadSectionsResult> response = requests.Count == 1 ? checkingResponse.Task : signedInResponse.Task;
+                return response.WaitAsync(TimeSpan.FromSeconds(10), token);
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(directory.Root, directory.Root));
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        await WaitUntilAsync(() => bridge.ListThreadSectionsCallCount == 1);
+        Task checkingLoad = LoadThreadSectionsForTestAsync(vm);
+
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SigningIn }, ready);
+        await bridge.PublishAccountAsync(new AccountStatus
+        {
+            State = AccountState.SignedIn,
+            RecoveryOwnerIdentity = "signed-in-owner",
+            WorkspaceId = "signed-in-workspace",
+        }, ready);
+        await WaitUntilAsync(() => bridge.ListThreadSectionsCallCount == 2);
+
+        Assert.IsTrue(vm.IsHistoryOpen);
+        Assert.AreEqual(AccountState.SignedIn, vm.Account.State);
+        Assert.AreEqual("signed-in-workspace", vm.Account.WorkspaceId);
+        Task signedInLoad = LoadThreadSectionsForTestAsync(vm);
+        Assert.AreEqual(2, bridge.ListThreadSectionsCallCount,
+            "Reading the current workspace sections should join the account refresh instead of starting a third request.");
+        GetThreadListScopesRequest[] capturedRequests = requests.ToArray();
+
+        signedInResponse.SetResult(OwnedThreadSections(
+            capturedRequests[1],
+            new ThreadSectionInfo { Id = "signed-in", Name = "Signed-in workspace" }));
+        await signedInLoad;
+        checkingResponse.SetResult(OwnedThreadSections(
+            capturedRequests[0],
+            new ThreadSectionInfo { Id = "stale", Name = "Stale account" }));
+        await checkingLoad;
+
+        Assert.IsTrue(vm.ThreadSections.Any(section => section.Id == "signed-in"));
+        Assert.IsFalse(vm.ThreadSections.Any(section => section.Id == "stale"));
+    }
 }

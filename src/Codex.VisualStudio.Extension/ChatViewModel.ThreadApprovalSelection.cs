@@ -186,7 +186,10 @@ public sealed partial class ChatViewModel
         if (pendingThreadApprovalAccount is { } pending && IsCurrentOwner(pending.Owner))
         {
             pendingThreadApprovalAccount = null;
-            OnThreadApprovalAccountChanged(pending.Account);
+            if (OnThreadApprovalAccountChanged(pending.Account))
+            {
+                RefreshOriginHistory();
+            }
         }
         else if (IsThreadApprovalAccountResolved)
         {
@@ -323,19 +326,21 @@ public sealed partial class ChatViewModel
             ExtensionDiagnostics.Write("Thread approval account refresh failed.");
         }
     }
-    private void OnThreadApprovalAccountChanged(AccountStatus account)
+    private bool OnThreadApprovalAccountChanged(AccountStatus account)
     {
         string? previousIdentity = OriginIdentity;
         lock (threadApprovalSelectionGate)
         {
             OnThreadApprovalAccountChangedCore(account);
         }
-        RefreshOriginAccount(previousIdentity, account.State);
+
+        bool refreshHistory = RefreshOriginAccount(previousIdentity, account.State);
         if (previousIdentity != OriginIdentity || account.State == AccountState.SignedOut)
         {
             SetOriginConfirmation(null);
             NotifyOriginBanner();
         }
+        return refreshHistory;
     }
 
     private void OnThreadApprovalAccountChangedCore(AccountStatus account)

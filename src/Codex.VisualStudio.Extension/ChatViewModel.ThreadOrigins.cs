@@ -44,7 +44,7 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private void RefreshOriginAccount(string? previousIdentity, AccountState state)
+    private bool RefreshOriginAccount(string? previousIdentity, AccountState state)
     {
         string? identity = OriginIdentity;
         historySignInPending |= state == AccountState.SigningIn;
@@ -61,14 +61,14 @@ public sealed partial class ChatViewModel
             && state is AccountState.SignedIn or AccountState.Unavailable)
         {
             historyAccountRefreshPending = false;
-            return;
+            return false;
         }
 
         if (previousIdentity == identity && state is not (AccountState.SignedOut or AccountState.SigningIn)
             && !(state == AccountState.SignedIn && historyAccountRefreshPending)
             && !resumeDeferredHistoryRefresh && !completedSignIn)
         {
-            return;
+            return false;
         }
 
         historyAccountRefreshPending = state != AccountState.SignedIn;
@@ -103,18 +103,22 @@ public sealed partial class ChatViewModel
             }
         }
 
+        // The caller starts these reads after Account.Update publishes the new state and
+        // workspace ID, so their cache keys cannot capture the previous account snapshot.
+        return (state == AccountState.SignedIn || resumeDeferredHistoryRefresh
+            || (completedSignIn && state == AccountState.Unavailable)) && IsConnectedState(Status.State);
+    }
+
+    private void RefreshOriginHistory()
+    {
         // Session-only accounts can still load live data. Only cache reuse needs an identity.
-        if ((state == AccountState.SignedIn || resumeDeferredHistoryRefresh
-            || (completedSignIn && state == AccountState.Unavailable)) && IsConnectedState(Status.State))
+        if (IsHistoryOpen)
         {
-            if (IsHistoryOpen)
-            {
-                _ = LoadThreadSectionsAsync();
-            }
-            if (originHistoryRequested)
-            {
-                _ = ReloadThreadsAsync();
-            }
+            _ = LoadThreadSectionsAsync();
+        }
+        if (originHistoryRequested)
+        {
+            _ = ReloadThreadsAsync();
         }
     }
 
