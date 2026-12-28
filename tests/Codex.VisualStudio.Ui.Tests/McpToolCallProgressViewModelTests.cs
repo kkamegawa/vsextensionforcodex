@@ -1,4 +1,5 @@
-﻿using Codex.VisualStudio.Contracts;
+﻿using System.IO;
+using Codex.VisualStudio.Contracts;
 using Codex.VisualStudio.Extension;
 using System.Globalization;
 
