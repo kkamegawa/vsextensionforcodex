@@ -2342,7 +2342,8 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
         WorkerConnectionState state,
         string message,
         CancellationToken cancellationToken,
-        WorkerRecoveryFailureKind failureKind = WorkerRecoveryFailureKind.None)
+        WorkerRecoveryFailureKind failureKind = WorkerRecoveryFailureKind.None,
+        EffectiveApprovalState? effectiveApprovalState = null)
     {
         recoveryFailureKind = state == WorkerConnectionState.Degraded
             ? failureKind
@@ -2375,7 +2376,7 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
                 CodexVersion = ShouldIncludeCodexVersion(state) ? session.CodexVersion : null,
                 FeatureTier = ShouldIncludeCodexVersion(state) ? session.FeatureTier : CodexFeatureTier.Unsupported,
                 IsNewerThanVerifiedVersion = ShouldIncludeCodexVersion(state) && session.IsNewerThanVerifiedVersion,
-                EffectiveApprovalState = session.EffectiveApprovalState,
+                EffectiveApprovalState = effectiveApprovalState ?? session.EffectiveApprovalState,
                 EffectiveReasoningEffort = session.EffectiveReasoningEffort,
                 EffectiveServiceTier = session.EffectiveServiceTier,
                 EffectiveModelId = session.EffectiveModelId,
@@ -2570,9 +2571,9 @@ public sealed partial class WorkerRpcService : ICodexWorkerClient, IAsyncDisposa
     }
 
     private async Task PublishEffectiveApprovalStateAsync(
-        EffectiveApprovalState _,
+        EffectiveApprovalState state,
         CancellationToken cancellationToken)
-        => await SetStatusAsync(status.State, status.Message, cancellationToken).ConfigureAwait(false);
+        => await SetStatusAsync(status.State, status.Message, cancellationToken, effectiveApprovalState: state).ConfigureAwait(false);
 
     private async Task PublishApprovalAsync(ApprovalRequest approval, CancellationToken cancellationToken)
     {

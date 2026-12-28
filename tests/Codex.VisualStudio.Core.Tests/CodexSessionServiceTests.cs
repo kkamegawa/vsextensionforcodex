@@ -2851,6 +2851,149 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task TurnStartObserverFailureDoesNotDiscardAcceptedTurnResponse()
+    {
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) => method switch
+            {
+                "thread/start" => JsonSerializer.SerializeToElement(new
+                {
+                    thread = new { id = "thread-observer-failure" },
+                    approvalPolicy = "on-request",
+                    approvalsReviewer = "auto_review",
+                    sandbox = new { type = "workspaceWrite" },
+                }),
+                "turn/start" => JsonSerializer.SerializeToElement(new { turn = new { id = "turn-observer-failure" } }),
+                _ => JsonSerializer.SerializeToElement(new { }),
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        await service.StartThreadAsync(CancellationToken.None);
+        service.EffectiveApprovalStateChanged += (state, _) => state.IsDispatchFence
+            ? Task.FromException(new InvalidOperationException("Observer failed."))
+            : Task.CompletedTask;
+
+        string turnId = await service.StartTurnAsync(new StartTurnRequest
+        {
+            ThreadId = "thread-observer-failure",
+            Text = "continue after observer failure",
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "user",
+            SandboxMode = "workspaceWrite",
+        }, CancellationToken.None);
+
+        Assert.AreEqual("turn-observer-failure", turnId);
+        Assert.AreEqual("turn-observer-failure", service.ActiveTurnId);
+        Assert.AreEqual(1, connection.Requests.Count(request => request.Method == "turn/start"));
+    }
+
+    [TestMethod]
+    public async Task ExplicitTurnApprovalOverrideInvalidatesWorkerCacheAtDispatchBoundary()
+    {
+        var turnRequestSent = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) =>
+            {
+                if (method == "thread/start")
+                {
+                    return JsonSerializer.SerializeToElement(new
+                    {
+                        thread = new { id = "thread-override" },
+                        approvalPolicy = "on-request",
+                        approvalsReviewer = "auto_review",
+                        sandbox = new { type = "workspaceWrite" },
+                    });
+                }
+
+                if (method == "turn/start")
+                {
+                    turnRequestSent.TrySetResult(true);
+                    return JsonSerializer.SerializeToElement(new { turn = new { id = "turn-override" } });
+                }
+
+                return JsonSerializer.SerializeToElement(new { });
+            },
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        ThreadSummary thread = await service.StartThreadAsync(CancellationToken.None);
+        EffectiveApprovalState prior = thread.EffectiveApprovalState!;
+        var invalidated = new TaskCompletionSource<EffectiveApprovalState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseObserver = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.EffectiveApprovalStateChanged += async (state, cancellationToken) =>
+        {
+            if (state.IsDispatchFence)
+            {
+                invalidated.TrySetResult(state);
+                await releaseObserver.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            return;
+        };
+
+        Task<string> startTurn = service.StartTurnAsync(new StartTurnRequest
+        {
+            ThreadId = "thread-override",
+            Text = "change reviewer",
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "user",
+            SandboxMode = "workspaceWrite",
+        }, CancellationToken.None);
+
+        EffectiveApprovalState fence = await invalidated.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await turnRequestSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsFalse(startTurn.IsCompleted,
+            "The Worker must start the upstream request before awaiting a status observer.");
+        releaseObserver.TrySetResult(true);
+#pragma warning disable VSTHRD003 // This task is intentionally observed after releasing the blocked status observer.
+        string turnId = await startTurn;
+#pragma warning restore VSTHRD003
+        Assert.AreEqual("turn-override", turnId);
+        Assert.IsFalse(fence.IsConfirmed);
+        Assert.IsTrue(fence.IsDispatchFence);
+        Assert.IsTrue(fence.Revision > prior.Revision);
+        Assert.IsFalse(service.EffectiveApprovalState!.IsConfirmed,
+            "Review and other permission-sensitive flows must not reuse the old confirmed cache.");
+
+        var updatedTask = new TaskCompletionSource<EffectiveApprovalState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        service.EffectiveApprovalStateChanged += (state, _) =>
+        {
+            if (state.IsConfirmed && !state.IsDispatchFence)
+            {
+                updatedTask.TrySetResult(state);
+            }
+
+            return Task.CompletedTask;
+        };
+        await connection.EmitNotificationAsync("thread/settings/updated", new
+        {
+            threadId = "thread-override",
+            threadSettings = new
+            {
+                cwd = Environment.CurrentDirectory,
+                approvalPolicy = "on-request",
+                approvalsReviewer = "user",
+                sandbox = new
+                {
+                    type = "workspaceWrite",
+                    networkAccess = true,
+                    excludeSlashTmp = false,
+                    excludeTmpdirEnvVar = false,
+                    writableRoots = new[] { Environment.CurrentDirectory },
+                },
+            },
+        });
+
+        EffectiveApprovalState updated = await updatedTask.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.IsTrue(updated.Revision > fence.Revision);
+        Assert.AreEqual("user", updated.ApprovalsReviewer);
+        Assert.IsFalse(updated.IsDispatchFence);
+    }
+
+    [TestMethod]
     public async Task ResumeAndForkResponsesReplaceEffectiveApprovalState()
     {
         var connection = new RecordingConnection

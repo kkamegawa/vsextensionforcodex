@@ -7,6 +7,77 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed partial class ViewModelTests
 {
     [TestMethod]
+    public async Task ThreadApproval_LatePermissionRefreshCannotApplyAfterWorkspaceSwitch()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        string firstSolution = Path.Combine(directory.Root, "first.slnx");
+        string secondSolution = Path.Combine(directory.Root, "second.slnx");
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<ThreadSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int resumeCalls = 0;
+        var first = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(ReadyOwnerStatus(1, "first-workspace")),
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "owner" },
+            ResumeThreadHandler = (request, _) =>
+            {
+                if (Interlocked.Increment(ref resumeCalls) == 1)
+                {
+                    return Task.FromResult(new ThreadSummary { Id = request.ThreadId });
+                }
+
+                refreshStarted.SetResult();
+#pragma warning disable VSTHRD003 // Hold the simulated refresh response until the workspace changes.
+                return releaseRefresh.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+#pragma warning restore VSTHRD003
+            },
+        };
+        var replacement = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(ReadyOwnerStatus(1, "second-workspace")),
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "owner" },
+        };
+        using var vm = new ChatViewModel(
+            first,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()),
+            bridgeFactory: () => replacement);
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(firstSolution, directory.Root));
+        var originalThread = new ThreadSummary { Id = "thread-a", Cwd = directory.Root };
+        vm.SelectedThread = originalThread;
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsTrue(vm.IsThreadJoined);
+
+        EffectiveApprovalState? priorEvidence = originalThread.EffectiveApprovalState;
+        Task pendingRefresh = RunCommandAsync(vm.RefreshPermissionRecoveryCommand);
+        await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(secondSolution, directory.Root))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        releaseRefresh.SetResult(new ThreadSummary
+        {
+            Id = originalThread.Id,
+            EffectiveApprovalState = new EffectiveApprovalState
+            {
+                ThreadId = originalThread.Id,
+                ScopeFingerprint = "old-workspace",
+                IsConfirmed = true,
+                Revision = 4,
+                WorkspaceRoot = directory.Root,
+                WritableRoots = [directory.Root],
+                ApprovalPolicy = "on-request",
+                ApprovalsReviewer = "user",
+                SandboxMode = "workspaceWrite",
+            },
+        });
+        await pendingRefresh.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsFalse(vm.IsThreadJoined);
+        Assert.AreSame(priorEvidence, originalThread.EffectiveApprovalState);
+        Assert.IsNull(replacement.LastResumeRequest);
+    }
+
+    [TestMethod]
     public async Task ThreadApproval_AskAndCustomSendTheirOwnPermissionTuples()
     {
         using var workspace = new ApprovalSelectionWorkspace();
@@ -48,6 +119,366 @@ public sealed partial class ViewModelTests
         await AwaitApprovalOperationsAsync(vm);
         Assert.AreEqual("ask", vm.SelectedApprovalModeId);
         Assert.AreEqual("created-1", vm.SelectedThread?.Id);
+    }
+
+    [TestMethod]
+    [DataRow("user")]
+    [DataRow("auto_review")]
+    public async Task ThreadApproval_CleanCustomPreservesServerDefaultReviewer(string reviewer)
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var bridge = new FakeWorkerBridge
+        {
+            StartThreadHandler = (_, _) => Task.FromResult(new ThreadSummary
+            {
+                Id = "created-custom",
+                EffectiveApprovalState = new EffectiveApprovalState
+                {
+                    ThreadId = "created-custom",
+                    ScopeFingerprint = "scope-custom",
+                    IsConfirmed = true,
+                    Revision = 1,
+                    WorkspaceRoot = workspace.WorkspaceDirectory,
+                    WritableRoots = [workspace.WorkspaceDirectory],
+                    ApprovalPolicy = "on-request",
+                    ApprovalsReviewer = reviewer,
+                    SandboxMode = "workspaceWrite",
+                },
+            }),
+        };
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace, defaultMode: "custom");
+        await PublishApprovalOwnerAsync(bridge);
+
+        await SendMessageAsync(vm, "use the clean server default", clearComposer: false);
+
+        AssertApprovalTuple(bridge.LastStartTurnRequest, "created-custom", null, null, null);
+        Assert.AreEqual("reviewer=" + reviewer, vm.EffectiveApprovalModeText.Split(", ")[1]);
+        Assert.IsTrue(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed);
+    }
+
+    [TestMethod]
+    public async Task ThreadApproval_OverrideDispatchInvalidatesReviewerUntilNewerEvidence()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace);
+        await PublishApprovalOwnerAsync(bridge);
+        await SelectApprovalThreadAsync(vm, bridge, "thread-a");
+        await PublishEffectiveApprovalAsync(vm, bridge, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            ScopeFingerprint = "scope-a",
+            IsConfirmed = true,
+            Revision = 5,
+            WorkspaceRoot = workspace.WorkspaceDirectory,
+            WritableRoots = [workspace.WorkspaceDirectory],
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "auto_review",
+            SandboxMode = "workspaceWrite",
+        });
+
+        var finishStart = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+#pragma warning disable VSTHRD003 // The fake deliberately keeps the start operation pending for this race test.
+        bridge.StartTurnHandler = (_, _) => finishStart.Task;
+        Task send = SendMessageAsync(vm, "set the Ask reviewer", clearComposer: false);
+#pragma warning restore VSTHRD003
+        await WaitForAsync(() => bridge.StartTurnCallCount == 1);
+
+        AssertApprovalTuple(bridge.LastStartTurnRequest, "thread-a", "on-request", "user", "workspaceWrite");
+        Assert.IsFalse(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed ?? true);
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText);
+
+        long resumeFence = (long)typeof(ChatViewModel).GetMethod("CapturePermissionEvidenceResumeFence",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(vm, ["thread-a"])!;
+        Assert.AreEqual(0L, resumeFence,
+            "A resume started while approval changes are pending cannot carry a confirmation fence.");
+        typeof(ChatViewModel).GetMethod("ApplyPermissionEvidence",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(vm, [vm.SelectedThread!, new EffectiveApprovalState
+            {
+                ThreadId = "thread-a",
+                ScopeFingerprint = "scope-a",
+                IsConfirmed = true,
+                Revision = 6,
+                WorkspaceRoot = workspace.WorkspaceDirectory,
+                WritableRoots = [workspace.WorkspaceDirectory],
+                ApprovalPolicy = "on-request",
+                ApprovalsReviewer = "auto_review",
+                SandboxMode = "workspaceWrite",
+            }, true, resumeFence]);
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
+            "A resume that completes before turn/start cannot confirm the reviewer.");
+
+        await PublishEffectiveApprovalAsync(vm, bridge, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            ScopeFingerprint = "scope-a",
+            IsConfirmed = true,
+            Revision = 6,
+            WorkspaceRoot = workspace.WorkspaceDirectory,
+            WritableRoots = [workspace.WorkspaceDirectory],
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "auto_review",
+            SandboxMode = "workspaceWrite",
+        });
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
+            "A delayed higher revision cannot reconfirm the reviewer before the Worker boundary is known.");
+
+        await PublishEffectiveApprovalAsync(vm, bridge, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            Revision = 7,
+            IsDispatchFence = true,
+        });
+        await PublishEffectiveApprovalAsync(vm, bridge, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            ScopeFingerprint = "scope-a",
+            IsConfirmed = true,
+            Revision = 7,
+            WorkspaceRoot = workspace.WorkspaceDirectory,
+            WritableRoots = [workspace.WorkspaceDirectory],
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "auto_review",
+            SandboxMode = "workspaceWrite",
+        });
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
+            "A confirmation at the dispatch boundary is stale as well.");
+
+        finishStart.TrySetResult("turn-override");
+#pragma warning disable VSTHRD003 // This is the send task under test, released by the fake Worker handler.
+        await send;
+#pragma warning restore VSTHRD003
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
+            "The successful turn/start response does not report effective permission state.");
+
+        typeof(ChatViewModel).GetMethod("ApplyPermissionEvidence",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(vm, [vm.SelectedThread!, new EffectiveApprovalState
+            {
+                ThreadId = "thread-a",
+                ScopeFingerprint = "scope-a",
+                IsConfirmed = true,
+                Revision = 9,
+                WorkspaceRoot = workspace.WorkspaceDirectory,
+                WritableRoots = [workspace.WorkspaceDirectory],
+                ApprovalPolicy = "on-request",
+                ApprovalsReviewer = "user",
+                SandboxMode = "workspaceWrite",
+            }, true, resumeFence]);
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
+            "A resume that began before the override finished cannot confirm it after its reply arrives.");
+
+        await PublishEffectiveApprovalAsync(vm, bridge, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            ScopeFingerprint = "scope-a",
+            IsConfirmed = true,
+            Revision = 8,
+            WorkspaceRoot = workspace.WorkspaceDirectory,
+            WritableRoots = [workspace.WorkspaceDirectory],
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "user",
+            SandboxMode = "workspaceWrite",
+        });
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
+            "A higher-revision settings notification has no request correlation and cannot confirm the override.");
+
+        bridge.ResumeThreadHandler = (request, _) => Task.FromResult(new ThreadSummary
+        {
+            Id = request.ThreadId,
+            EffectiveApprovalState = new EffectiveApprovalState
+            {
+                ThreadId = request.ThreadId,
+                ScopeFingerprint = "scope-a",
+                IsConfirmed = true,
+                Revision = 9,
+                WorkspaceRoot = workspace.WorkspaceDirectory,
+                WritableRoots = [workspace.WorkspaceDirectory],
+                ApprovalPolicy = "on-request",
+                ApprovalsReviewer = "user",
+                SandboxMode = "workspaceWrite",
+            },
+        });
+        await RunCommandAsync(vm.RefreshPermissionRecoveryCommand);
+
+        Assert.IsTrue(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed);
+        StringAssert.Contains(vm.EffectiveApprovalModeText, "reviewer=user");
+    }
+
+    [TestMethod]
+    public async Task ThreadApproval_FreshResumeAfterPredispatchRejectionConfirmsWithoutWorkerFence()
+    {
+        using var workspace = new ApprovalSelectionWorkspace();
+        var bridge = new FakeWorkerBridge();
+        using ChatViewModel vm = CreateApprovalViewModel(bridge, workspace);
+        await PublishApprovalOwnerAsync(bridge);
+        await SelectApprovalThreadAsync(vm, bridge, "thread-a");
+        await PublishEffectiveApprovalAsync(vm, bridge, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            ScopeFingerprint = "scope-a",
+            IsConfirmed = true,
+            Revision = 5,
+            WorkspaceRoot = workspace.WorkspaceDirectory,
+            WritableRoots = [workspace.WorkspaceDirectory],
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "auto_review",
+            SandboxMode = "workspaceWrite",
+        });
+
+        bridge.StartTurnException = new WorkerRpcUnavailableException();
+        await SendMessageAsync(vm, "dispatch an override", clearComposer: false);
+        Assert.AreEqual(1, bridge.StartTurnCallCount);
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText);
+        var staleResume = new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            ScopeFingerprint = "scope-a",
+            IsConfirmed = true,
+            Revision = 6,
+            WorkspaceRoot = workspace.WorkspaceDirectory,
+            WritableRoots = [workspace.WorkspaceDirectory],
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "auto_review",
+            SandboxMode = "workspaceWrite",
+        };
+        typeof(ChatViewModel).GetMethod("ApplyPermissionEvidence",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(vm, [vm.SelectedThread!, staleResume, true, 0L]);
+        Assert.AreEqual(LocalizedStrings.Get("Approval.UnconfirmedByAppServer"), vm.EffectiveApprovalModeText,
+            "A resume without a dispatch correlation cannot clear the invalidation.");
+
+        bridge.ResumeThreadHandler = (request, _) => Task.FromResult(new ThreadSummary
+        {
+            Id = request.ThreadId,
+            EffectiveApprovalState = new EffectiveApprovalState
+            {
+                ThreadId = request.ThreadId,
+                ScopeFingerprint = "scope-a",
+                IsConfirmed = true,
+                Revision = 6,
+                WorkspaceRoot = workspace.WorkspaceDirectory,
+                WritableRoots = [workspace.WorkspaceDirectory],
+                ApprovalPolicy = "on-request",
+                ApprovalsReviewer = "user",
+                SandboxMode = "workspaceWrite",
+            },
+        });
+
+        await RunCommandAsync(vm.RefreshPermissionRecoveryCommand);
+
+        Assert.IsTrue(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed);
+        StringAssert.Contains(vm.EffectiveApprovalModeText, "reviewer=user");
+
+        long correlatedResumeSequence = (long)typeof(ChatViewModel).GetMethod("CapturePermissionEvidenceResumeFence",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(vm, ["thread-a"])!;
+        Assert.IsTrue(correlatedResumeSequence > 0,
+            "A confirmed resume after dispatch keeps its correlation guard for delayed notifications.");
+
+        System.Reflection.MethodInfo applyPermissionEvidence = typeof(ChatViewModel).GetMethod("ApplyPermissionEvidence",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        applyPermissionEvidence.Invoke(vm, [vm.SelectedThread!, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            Revision = 5,
+            IsDispatchFence = true,
+            WritableRoots = [],
+        }, false, 0L]);
+        Assert.IsTrue(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed);
+        StringAssert.Contains(vm.EffectiveApprovalModeText, "reviewer=user");
+
+        applyPermissionEvidence.Invoke(vm, [vm.SelectedThread!, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            ScopeFingerprint = "scope-a",
+            IsConfirmed = true,
+            Revision = 4,
+            WorkspaceRoot = workspace.WorkspaceDirectory,
+            WritableRoots = [workspace.WorkspaceDirectory],
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "auto_review",
+            SandboxMode = "workspaceWrite",
+        }, false, 0L]);
+        Assert.IsTrue(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed,
+            "A lower-revision uncorrelated settings notification cannot replace confirmed resume evidence.");
+        StringAssert.Contains(vm.EffectiveApprovalModeText, "reviewer=user");
+
+        applyPermissionEvidence.Invoke(vm, [vm.SelectedThread!, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            ScopeFingerprint = "scope-a",
+            IsConfirmed = true,
+            Revision = 7,
+            WorkspaceRoot = workspace.WorkspaceDirectory,
+            WritableRoots = [workspace.WorkspaceDirectory],
+            ApprovalPolicy = "on-request",
+            ApprovalsReviewer = "auto_review",
+            SandboxMode = "workspaceWrite",
+        }, false, 0L]);
+        Assert.IsFalse(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed ?? true,
+            "An uncorrelated notification that conflicts with the resumed state requires a new resume.");
+
+        applyPermissionEvidence.Invoke(vm, [vm.SelectedThread!, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            Revision = 5,
+            IsDispatchFence = true,
+            WritableRoots = [],
+        }, false, 0L]);
+        Assert.IsFalse(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed ?? true,
+            "An older Worker fence cannot restore confirmed evidence after a later conflict made state unknown.");
+
+        bridge.ResumeThreadHandler = (request, _) => Task.FromResult(new ThreadSummary
+        {
+            Id = request.ThreadId,
+            EffectiveApprovalState = new EffectiveApprovalState
+            {
+                ThreadId = request.ThreadId,
+                ScopeFingerprint = "scope-a",
+                IsConfirmed = true,
+                Revision = 8,
+                WorkspaceRoot = workspace.WorkspaceDirectory,
+                WritableRoots = [workspace.WorkspaceDirectory],
+                ApprovalPolicy = "on-request",
+                ApprovalsReviewer = "user",
+                SandboxMode = "workspaceWrite",
+            },
+        });
+        await RunCommandAsync(vm.RefreshPermissionRecoveryCommand);
+        Assert.IsTrue(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed);
+        StringAssert.Contains(vm.EffectiveApprovalModeText, "reviewer=user");
+
+        applyPermissionEvidence.Invoke(vm, [vm.SelectedThread!, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            Revision = 5,
+            IsDispatchFence = true,
+            WritableRoots = [],
+        }, false, 0L]);
+        Assert.IsTrue(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed,
+            "A delayed dispatch fence with an older Worker revision cannot invalidate newer resume evidence.");
+        StringAssert.Contains(vm.EffectiveApprovalModeText, "reviewer=user");
+
+        typeof(ChatViewModel).GetMethod("InvalidatePermissionEvidenceForDispatch",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(vm, [bridge.LastStartTurnRequest!]);
+        long nextDispatchSequence = (long)typeof(ChatViewModel).GetMethod("CapturePermissionEvidenceResumeFence",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(vm, ["thread-a"])!;
+        Assert.IsTrue(nextDispatchSequence > 0 && nextDispatchSequence != correlatedResumeSequence,
+            "A new dispatch replaces the prior resume guard with its own correlation sequence.");
+        applyPermissionEvidence.Invoke(vm, [vm.SelectedThread!, new EffectiveApprovalState
+        {
+            ThreadId = "thread-a",
+            Revision = 5,
+            IsDispatchFence = true,
+            WritableRoots = [],
+        }, false, 0L]);
+        Assert.IsFalse(vm.SelectedThread?.EffectiveApprovalState?.IsConfirmed ?? true,
+            "An older fence cannot restore the previous resume evidence over a newer dispatch.");
     }
 
     [TestMethod]

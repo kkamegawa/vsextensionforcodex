@@ -79,5 +79,6 @@
   "WorkspaceAnnouncement.Count": "{1} 件中 {0} 件目",
   "WorkspaceAnnouncement.Dismiss": "閉じる",
   "WorkspaceAnnouncement.Next": "次へ",
-  "WorkspaceAnnouncement.Stale": "以前受信したお知らせ"
+  "WorkspaceAnnouncement.Stale": "以前受信したお知らせ",
+  "Approval.UnconfirmedByAppServer": "app-server で未確認"
 }

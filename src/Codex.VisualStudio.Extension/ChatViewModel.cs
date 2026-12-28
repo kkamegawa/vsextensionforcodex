@@ -2972,14 +2972,32 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         get
         {
-            EffectiveApprovalState? effective = SelectedThread is { } selected
-                ? string.Equals(Status.ThreadId, selected.Id, StringComparison.Ordinal)
-                    ? GetSelectedEffectivePermissions() ?? selected.EffectiveApprovalState
-                    : selected.EffectiveApprovalState
-                : Status.EffectiveApprovalState;
+            EffectiveApprovalState? effective;
+            if (SelectedThread is { } selected)
+            {
+                effective = GetSelectedEffectivePermissions();
+                if (effective is null
+                    && string.Equals(Status.ThreadId, selected.Id, StringComparison.Ordinal)
+                    && Status.EffectiveApprovalState is { ThreadId: null } displayOnlyStatus)
+                {
+                    effective = displayOnlyStatus;
+                }
+
+                effective ??= selected.EffectiveApprovalState;
+            }
+            else
+            {
+                effective = Status.EffectiveApprovalState;
+            }
+
             if (effective is null)
             {
                 return "Not reported by the app-server";
+            }
+
+            if (IsPermissionEvidenceUnconfirmedAfterDispatch(selectedThread?.Id ?? effective.ThreadId))
+            {
+                return LocalizedStrings.Get("Approval.UnconfirmedByAppServer");
             }
 
             if (!string.IsNullOrWhiteSpace(effective.ActivePermissionProfile))
@@ -4150,6 +4168,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         bool StillSelected() => IsCurrentJoin(owner, selectionGeneration, revision, thread.Id)
             && confirmedOrigin == MismatchedOrigin(thread);
         IWorkerBridge source = bridge;
+        long resumeDispatchSequence = CapturePermissionEvidenceResumeFence(thread.Id);
         ThreadSummary? resumed = null;
         Exception? resumeRejection = null;
         bool joined = await RunTrackedMutationAsync("Join conversation", owner, async () =>
@@ -4218,7 +4237,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            ApplyPermissionEvidence(thread, resumed.EffectiveApprovalState, isResume: true);
+            ApplyPermissionEvidence(thread, resumed.EffectiveApprovalState, isResume: true, resumeDispatchSequence);
 
             providerRejectedThreadId = null;
 

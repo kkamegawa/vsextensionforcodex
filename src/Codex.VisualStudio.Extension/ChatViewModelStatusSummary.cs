@@ -307,11 +307,20 @@ public sealed partial class ChatViewModel
             state = selected.EffectiveApprovalState;
         }
 
+        bool dispatchUnconfirmed = IsPermissionEvidenceUnconfirmedAfterDispatch(threadId);
+        if (!dispatchUnconfirmed && state is { IsConfirmed: false })
+        {
+            state = null;
+        }
+
         string Safe(string? value)
             => string.IsNullOrWhiteSpace(value) ? "(not reported)" : markdown.ToSafeText(value).Trim();
 
+        string confirmation = dispatchUnconfirmed ? "unconfirmed" : state is null ? "not reported" : "confirmed";
+
         return string.Join(
             "\r\n",
+            $"App-server permission state: {confirmation}",
             $"Server-confirmed permission profile: {Safe(state?.ActivePermissionProfile)}",
             $"Server-confirmed approval policy: {Safe(state?.ApprovalPolicy)}",
             $"Server-confirmed approval reviewer: {Safe(state?.ApprovalsReviewer)}",

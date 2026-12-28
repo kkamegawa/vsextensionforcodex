@@ -13,6 +13,27 @@ public sealed partial class ChatViewModel
     private OwnerSnapshot? permissionEvidenceOwner;
     private EffectiveApprovalState? permissionEvidence;
     private bool permissionEvidenceConflict;
+    private readonly Dictionary<string, PermissionEvidenceDispatchFence> permissionEvidenceDispatchFences = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, PermissionEvidenceResumeGuard> permissionEvidenceResumeGuards = new(StringComparer.Ordinal);
+    private long permissionEvidenceDispatchSequence;
+
+    private sealed class PermissionEvidenceDispatchFence(OwnerSnapshot owner, long baselineRevision, long sequence)
+    {
+        internal OwnerSnapshot Owner { get; } = owner;
+
+        internal long BaselineRevision { get; } = baselineRevision;
+
+        internal long Sequence { get; } = sequence;
+    }
+
+    private sealed class PermissionEvidenceResumeGuard(OwnerSnapshot owner, long sequence, EffectiveApprovalState evidence)
+    {
+        internal OwnerSnapshot Owner { get; } = owner;
+
+        internal long Sequence { get; } = sequence;
+
+        internal EffectiveApprovalState Evidence { get; set; } = evidence;
+    }
 
     private bool HasPermissionRecoverySnapshot
     {
@@ -66,13 +87,23 @@ public sealed partial class ChatViewModel
 
     // Resume replies and status notifications can arrive in either order. Revisions are scoped
     // to the current owner, so evidence from a retired connection cannot win this comparison.
-    private void ApplyPermissionEvidence(ThreadSummary thread, EffectiveApprovalState? incoming, bool isResume)
+    private void ApplyPermissionEvidence(
+        ThreadSummary thread,
+        EffectiveApprovalState? incoming,
+        bool isResume,
+        long resumeDispatchSequence = 0)
     {
         lock (permissionRecoveryGate)
         {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
-        if (permissionEvidenceOwner != owner || !string.Equals(permissionEvidence?.ThreadId, thread.Id, StringComparison.Ordinal))
+        bool ownerChanged = permissionEvidenceOwner != owner;
+        if (ownerChanged || !string.Equals(permissionEvidence?.ThreadId, thread.Id, StringComparison.Ordinal))
         {
+            if (ownerChanged)
+            {
+                permissionEvidenceDispatchFences.Clear();
+                permissionEvidenceResumeGuards.Clear();
+            }
             permissionEvidenceOwner = owner;
             permissionEvidence = null;
             permissionEvidenceConflict = false;
@@ -95,6 +126,114 @@ public sealed partial class ChatViewModel
             return;
         }
 
+        if (incoming.IsDispatchFence)
+        {
+            if (!permissionEvidenceDispatchFences.ContainsKey(thread.Id)
+                && permissionEvidenceResumeGuards.TryGetValue(thread.Id, out PermissionEvidenceResumeGuard? resumedGuard)
+                && resumedGuard.Owner == owner
+                && resumedGuard.Evidence.Revision > 0
+                && incoming.Revision > 0
+                && incoming.Revision <= resumedGuard.Evidence.Revision)
+            {
+                // A fence notification can be delayed behind a later, correlated resume reply.
+                // Its Worker revision was assigned at dispatch, so it must not replace newer evidence.
+                // Keep the current state intact, including an unknown state caused by later conflicting evidence.
+                return;
+            }
+
+            if (!permissionEvidenceDispatchFences.TryGetValue(thread.Id, out PermissionEvidenceDispatchFence? dispatchFence)
+                || dispatchFence.Owner != owner)
+            {
+                dispatchFence = new PermissionEvidenceDispatchFence(
+                    owner, Math.Max(0, incoming.Revision), Interlocked.Increment(ref permissionEvidenceDispatchSequence));
+                permissionEvidenceDispatchFences[thread.Id] = dispatchFence;
+            }
+            var unknown = new EffectiveApprovalState
+            {
+                ThreadId = thread.Id,
+                Revision = Math.Max(dispatchFence.BaselineRevision, incoming.Revision),
+                IsDispatchFence = true,
+            };
+            thread.EffectiveApprovalState = unknown;
+            permissionEvidenceOwner = owner;
+            permissionEvidence = unknown;
+            permissionEvidenceConflict = false;
+            NotifyPermissionRecoveryChanged();
+            return;
+        }
+
+        if (!isResume
+            && permissionEvidenceResumeGuards.TryGetValue(thread.Id, out PermissionEvidenceResumeGuard? confirmedResumeGuard)
+            && confirmedResumeGuard.Owner == owner)
+        {
+            if (incoming.Revision > 0
+                && confirmedResumeGuard.Evidence.Revision > 0
+                && incoming.Revision < confirmedResumeGuard.Evidence.Revision)
+            {
+                // Older uncorrelated settings evidence cannot supersede a confirmed resume.
+                return;
+            }
+
+            if (SamePermissionEvidence(confirmedResumeGuard.Evidence, incoming))
+            {
+                if (incoming.IsConfirmed && incoming.Revision > confirmedResumeGuard.Evidence.Revision)
+                {
+                    confirmedResumeGuard.Evidence = incoming;
+                }
+            }
+            else
+            {
+                // An uncorrelated settings notification may have been queued before the resume and
+                // delivered afterward. Do not let that notification replace confirmed resume evidence.
+                var unknown = new EffectiveApprovalState
+                {
+                    ThreadId = thread.Id,
+                    Revision = Math.Max(confirmedResumeGuard.Evidence.Revision, incoming.Revision),
+                };
+                thread.EffectiveApprovalState = unknown;
+                permissionEvidenceOwner = owner;
+                permissionEvidence = unknown;
+                permissionEvidenceConflict = false;
+                NotifyPermissionRecoveryChanged();
+                return;
+            }
+        }
+
+        long acceptedDispatchSequence = 0;
+        if (permissionEvidenceDispatchFences.TryGetValue(thread.Id, out PermissionEvidenceDispatchFence? activeDispatchFence))
+        {
+            bool resumedAfterDispatch = incoming.IsConfirmed && isResume
+                && resumeDispatchSequence == activeDispatchFence.Sequence
+                && !permissionRecovery.HasPendingChanges;
+            if (!resumedAfterDispatch)
+            {
+                var unknown = new EffectiveApprovalState
+                {
+                    ThreadId = thread.Id,
+                    Revision = activeDispatchFence.BaselineRevision,
+                };
+                thread.EffectiveApprovalState = unknown;
+                permissionEvidenceOwner = owner;
+                permissionEvidence = unknown;
+                permissionEvidenceConflict = false;
+                NotifyPermissionRecoveryChanged();
+                return;
+            }
+
+            acceptedDispatchSequence = activeDispatchFence.Sequence;
+            permissionEvidenceDispatchFences.Remove(thread.Id);
+            permissionEvidence = null;
+            permissionEvidenceConflict = false;
+        }
+
+        if (isResume
+            && permissionEvidenceResumeGuards.TryGetValue(thread.Id, out PermissionEvidenceResumeGuard? existingResumeGuard)
+            && existingResumeGuard.Owner == owner
+            && resumeDispatchSequence == existingResumeGuard.Sequence)
+        {
+            acceptedDispatchSequence = existingResumeGuard.Sequence;
+        }
+
         EffectiveApprovalState? current = permissionEvidence;
         if (current is not null && incoming.Revision > 0 && current.Revision > 0
             && incoming.Revision < current.Revision)
@@ -114,6 +253,11 @@ public sealed partial class ChatViewModel
             // A fresh resume can resolve conflicting unversioned evidence.
             permissionEvidence = current is { Revision: > 0 } && incoming.Revision == 0 ? current : incoming;
             permissionEvidenceConflict = false;
+            if (acceptedDispatchSequence > 0 && permissionEvidence is { IsConfirmed: true } confirmedEvidence)
+            {
+                permissionEvidenceResumeGuards[thread.Id] = new PermissionEvidenceResumeGuard(
+                    owner, acceptedDispatchSequence, confirmedEvidence);
+            }
         }
 
         if (!confirmedResume && current is not null && !newer && !SamePermissionEvidence(current, incoming))
@@ -140,6 +284,83 @@ public sealed partial class ChatViewModel
         {
             thread.EffectiveApprovalState = confirmedResume ? permissionEvidence : incoming;
         }
+        }
+    }
+
+    private void InvalidatePermissionEvidenceForDispatch(StartTurnRequest request)
+    {
+        lock (permissionRecoveryGate)
+        {
+            if (request.ApprovalPolicy is null && request.ApprovalsReviewer is null
+                && request.SandboxMode is null && request.Permissions is null)
+            {
+                return;
+            }
+
+            OwnerSnapshot owner = CaptureOwnerSnapshot();
+            if (permissionEvidenceOwner != owner)
+            {
+                permissionEvidenceDispatchFences.Clear();
+                permissionEvidenceResumeGuards.Clear();
+            }
+            permissionEvidenceResumeGuards.Remove(request.ThreadId);
+            EffectiveApprovalState? previous = GetSelectedEffectivePermissions();
+            long baselineRevision = string.Equals(previous?.ThreadId, request.ThreadId, StringComparison.Ordinal)
+                ? previous?.Revision ?? 0 : 0;
+            var unknown = new EffectiveApprovalState { ThreadId = request.ThreadId, Revision = baselineRevision };
+            var dispatchFence = new PermissionEvidenceDispatchFence(
+                owner, baselineRevision, Interlocked.Increment(ref permissionEvidenceDispatchSequence));
+            permissionEvidenceDispatchFences[request.ThreadId] = dispatchFence;
+            permissionEvidenceOwner = owner;
+            permissionEvidence = unknown;
+            permissionEvidenceConflict = false;
+
+            if (SelectedThread is { } selected && string.Equals(selected.Id, request.ThreadId, StringComparison.Ordinal))
+            {
+                selected.EffectiveApprovalState = unknown;
+            }
+            if (string.Equals(Status.ThreadId, request.ThreadId, StringComparison.Ordinal))
+            {
+                Status.EffectiveApprovalState = unknown;
+            }
+
+            OnPropertyChanged(nameof(EffectiveApprovalModeText));
+            NotifyPermissionRecoveryChanged();
+        }
+    }
+
+    private long CapturePermissionEvidenceResumeFence(string threadId)
+    {
+        lock (permissionRecoveryGate)
+        {
+            if (permissionRecovery.HasPendingChanges)
+            {
+                return 0;
+            }
+
+            return permissionEvidenceDispatchFences.TryGetValue(threadId, out PermissionEvidenceDispatchFence? fence)
+                && fence.Owner == CaptureOwnerSnapshot()
+                ? fence.Sequence
+                : permissionEvidenceResumeGuards.TryGetValue(threadId, out PermissionEvidenceResumeGuard? guard)
+                    && guard.Owner == CaptureOwnerSnapshot() ? guard.Sequence : 0;
+        }
+    }
+
+    private bool IsPermissionEvidenceUnconfirmedAfterDispatch(string? threadId)
+    {
+        lock (permissionRecoveryGate)
+        {
+            if (threadId is null)
+            {
+                return false;
+            }
+
+            bool hasCurrentFence = permissionEvidenceDispatchFences.TryGetValue(threadId, out PermissionEvidenceDispatchFence? fence)
+                && fence.Owner == CaptureOwnerSnapshot();
+            bool hasWorkerFence = SelectedThread is { } selected
+                && string.Equals(selected.Id, threadId, StringComparison.Ordinal)
+                && selected.EffectiveApprovalState is { IsDispatchFence: true };
+            return hasCurrentFence || hasWorkerFence;
         }
     }
 
@@ -217,8 +438,15 @@ public sealed partial class ChatViewModel
         }
 
         EffectiveApprovalState? selectedPermissions = selected.EffectiveApprovalState;
-        return string.Equals(selectedPermissions?.ThreadId, selected.Id, StringComparison.Ordinal)
-            ? selectedPermissions : Status.EffectiveApprovalState;
+        if (string.Equals(selectedPermissions?.ThreadId, selected.Id, StringComparison.Ordinal))
+        {
+            return selectedPermissions;
+        }
+
+        return string.Equals(Status.ThreadId, selected.Id, StringComparison.Ordinal)
+            && string.Equals(Status.EffectiveApprovalState?.ThreadId, selected.Id, StringComparison.Ordinal)
+            ? Status.EffectiveApprovalState
+            : null;
     }
 
     private bool CanUseReportedPermissions()
@@ -371,6 +599,7 @@ public sealed partial class ChatViewModel
         long selection = Interlocked.Read(ref selectedThreadGeneration);
         IWorkerBridge source = bridge;
         bool StillJoined() => IsThreadJoined && IsCurrentJoin(owner, selection, revision, thread.Id);
+        long resumeDispatchSequence = CapturePermissionEvidenceResumeFence(thread.Id);
         ThreadSummary? resumed = null;
         bool refreshed = await RunTrackedMutationAsync("Refresh conversation permissions", owner, async () =>
         {
@@ -385,7 +614,7 @@ public sealed partial class ChatViewModel
                 UserConfirmed = true,
             }, owner), lifetime.Token).ConfigureAwait(false);
         }).ConfigureAwait(false);
-        if (!refreshed || resumed is null || !StillJoined())
+        if (!refreshed || resumed is null || resumed.Id != thread.Id || !StillJoined())
         {
             return;
         }
@@ -394,9 +623,14 @@ public sealed partial class ChatViewModel
         {
             if (StillJoined())
             {
-                ApplyPermissionEvidence(thread, resumed.EffectiveApprovalState, isResume: true);
+                ApplyPermissionEvidence(thread, resumed.EffectiveApprovalState, isResume: true, resumeDispatchSequence);
             }
         }).ConfigureAwait(false);
+        if (!StillJoined())
+        {
+            return;
+        }
+
         await ReadSelectedThreadHistoryAsync(thread, "Conversation history reconciled.", replaceTranscript: true, ownerFence: owner).ConfigureAwait(false);
         if (StillJoined())
         {
