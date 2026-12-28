@@ -277,14 +277,19 @@ internal sealed class ConversationTextDocuments : IConversationTextDocuments, ID
 /// <summary>Builds the snapshot text from sanitized history items, newest page first.</summary>
 internal static class ConversationTextFormatter
 {
-    public static string Format(string title, DateTimeOffset snapshotAt, IEnumerable<ThreadHistoryItem> oldestFirst, SafeMarkdownService markdown)
+    public static string Format(
+        string title,
+        DateTimeOffset snapshotAt,
+        IEnumerable<ThreadHistoryItem> oldestFirst,
+        SafeMarkdownService markdown,
+        bool isJapaneseUi = false)
     {
         var text = new StringBuilder();
         text.Append(title).Append("\r\n");
         text.Append(FormattableString.Invariant($"Snapshot taken {snapshotAt.ToLocalTime():yyyy-MM-dd HH:mm:ss}. It does not update.")).Append("\r\n");
         foreach (ThreadHistoryItem item in oldestFirst)
         {
-            text.Append("\r\n--- ").Append(ChatViewModel.GetHistoryRole(item));
+            text.Append("\r\n--- ").Append(ChatViewModel.GetHistoryRole(item, isJapaneseUi));
             string timing = ChatItemViewModel.FormatTiming(item.StartedAtMs, item.CompletedAtMs);
             if (timing.Length > 0)
             {

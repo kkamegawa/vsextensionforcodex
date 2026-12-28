@@ -31,8 +31,15 @@ public sealed partial class ChatViewModel
     private bool RequiresBufferedAgentMessageDisplay()
         => Status.FeatureTier != CodexFeatureTier.Baseline;
 
-    private static string GetHistoryDisplayText(ThreadHistoryItem historyItem, AgentMessageDisplayDecision? decision)
+    internal static string GetHistoryDisplayText(
+        ThreadHistoryItem historyItem,
+        AgentMessageDisplayDecision? decision)
     {
+        if (historyItem.PromptKind != ThreadHistoryPromptKind.None)
+        {
+            return historyItem.Text ?? string.Empty;
+        }
+
         if (historyItem.Type != "agentMessage")
         {
             if (historyItem.Type == "mcpToolCall"

@@ -379,7 +379,8 @@ public sealed partial class CodexSessionService
     {
         if (!value.TryGetProperty("thread", out JsonElement thread) || thread.ValueKind != JsonValueKind.Object) return null;
         ThreadSummary summary = ReadThread(thread);
-        summary.SearchSnippet = GetBoundedString(value, "snippet", 4096);
+        summary.SearchSnippet = DeliveredPromptHistoryProjectionReader.ProjectUnattributedText(
+            GetBoundedString(value, "snippet", 4096));
         return new ThreadSearchHit { Thread = summary, Snippet = summary.SearchSnippet ?? string.Empty };
     }
 

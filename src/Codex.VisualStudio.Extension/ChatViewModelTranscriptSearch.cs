@@ -176,7 +176,7 @@ public sealed partial class ChatViewModel
                     if (matchCount > 0)
                     {
                         matches.Add(new TranscriptSearchResultViewModel(
-                            GetHistoryRole(item),
+                            GetHistoryRole(item, IsJapaneseUi),
                             safeText,
                             item.TurnId,
                             item.Id,

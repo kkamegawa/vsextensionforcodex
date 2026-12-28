@@ -4547,6 +4547,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         if (historyItem.ErrorReason is null && historyItem.Plan is null
+            && historyItem.PromptKind == ThreadHistoryPromptKind.None
             && IsFallbackOnly(historyItem.Parts, historyItem.Text)
             && !(historyItem.Type == "mcpToolCall"
                 && !historyItem.IsActiveMcpToolCall
@@ -4603,7 +4604,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return;
         }
 
-        string role = GetHistoryRole(historyItem);
+        string role = GetHistoryRole(historyItem, IsJapaneseUi);
         ConversationEventKind kind = historyItem.IsActiveMcpToolCall
             ? ConversationEventKind.ItemStarted
             : historyItem.ErrorReason is not null ? ConversationEventKind.Error : role switch
@@ -10894,14 +10895,24 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             // unknown events — and any user-facing kind that arrived without rendered Text (carrying
             // only raw/structured PayloadJson) — are routed to the Output channel so the transcript
             // never shows raw JSON or internal event names. See issue #17.
-            if (!ConversationEventPresentation.IsPanelContent(value.Kind) || string.IsNullOrEmpty(value.Text))
+            bool isDeliveredPrompt = value.PromptKind != ThreadHistoryPromptKind.None;
+            if ((!ConversationEventPresentation.IsPanelContent(value.Kind) || string.IsNullOrEmpty(value.Text))
+                && !isDeliveredPrompt)
             {
                 _ = ExtensionDiagnostics.WriteOutputAsync(outputChannel, ConversationEventPresentation.FormatDiagnostic(value));
                 return;
             }
 
-            string text = value.Text; // Non-null below: guarded by IsNullOrEmpty above.
-            string role = value.Kind switch
+            string text = value.Text ?? string.Empty;
+            string role = isDeliveredPrompt
+                ? GetHistoryRole(
+                    new ThreadHistoryItem
+                    {
+                        PromptKind = value.PromptKind,
+                        PromptSourceThreadId = value.PromptSourceThreadId,
+                    },
+                    IsJapaneseUi)
+                : value.Kind switch
             {
                 ConversationEventKind.AgentMessageDelta => "Codex",
                 ConversationEventKind.ReasoningSummaryDelta => "Reasoning",
@@ -10909,6 +10920,30 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 ConversationEventKind.DiffUpdated => "Diff",
                 _ => "Codex",
             };
+            string? deliveredPromptHistoryKey = null;
+            if (isDeliveredPrompt
+                && value.ThreadId is { Length: > 0 } deliveredPromptThreadId
+                && value.TurnId is { Length: > 0 } deliveredPromptTurnId
+                && value.ItemId is { Length: > 0 } deliveredPromptItemId)
+            {
+                deliveredPromptHistoryKey = string.Concat(
+                    notification.StatePartitionFingerprint,
+                    ":",
+                    notification.OwnerGeneration,
+                    ":",
+                    notification.ConnectionGeneration,
+                    ":",
+                    deliveredPromptThreadId,
+                    ":",
+                    deliveredPromptTurnId,
+                    ":",
+                    deliveredPromptItemId);
+                if (!historyItemKeys.Add(deliveredPromptHistoryKey))
+                {
+                    return;
+                }
+            }
+
             bool renderFromAccumulatedText = ShouldRenderFromAccumulatedText(value.Kind);
             string renderedText;
             IReadOnlyList<ChatBlockViewModel> renderedBlocks = [];
@@ -10942,6 +10977,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     StatePartitionFingerprint = notification.StatePartitionFingerprint,
                     OwnerGeneration = notification.OwnerGeneration,
                     ConnectionGeneration = notification.ConnectionGeneration,
+                    HistoryKey = deliveredPromptHistoryKey,
+                    IsHistoryCompleted = isDeliveredPrompt,
                     IsTruncated = value.Truncated,
                     OverflowFile = value.OverflowFile,
                 };
