@@ -29,9 +29,14 @@ public sealed partial class ViewModelTests
         var response = new TaskCompletionSource<ThreadSectionsResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         bridge.ListThreadSectionsHandler = (_, token) => response.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
         using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        ThreadSectionOption allSections = vm.ThreadSections.Single();
+        Assert.AreEqual(string.Empty, allSections.Id);
+        Assert.AreEqual(allSections.Id, vm.SelectedThreadSectionId);
         Task ready = bridge.PublishStateAsync(OwnerStatus("history-section-coalesce", 1, 1));
         await WaitUntilAsync(() => bridge.ListThreadSectionsCallCount == 1);
 
+        Assert.AreSame(allSections, vm.ThreadSections.Single());
+        Assert.AreEqual(allSections.Id, vm.SelectedThreadSectionId);
         Task first = LoadThreadSectionsForTestAsync(vm);
         Task second = LoadThreadSectionsForTestAsync(vm);
         Task third = LoadThreadSectionsForTestAsync(vm);
@@ -46,6 +51,9 @@ public sealed partial class ViewModelTests
             },
             new ThreadSectionInfo { Id = "inbox", Name = "Inbox" }));
         await Task.WhenAll(ready, first, second, third);
+
+        Assert.AreSame(allSections, vm.ThreadSections[0]);
+        Assert.AreEqual(allSections.Id, vm.SelectedThreadSectionId);
 
         Assert.AreEqual("inbox", vm.ThreadSections[1].Id);
     }
@@ -116,6 +124,16 @@ public sealed partial class ViewModelTests
         await WaitUntilAsync(() => vm.ThreadSections.Any(section => section.Id == "inbox"));
 
         vm.SelectedThreadSectionId = "inbox";
+        string? selectionSentToHost = null;
+        vm.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(vm.SelectedThreadSectionId))
+            {
+                selectionSentToHost = vm.SelectedThreadSectionId;
+            }
+        };
+        vm.SelectedThreadSectionId = null;
+        Assert.AreEqual("inbox", selectionSentToHost, "Restore the selected ID in the host after transient deselection.");
         ThreadSectionOption originalOption = vm.ThreadSections.Single(section => section.Id == "inbox");
         await RunCommandAsync(vm.ToggleHistoryCommand);
         await RunCommandAsync(vm.ToggleHistoryCommand);
@@ -140,5 +158,10 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("inbox", vm.SelectedThreadSectionId);
         Assert.AreEqual("Renamed inbox", vm.ThreadSections.Single(section => section.Id == "inbox").Name);
         Assert.AreEqual("done", vm.ThreadSections[2].Id);
+
+        clock.Advance(TimeSpan.FromSeconds(31));
+        bridge.ThreadSectionsResult = new ThreadSectionsResult { Sections = [] };
+        await LoadThreadSectionsForTestAsync(vm);
+        Assert.AreEqual(string.Empty, vm.SelectedThreadSectionId, "A removed section must fall back to All sections.");
     }
 }

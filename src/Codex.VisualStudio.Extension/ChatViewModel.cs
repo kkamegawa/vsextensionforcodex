@@ -284,6 +284,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         InitializeConversationText();
         InitializeTranscriptSearch();
         InitializeThreadListScopeOptions();
+        ThreadSections.Add(CreateAllSectionsOption());
         settings = this.settingsStore.Load();
         remoteProfiles = new RemoteProfilesPresentationViewModel(settings, this.settingsStore, profileOperationGate);
         connectionHealth = new ConnectionHealthPresentationViewModel(markdown);

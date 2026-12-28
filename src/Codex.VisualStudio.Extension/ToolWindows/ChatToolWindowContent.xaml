@@ -2250,14 +2250,29 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                   </Grid.ColumnDefinitions>
+                  <!-- Activate selection in the host when the panel and options are ready.
+                       Remote UI may deliver the selected IDs while the panel is still collapsed. -->
                   <ComboBox Grid.Column="0" Margin="0,0,4,0"
                             ItemsSource="{Binding ThreadListScopes}"
                             DisplayMemberPath="DisplayText"
                             SelectedValuePath="Id"
-                            SelectedValue="{Binding SelectedThreadListScopeId, Mode=TwoWay}"
                             ToolTip="{Binding ThreadListScopeToolTipText}"
                             AutomationProperties.Name="{Binding ThreadListScopeAutomationName}"
-                            AutomationProperties.HelpText="{Binding ThreadListScopeHelpText}" />
+                            AutomationProperties.HelpText="{Binding ThreadListScopeHelpText}">
+                    <ComboBox.Style>
+                      <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Static styles:VsResourceKeys.ComboBoxStyleKey}}">
+                        <Style.Triggers>
+                          <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                              <Condition Property="IsVisible" Value="True" />
+                              <Condition Property="HasItems" Value="True" />
+                            </MultiTrigger.Conditions>
+                            <Setter Property="SelectedValue" Value="{Binding SelectedThreadListScopeId, Mode=TwoWay}" />
+                          </MultiTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </ComboBox.Style>
+                  </ComboBox>
                   <CheckBox Grid.Column="1" Margin="4,0,8,0" VerticalAlignment="Center"
                             Content="{Binding ArchivedToggleText}"
                             IsChecked="{Binding ShowArchivedThreads, Mode=TwoWay}"
@@ -2266,9 +2281,22 @@
                             ItemsSource="{Binding ThreadSections}"
                             DisplayMemberPath="Name"
                             SelectedValuePath="Id"
-                            SelectedValue="{Binding SelectedThreadSectionId, Mode=TwoWay}"
                             ToolTip="{Binding SectionFilterToolTipText}"
-                            AutomationProperties.Name="{Binding ThreadSectionsAutomationName}" />
+                            AutomationProperties.Name="{Binding ThreadSectionsAutomationName}">
+                    <ComboBox.Style>
+                      <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Static styles:VsResourceKeys.ComboBoxStyleKey}}">
+                        <Style.Triggers>
+                          <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                              <Condition Property="IsVisible" Value="True" />
+                              <Condition Property="HasItems" Value="True" />
+                            </MultiTrigger.Conditions>
+                            <Setter Property="SelectedValue" Value="{Binding SelectedThreadSectionId, Mode=TwoWay}" />
+                          </MultiTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </ComboBox.Style>
+                  </ComboBox>
                 </Grid>
                 <vscontrols:SearchBox x:Name="HistorySearchInput"
                                       Text="{Binding HistorySearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"

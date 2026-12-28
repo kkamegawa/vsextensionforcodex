@@ -46,7 +46,7 @@ public sealed partial class ChatViewModel
 
     private bool showArchivedThreads;
     private string historySearchText = string.Empty;
-    private string? selectedThreadSectionId;
+    private string selectedThreadSectionId = string.Empty;
     private bool isHistoryDetailsExpanded;
     private string? selectedRevertTurnId;
     private string? pendingThreadMutation;
@@ -124,7 +124,14 @@ public sealed partial class ChatViewModel
         get => selectedThreadSectionId;
         set
         {
-            if (SetProperty(ref selectedThreadSectionId, value))
+            // A selector can temporarily lose selection while Remote UI reconciles its items.
+            if (value is null && ThreadSections.Any(option => option.Id == selectedThreadSectionId))
+            {
+                OnPropertyChanged(nameof(SelectedThreadSectionId));
+                return;
+            }
+
+            if (SetProperty(ref selectedThreadSectionId, value ?? string.Empty))
             {
                 InvalidateHistorySummaryCache();
                 _ = RefreshManagedThreadListAsync();
@@ -840,20 +847,28 @@ public sealed partial class ChatViewModel
     {
         InvalidateHistorySectionCache();
         threadSections = Array.Empty<ThreadSectionInfo>();
-        ThreadSections.Clear();
-        ThreadSections.Add(new ThreadSectionOption(string.Empty, IsJapaneseUi ? "すべてのセクション" : "All sections"));
-        if (selectedThreadSectionId is not null)
+        ResetThreadSectionOptions();
+    }
+
+    private ThreadSectionOption CreateAllSectionsOption()
+        => new(string.Empty, IsJapaneseUi ? "すべてのセクション" : "All sections");
+
+    private void ResetThreadSectionOptions()
+    {
+        // Keep the default option alive so the host always has a matching selection.
+        selectedThreadSectionId = string.Empty;
+        while (ThreadSections.Count > 1)
         {
-            selectedThreadSectionId = null;
-            OnPropertyChanged(nameof(SelectedThreadSectionId));
+            ThreadSections.RemoveAt(ThreadSections.Count - 1);
         }
+        OnPropertyChanged(nameof(SelectedThreadSectionId));
     }
 
     private void ReconcileThreadSectionOptions(IReadOnlyList<ThreadSectionInfo> sections)
     {
         var desired = new List<ThreadSectionOption>(sections.Count + 1)
         {
-            new(string.Empty, IsJapaneseUi ? "すべてのセクション" : "All sections"),
+            CreateAllSectionsOption(),
         };
         desired.AddRange(sections.Select(section => new ThreadSectionOption(
             section.Id,
@@ -2082,8 +2097,7 @@ public sealed partial class ChatViewModel
         }
         ResetThreadListScope();
         threadSections = Array.Empty<ThreadSectionInfo>();
-        ThreadSections.Clear();
-        ThreadSections.Add(new ThreadSectionOption(string.Empty, IsJapaneseUi ? "すべてのセクション" : "All sections"));
+        ResetThreadSectionOptions();
         Interlocked.Increment(ref linkedForkRequestGeneration);
         RelatedConversations.Clear();
         relatedConversationsParentId = null;
