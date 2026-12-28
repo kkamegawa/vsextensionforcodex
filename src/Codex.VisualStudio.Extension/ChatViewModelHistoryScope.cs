@@ -25,6 +25,7 @@ public sealed class ThreadListScopeOption
 public sealed partial class ChatViewModel
 {
     internal const string AllConversationsScopeId = "all";
+    internal const string CurrentSolutionScopeId = "currentSolution";
     internal const string CurrentFolderScopeId = "currentFolder";
     internal const string RepositoryWorktreesScopeId = "repositoryWorktrees";
     private const int MinimumWorktreesForScope = 2;
@@ -37,12 +38,37 @@ public sealed partial class ChatViewModel
     private long threadListScopeSelectionGeneration;
     private int threadListReloadPending;
 
+    internal bool IsSolutionScope
+        => string.Equals(selectedThreadListScopeId, CurrentSolutionScopeId, StringComparison.Ordinal);
+
     [DataMember]
     public ObservableCollection<ThreadListScopeOption> ThreadListScopes { get; } = [];
 
     private void InitializeThreadListScopeOptions()
     {
         ThreadListScopes.Add(new ThreadListScopeOption(AllConversationsScopeId, IsJapaneseUi ? "すべて" : "All"));
+    }
+
+    private void AddCurrentSolutionScopeOption()
+    {
+        if (string.IsNullOrWhiteSpace(CurrentSolutionPath))
+        {
+            for (int index = ThreadListScopes.Count - 1; index >= 0; index--)
+            {
+                if (string.Equals(ThreadListScopes[index].Id, CurrentSolutionScopeId, StringComparison.Ordinal))
+                {
+                    ThreadListScopes.RemoveAt(index);
+                }
+            }
+            return;
+        }
+
+        if (!ThreadListScopes.Any(option => string.Equals(option.Id, CurrentSolutionScopeId, StringComparison.Ordinal)))
+        {
+            ThreadListScopes.Insert(1, new ThreadListScopeOption(
+                CurrentSolutionScopeId,
+                IsJapaneseUi ? "現在のソリューション" : "Current solution"));
+        }
     }
 
     [DataMember]
@@ -58,7 +84,8 @@ public sealed partial class ChatViewModel
         get => selectedThreadListScopeId;
         set
         {
-            if (value is not null && SetProperty(ref selectedThreadListScopeId, value))
+            if (value is not null && (value != CurrentSolutionScopeId || CurrentSolutionPath is not null)
+                && SetProperty(ref selectedThreadListScopeId, value))
             {
                 long selectionGeneration = Interlocked.Increment(ref threadListScopeSelectionGeneration);
                 _ = ApplyThreadListScopeAsync(value, selectionGeneration);
@@ -87,8 +114,15 @@ public sealed partial class ChatViewModel
 
                 threadListScopes = scopes;
                 threadListScopesOwner = owner;
-                ThreadListScopes.Clear();
-                ThreadListScopes.Add(new ThreadListScopeOption(AllConversationsScopeId, IsJapaneseUi ? "すべて" : "All"));
+                // Keep the selected built-in options alive when the server adds its folder scopes.
+                for (int i = ThreadListScopes.Count - 1; i >= 0; i--)
+                {
+                    if (ThreadListScopes[i].Id is CurrentFolderScopeId or RepositoryWorktreesScopeId)
+                    {
+                        ThreadListScopes.RemoveAt(i);
+                    }
+                }
+                AddCurrentSolutionScopeOption();
                 if (scopes.CurrentFolder is not null)
                 {
                     ThreadListScopes.Add(new ThreadListScopeOption(CurrentFolderScopeId, IsJapaneseUi ? "現在の作業フォルダー" : "Current working folder"));
@@ -130,6 +164,7 @@ public sealed partial class ChatViewModel
                     {
                         threadListWorkingDirectories = scopeId switch
                         {
+                            CurrentSolutionScopeId => null,
                             CurrentFolderScopeId when threadListScopes?.CurrentFolder is { } folder => [folder],
                             RepositoryWorktreesScopeId when threadListScopes is { WorktreeFolders.Count: >= MinimumWorktreesForScope } scopes => scopes.WorktreeFolders.ToArray(),
                             _ => null,
@@ -196,10 +231,14 @@ public sealed partial class ChatViewModel
         }
     }
 
-    // Filtering never closes the open conversation, so its row stays even outside the scope.
+    // Folder scopes pin the active conversation. The exact solution filter hides outside
+    // rows without closing the conversation or changing its join state.
     private void KeepSelectedThreadRow()
     {
-        if (threadListWorkingDirectories is not null
+        bool selectedIsInScope = IsSolutionScope
+            ? selectedThread is { } selectedSolutionThread && BelongsToCurrentSolution(selectedSolutionThread)
+            : threadListWorkingDirectories is not null;
+        if (selectedIsInScope
             && selectedThread is { } selected
             && string.IsNullOrWhiteSpace(selected.LinkedParentThreadId)
             && !Threads.Any(thread => string.Equals(thread.Id, selected.Id, StringComparison.Ordinal)))
@@ -222,6 +261,7 @@ public sealed partial class ChatViewModel
 
     private void ResetThreadListScope()
     {
+        Interlocked.Increment(ref threadListScopeSelectionGeneration);
         threadListScopes = null;
         threadListScopesOwner = null;
         CancellationTokenSource? retiredSearch;
@@ -230,6 +270,7 @@ public sealed partial class ChatViewModel
             lock (historySearchCancellationGate)
             {
                 threadListWorkingDirectories = null;
+                nextCursor = null;
                 Interlocked.Increment(ref threadListScopeGeneration);
                 retiredSearch = RetireHistorySearchAndAdvanceGenerationLocked();
             }
@@ -238,7 +279,10 @@ public sealed partial class ChatViewModel
         Volatile.Write(ref threadListReloadPending, 0);
         ThreadListScopes.Clear();
         ThreadListScopes.Add(new ThreadListScopeOption(AllConversationsScopeId, IsJapaneseUi ? "すべて" : "All"));
-        selectedThreadListScopeId = AllConversationsScopeId;
+        AddCurrentSolutionScopeOption();
+        selectedThreadListScopeId = string.IsNullOrWhiteSpace(CurrentSolutionPath)
+            ? AllConversationsScopeId
+            : CurrentSolutionScopeId;
         OnPropertyChanged(nameof(SelectedThreadListScopeId));
     }
 }

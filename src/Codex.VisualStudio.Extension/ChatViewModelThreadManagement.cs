@@ -596,9 +596,13 @@ public sealed partial class ChatViewModel
         {
             // Invalidate an already queued scope selection before applying the reset defaults.
             Interlocked.Increment(ref threadListScopeSelectionGeneration);
-            if (selectedThreadListScopeId != AllConversationsScopeId)
+            string defaultScope = string.IsNullOrWhiteSpace(CurrentSolutionPath)
+                ? AllConversationsScopeId
+                : CurrentSolutionScopeId;
+            AddCurrentSolutionScopeOption();
+            if (!string.Equals(selectedThreadListScopeId, defaultScope, StringComparison.Ordinal))
             {
-                selectedThreadListScopeId = AllConversationsScopeId;
+                selectedThreadListScopeId = defaultScope;
                 OnPropertyChanged(nameof(SelectedThreadListScopeId));
             }
 
@@ -1211,8 +1215,9 @@ public sealed partial class ChatViewModel
         throw new InvalidDataException("The thread list exceeded the maximum page count.");
     }
 
-    private static IEnumerable<ThreadSearchHit> FilterEligibleSearchHits(IEnumerable<ThreadSearchHit> hits, HashSet<string>? eligible)
-        => eligible is null ? hits : hits.Where(hit => eligible.Contains(hit.Thread.Id));
+    private IEnumerable<ThreadSearchHit> FilterEligibleSearchHits(IEnumerable<ThreadSearchHit> hits, HashSet<string>? eligible)
+        => (eligible is null ? hits : hits.Where(hit => eligible.Contains(hit.Thread.Id)))
+            .Where(hit => !IsSolutionScope || BelongsToCurrentSolution(hit.Thread));
 
     private async Task ArchiveSelectedThreadAsync()
     {

@@ -214,6 +214,14 @@ public sealed partial class ChatViewModel
             }
 
             observedWorkspace = null;
+            // Connect loads the first history page before the workspace can be adopted.
+            await OnUiAsync(() =>
+            {
+                CurrentSolutionPath = workspace is not null
+                    && !string.Equals(workspace.Path, workspace.Directory, StringComparison.OrdinalIgnoreCase)
+                        ? workspace.Path : null;
+                ResetThreadListScope();
+            }).ConfigureAwait(false);
             if (workspace is not null && revision == Interlocked.Read(ref workspaceRevision))
             {
                 await ConnectWithDirectoryUnderGateAsync(workspace.Directory, reloadThreads: true).ConfigureAwait(false);

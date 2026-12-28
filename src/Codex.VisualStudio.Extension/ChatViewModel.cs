@@ -1463,8 +1463,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             Dictionary<string, long> readStateWatermark = CaptureThreadReadStateSequences();
             long scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
             IReadOnlyList<string>? workingDirectories = threadListWorkingDirectories;
-            ThreadPage page = await bridge.ListThreadsAsync(
-                StampOwner(CreateManagedThreadListRequest(workingDirectories), owner), cancellationToken).ConfigureAwait(false);
+            ThreadPage page = await ReadHistoryPageAsync(
+                owner, workingDirectories, null, scopeGeneration, historyGeneration, cancellationToken).ConfigureAwait(false);
             bool applied = false;
             IReadOnlyList<SlashCommandInvocation> canceled = Array.Empty<SlashCommandInvocation>();
             await OnUiAsync(() =>
@@ -1488,7 +1488,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     HistoryStatusText = successMessage;
 
                     // A filtered list says nothing about conversations outside it.
-                    if (page.NextCursor is null && workingDirectories is null
+                    if (!IsSolutionScope && page.NextCursor is null && workingDirectories is null
                         && !showArchivedThreads
                         && string.IsNullOrWhiteSpace(historySearchText)
                         && string.IsNullOrWhiteSpace(selectedThreadSectionId))
@@ -2144,6 +2144,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         ClearQuestionCaptureState();
         initialized = false;
         nextCursor = null;
+        sessionOrigins.Clear();
+        originHistoryRequested = false;
         ResetThreadListScope();
 
         CancellationTokenSource? previousWorktreeRequest;
@@ -3924,6 +3926,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     return;
                 }
 
+                RememberOrigin(thread.Id);
                 Threads.Insert(0, thread);
                 cleanApprovalThreads.Add(thread.Id);
                 if (sourceGeneration != Interlocked.Read(ref selectedThreadGeneration)
@@ -4861,11 +4864,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             if (threadRowsById.TryGetValue(thread.Id, out ThreadHistoryRowViewModel? row))
             {
                 row.UpdateThread(thread);
+                row.OriginLabel = GetOriginLabel(thread);
                 UpdateSearchSnippetActions(row, thread.SearchSnippet);
                 return row;
             }
 
-            row = new ThreadHistoryRowViewModel(thread);
+            row = new ThreadHistoryRowViewModel(thread) { OriginLabel = GetOriginLabel(thread) };
             UpdateSearchSnippetActions(row, thread.SearchSnippet);
             threadRowsById.Add(thread.Id, row);
             return row;
@@ -5747,8 +5751,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             Dictionary<string, long> readStateWatermark = CaptureThreadReadStateSequences();
             long scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
             long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
-            ThreadPage page = await bridge.ListThreadsAsync(
-                StampOwner(CreateManagedThreadListRequest(threadListWorkingDirectories, cursor), owner), lifetime.Token).ConfigureAwait(false);
+            ThreadPage page = await ReadHistoryPageAsync(
+                owner, threadListWorkingDirectories, cursor, scopeGeneration, historyGeneration, lifetime.Token).ConfigureAwait(false);
             await OnUiAsync(() =>
             {
                 lock (threadHistoryStateGate)
@@ -5840,6 +5844,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             : new HashSet<string>(StringComparer.Ordinal);
         foreach (ThreadSummary thread in pageThreads)
         {
+            if (IsSolutionScope && !BelongsToCurrentSolution(thread))
+            {
+                continue;
+            }
+
             if (trackLinkedRelationships)
             {
                 TrackLinkedForkRelationship(thread);
@@ -8328,15 +8337,18 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private async Task<bool> ExecuteForkAsync(string threadId, long goalStopFence)
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
-        if (!await EnsureGoalStopFenceAsync(goalStopFence, threadId).ConfigureAwait(false))
+        long revision = Interlocked.Read(ref workspaceRevision);
+        IWorkerBridge source = bridge;
+        bool SameWorkspace() => IsCurrentOwner(owner) && !WorkspaceChanging && revision == Interlocked.Read(ref workspaceRevision);
+        if (!await EnsureGoalStopFenceAsync(goalStopFence, threadId).ConfigureAwait(false) || !SameWorkspace())
         {
             return false;
         }
 
-        ForkThreadResult result = await bridge.ForkThreadAsync(
+        ForkThreadResult result = await source.ForkThreadAsync(
             StampOwner(new ForkThreadRequest { ThreadId = threadId }, owner),
             lifetime.Token).ConfigureAwait(false);
-        if (!IsCurrentOwner(owner))
+        if (!SameWorkspace())
         {
             return false;
         }
@@ -8354,7 +8366,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         await OnUiAsync(() =>
         {
-            if (!IsCurrentOwner(owner))
+            if (!SameWorkspace())
             {
                 return;
             }
@@ -8365,8 +8377,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 result.Thread.LinkedParentThreadId = result.ParentThreadId;
             }
 
+            RememberOrigin(result.Thread.Id, threadId);
             TrackLinkedForkRelationship(result.Thread);
-            Threads.Insert(0, result.Thread);
+            if (!IsSolutionScope || BelongsToCurrentSolution(result.Thread))
+            {
+                Threads.Insert(0, result.Thread);
+            }
             // Selection loads read-only history. Joining the forked conversation remains an
             // explicit user action, just like selecting any other history entry.
             SelectedThread = result.Thread;
@@ -8685,6 +8701,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 return false;
             }
 
+            if (result.CreatedThread is { } created)
+            {
+                RememberOrigin(created.Id, threadId);
+            }
+
             switch (result.Outcome)
             {
                 case ReviewStartOutcome.Started when result.CreatedThread is not null:
@@ -8716,6 +8737,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             : OnUiAsync(() =>
             {
                 if (IsCurrentOwner(owner)
+                    && (!IsSolutionScope || BelongsToCurrentSolution(thread))
                     && string.IsNullOrWhiteSpace(thread.LinkedParentThreadId)
                     && !Threads.Any(existing => string.Equals(existing.Id, thread.Id, StringComparison.Ordinal)))
                 {

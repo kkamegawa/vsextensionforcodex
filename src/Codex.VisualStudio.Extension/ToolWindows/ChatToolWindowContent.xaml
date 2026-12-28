@@ -2346,6 +2346,13 @@
                                    Style="{StaticResource SelectableContentTextStyle}"
                                    Text="{Binding Cwd}"
                                    TextTrimming="CharacterEllipsis" />
+                        <TextBlock Margin="0,1,0,0" Opacity="0.8" FontSize="10"
+                                   Style="{StaticResource SelectableContentTextStyle}"
+                                   Text="{Binding OriginLabel}"
+                                   TextTrimming="CharacterEllipsis"
+                                   Visibility="{Binding HasOriginLabel, Converter={StaticResource BoolToVis}}"
+                                   ToolTip="{Binding OriginLabel}"
+                                   AutomationProperties.Name="{Binding OriginLabel}" />
                         <TextBlock Margin="0,2,0,0" Opacity="0.8" FontSize="10"
                                    Style="{StaticResource SelectableContentTextStyle}"
                                    Text="{Binding SectionName}"
