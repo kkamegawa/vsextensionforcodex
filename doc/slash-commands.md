@@ -87,7 +87,9 @@ enabled exact `Name + Scope + Path` identity.
 
 ## Worker contract
 
-Worker contract version 32 adds scoped managed announcement snapshots and dismissal
+Worker contract version 33 adds RPCs for reading and dismissing gateway announcements.
+Use the extension and Worker from the same VSIX. The connected app-server version is checked separately.
+Version 32 added scoped managed announcement snapshots and dismissal
 validation. The following entries describe selected earlier changes. Version 18 added captured-owner request and notification scopes.
 Version 15 added structured skill invocation, catalog freshness,
 invalidation, and exact live identity validation. Version 9 added the validated connected Codex version to
