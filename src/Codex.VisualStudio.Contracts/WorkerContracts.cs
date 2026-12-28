@@ -970,6 +970,27 @@ public sealed class ThreadHistoryItem
 
     [DataMember]
     public AgentMessageDisplayDecision? AgentMessageDisplayDecision { get; set; }
+
+    [DataMember]
+    public MessageFileEnvironment? FileEnvironment { get; set; }
+}
+
+[DataContract]
+public sealed class MessageFileEnvironment
+{
+    [DataMember]
+    public string? EnvironmentId { get; set; }
+
+    [DataMember]
+    public string? Cwd { get; set; }
+
+    [DataMember]
+    public IReadOnlyList<string> WorkspaceRoots { get; set; } = Array.Empty<string>();
+
+    // A present but malformed app-server snapshot must not be confused with metadata that a
+    // pre-0.180 server omitted. The UI treats invalid snapshots as non-navigable.
+    [DataMember]
+    public bool IsValid { get; set; } = true;
 }
 
 [DataContract]
@@ -1947,6 +1968,8 @@ public sealed class ConversationEvent
     public bool IsAgentMessage { get; set; }
 
     public AgentMessageDisplayDecision? AgentMessageDisplayDecision { get; set; }
+
+    public MessageFileEnvironment? FileEnvironment { get; set; }
 }
 
 public sealed class ApprovalRequest

@@ -765,6 +765,7 @@ public sealed partial class CodexSessionService
         if (itemType == "agentMessage")
         {
             output.IsAgentMessage = true;
+            output.FileEnvironment = ReadMessageFileEnvironment(item);
             output.PayloadJson = null;
             output.AgentMessageDisplayDecision = ReadAgentMessageDisplayDecision(item, context.FeatureTier);
             if (output.AgentMessageDisplayDecision is { Mode: not AgentMessageDisplayMode.Show } restrictedDecision)

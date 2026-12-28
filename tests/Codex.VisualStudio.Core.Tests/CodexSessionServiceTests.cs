@@ -885,6 +885,7 @@ public sealed partial class CodexSessionServiceTests
             .ToArray();
         Assert.AreEqual(7, items.Length);
         ConversationEvent started = events.Single(value => value.Kind == ConversationEventKind.ItemStarted);
+        Assert.AreEqual("started-agent", started.ItemId);
         Assert.IsTrue(started.IsAgentMessage);
         Assert.IsNull(started.PayloadJson);
         Assert.IsFalse(started.Text!.Contains("private started body", StringComparison.Ordinal));
@@ -1014,6 +1015,215 @@ public sealed partial class CodexSessionServiceTests
 
         Assert.AreEqual("item-1", items.Items.Single().Id);
         Assert.AreEqual("turn-1", items.Items.Single().TurnId);
+    }
+
+    [TestMethod]
+    public async Task ListThreadItemsPreservesValidAndMalformedFileEnvironmentSnapshots()
+    {
+        var connection = new RecordingConnection
+        {
+            Handler = (method, _) => method == "thread/items/list"
+                ? JsonSerializer.SerializeToElement(new
+                {
+                    data = new object[]
+                    {
+                        new
+                        {
+                            turnId = "turn-1",
+                            item = new
+                            {
+                                id = "with-cwd",
+                                type = "agentMessage",
+                                text = "answer",
+                                fileEnvironment = new
+                                {
+                                    environmentId = "executor-a",
+                                    cwd = "/srv/work/project",
+                                    workspaceRoots = new[] { "/srv/work" },
+                                },
+                            },
+                        },
+                        new
+                        {
+                            turnId = "turn-1",
+                            item = new
+                            {
+                                id = "one-root",
+                                type = "agentMessage",
+                                text = "answer",
+                                fileEnvironment = new
+                                {
+                                    environmentId = (string?)null,
+                                    cwd = (string?)null,
+                                    workspaceRoots = new[] { "/srv/work/project" },
+                                },
+                            },
+                        },
+                        new
+                        {
+                            turnId = "turn-1",
+                            item = new
+                            {
+                                id = "multiple-roots",
+                                type = "agentMessage",
+                                text = "answer",
+                                fileEnvironment = new
+                                {
+                                    environmentId = "executor-a",
+                                    cwd = (string?)null,
+                                    workspaceRoots = new[] { "/srv/work/project", "/srv/other" },
+                                },
+                            },
+                        },
+                        new
+                        {
+                            turnId = "turn-1",
+                            item = new
+                            {
+                                id = "case-equivalent-roots",
+                                type = "agentMessage",
+                                text = "answer",
+                                fileEnvironment = new
+                                {
+                                    environmentId = "executor-windows",
+                                    cwd = (string?)null,
+                                    workspaceRoots = new[] { @"C:\Work", @"c:\work" },
+                                },
+                            },
+                        },
+                        new
+                        {
+                            turnId = "turn-1",
+                            item = new { id = "malformed", type = "agentMessage", text = "answer", fileEnvironment = "invalid" },
+                        },
+                        new
+                        {
+                            turnId = "turn-1",
+                            item = new
+                            {
+                                id = "missing-roots",
+                                type = "agentMessage",
+                                text = "answer",
+                                fileEnvironment = new { environmentId = "executor-a", cwd = "/srv/work/project" },
+                            },
+                        },
+                        new
+                        {
+                            turnId = "turn-1",
+                            item = new { id = "metadata-null", type = "agentMessage", text = "legacy answer", fileEnvironment = (object?)null },
+                        },
+                        new { turnId = "turn-1", item = new { id = "metadata-absent", type = "agentMessage", text = "legacy answer" } },
+                    },
+                    nextCursor = (string?)null,
+                })
+                : JsonSerializer.SerializeToElement(new { }),
+        };
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        ThreadItemsPage page = await service.ListThreadItemsAsync("thread-1", "turn-1", null, 50, CancellationToken.None);
+        Dictionary<string, ThreadHistoryItem> items = page.Items.ToDictionary(item => item.Id, StringComparer.Ordinal);
+        MessageFileEnvironment withCwd = items["with-cwd"].FileEnvironment
+            ?? throw new AssertFailedException("The valid file environment was not preserved.");
+        MessageFileEnvironment oneRoot = items["one-root"].FileEnvironment
+            ?? throw new AssertFailedException("The root-only file environment was not preserved.");
+        MessageFileEnvironment multipleRoots = items["multiple-roots"].FileEnvironment
+            ?? throw new AssertFailedException("The multi-root file environment was not preserved.");
+        MessageFileEnvironment caseEquivalentRoots = items["case-equivalent-roots"].FileEnvironment
+            ?? throw new AssertFailedException("Case-equivalent Windows roots should be preserved.");
+        MessageFileEnvironment malformed = items["malformed"].FileEnvironment
+            ?? throw new AssertFailedException("Malformed present metadata must be retained as invalid.");
+        MessageFileEnvironment missingRoots = items["missing-roots"].FileEnvironment
+            ?? throw new AssertFailedException("Missing workspace roots must be retained as invalid.");
+
+        Assert.IsTrue(withCwd.IsValid);
+        Assert.AreEqual("executor-a", withCwd.EnvironmentId);
+        Assert.AreEqual("/srv/work/project", withCwd.Cwd);
+        CollectionAssert.AreEqual(new[] { "/srv/work" }, withCwd.WorkspaceRoots.ToArray());
+        Assert.IsTrue(caseEquivalentRoots.IsValid);
+        CollectionAssert.AreEqual(new[] { @"C:\Work" }, caseEquivalentRoots.WorkspaceRoots.ToArray());
+        Assert.IsTrue(oneRoot.IsValid, "A root-only snapshot is preserved for the UI's ambiguity check.");
+        Assert.IsNull(oneRoot.EnvironmentId);
+        Assert.IsTrue(multipleRoots.IsValid, "A structurally valid multi-root snapshot is preserved for the UI's ambiguity check.");
+        Assert.IsFalse(malformed.IsValid, "Malformed present metadata must not trigger legacy cwd fallback.");
+        Assert.IsFalse(missingRoots.IsValid, "The required workspaceRoots array must be present.");
+        Assert.IsNull(items["metadata-null"].FileEnvironment, "A stable null fileEnvironment is equivalent to omitted metadata.");
+        Assert.IsNull(items["metadata-absent"].FileEnvironment, "Metadata-free history keeps legacy source-thread resolution.");
+    }
+
+    [TestMethod]
+    public async Task LiveAgentMessageLifecyclePreservesFileEnvironmentSnapshots()
+    {
+        var connection = new RecordingConnection();
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+        var events = new List<ConversationEvent>();
+        service.ConversationEventReceived += (value, _) =>
+        {
+            events.Add(value);
+            return Task.CompletedTask;
+        };
+
+        await connection.EmitNotificationAsync("item/started", new
+        {
+            threadId = "thread-1",
+            turnId = "turn-1",
+            item = new
+            {
+                id = "agent-1",
+                type = "agentMessage",
+                fileEnvironment = new
+                {
+                    environmentId = "executor-a",
+                    cwd = "/srv/work/project",
+                    workspaceRoots = new[] { "/srv/work" },
+                },
+            },
+        });
+        await connection.EmitNotificationAsync("item/completed", new
+        {
+            threadId = "thread-1",
+            turnId = "turn-1",
+            item = new
+            {
+                id = "agent-1",
+                type = "agentMessage",
+                text = "src/File.cs:12",
+                fileEnvironment = new
+                {
+                    environmentId = "executor-b",
+                    cwd = "/srv/work/other",
+                    workspaceRoots = new[] { "/srv/work" },
+                },
+            },
+        });
+        await connection.EmitNotificationAsync("item/started", new
+        {
+            threadId = "thread-1",
+            turnId = "turn-1",
+            item = new { id = "agent-null", type = "agentMessage", fileEnvironment = (object?)null },
+        });
+        await connection.EmitNotificationAsync("item/completed", new
+        {
+            threadId = "thread-1",
+            turnId = "turn-1",
+            item = new { id = "agent-null", type = "agentMessage", text = "legacy citation", fileEnvironment = (object?)null },
+        });
+
+        ConversationEvent started = events.Single(value => value.Kind == ConversationEventKind.ItemStarted
+            && string.Equals(value.ItemId, "agent-1", StringComparison.Ordinal));
+        ConversationEvent startedNull = events.Single(value => value.Kind == ConversationEventKind.ItemStarted
+            && string.Equals(value.ItemId, "agent-null", StringComparison.Ordinal));
+        ConversationEvent completed = events.Single(value => value.Kind == ConversationEventKind.ItemCompleted
+            && string.Equals(value.ItemId, "agent-1", StringComparison.Ordinal));
+        ConversationEvent completedNull = events.Single(value => value.Kind == ConversationEventKind.ItemCompleted
+            && string.Equals(value.ItemId, "agent-null", StringComparison.Ordinal));
+        Assert.IsTrue(started.IsAgentMessage);
+        Assert.AreEqual("executor-a", started.FileEnvironment?.EnvironmentId);
+        Assert.AreEqual("executor-b", completed.FileEnvironment?.EnvironmentId);
+        Assert.AreEqual("/srv/work/other", completed.FileEnvironment?.Cwd);
+        Assert.IsNull(startedNull.FileEnvironment);
+        Assert.IsNull(completedNull.FileEnvironment);
     }
 
     [TestMethod]

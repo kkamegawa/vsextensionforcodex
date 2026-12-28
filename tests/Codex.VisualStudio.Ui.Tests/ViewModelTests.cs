@@ -1846,6 +1846,45 @@ public sealed partial class ViewModelTests
         Assert.IsFalse(restored.Text.Contains("interrupted private body", StringComparison.Ordinal));
     }
 
+    [TestMethod]
+    public async Task ChatViewModel_StreamingAgentCitationsRemainInertUntilCompletion()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var vm = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishStateAsync(new WorkerStatus
+        {
+            State = WorkerConnectionState.Ready,
+            FeatureTier = CodexFeatureTier.Baseline,
+        });
+        const string threadId = "thread-citation-live";
+
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemStarted,
+            ThreadId = threadId,
+            TurnId = "turn-citation-live",
+            ItemId = "item-citation-live",
+            IsAgentMessage = true,
+            FileEnvironment = new MessageFileEnvironment
+            {
+                Cwd = "/srv/work/project",
+                WorkspaceRoots = ["/srv/work"],
+            },
+        });
+        await RaiseConversationEventAsync(vm, new ConversationEvent
+        {
+            Kind = ConversationEventKind.AgentMessageDelta,
+            ThreadId = threadId,
+            TurnId = "turn-citation-live",
+            ItemId = "item-citation-live",
+            IsAgentMessage = true,
+            Text = "See File.cs:12 for details.",
+        });
+
+        ChatItemViewModel streamingItem = vm.Items.Single(item => item.ItemId == "item-citation-live");
+        Assert.AreEqual(0, streamingItem.Blocks.SelectMany(static block => block.Actions).Count());
+    }
+
     private static ThreadHistoryItem HistoryItem(string id)
         => new() { Id = id, TurnId = $"turn-{id}", Type = "assistant_message", Text = id };
 
