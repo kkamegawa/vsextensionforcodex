@@ -80,5 +80,8 @@
   "WorkspaceAnnouncement.Dismiss": "閉じる",
   "WorkspaceAnnouncement.Next": "次へ",
   "WorkspaceAnnouncement.Stale": "以前受信したお知らせ",
+  "McpTool.Role": "MCP ツール",
+  "McpTool.Started": "MCP ツール呼び出しを開始しました。",
+  "McpTool.ProgressLabel": "MCP ツールの進行状況",
   "Approval.UnconfirmedByAppServer": "app-server で未確認"
 }

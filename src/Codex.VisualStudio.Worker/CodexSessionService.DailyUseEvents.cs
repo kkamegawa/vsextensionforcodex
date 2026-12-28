@@ -445,16 +445,24 @@ public sealed partial class CodexSessionService
                 string? turnId = GetBoundedString(parameters, "turnId", MaxAttachmentIdentityBytes);
                 string? itemId = GetBoundedString(parameters, "itemId", MaxAttachmentIdentityBytes);
                 string? text = GetBoundedString(parameters, "message", 4096);
-                if (text is not null)
+                string? safeText = text is null ? null : redactor.Redact(text);
+                if (mcpToolCallProgress.TryRecordProgress(
+                        context.Generation,
+                        context.OwnerGeneration,
+                        threadId,
+                        turnId,
+                        itemId,
+                        safeText,
+                        out bool shouldEmit)
+                    && shouldEmit)
                 {
-                    await EmitNoticeAsync(context, new AppServerNotice
+                    await EmitForContextAsync(context, new ConversationEvent
                     {
-                        Kind = AppServerNoticeKind.McpToolCallProgress,
-                        Identity = $"{threadId}:{turnId}:{itemId}",
+                        Kind = ConversationEventKind.McpToolCallProgress,
                         ThreadId = threadId,
                         TurnId = turnId,
                         ItemId = itemId,
-                        Text = text,
+                        Text = safeText,
                     }, cancellationToken).ConfigureAwait(false);
                 }
 
