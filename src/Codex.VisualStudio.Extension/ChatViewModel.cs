@@ -4074,7 +4074,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (CurrentSolutionPath is { } current && MismatchedOrigin(thread) is { } origin)
+        if (CurrentOriginContext is { } current && MismatchedOrigin(thread) is { } origin)
         {
             await OnUiAsync(() =>
             {

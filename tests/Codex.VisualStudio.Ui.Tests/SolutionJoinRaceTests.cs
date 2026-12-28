@@ -79,6 +79,33 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task OpenFolderConfirmsUnknownConversationsFromOtherDirectories()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(new WorkerStatus { State = WorkerConnectionState.Ready }),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(directory.Root, directory.Root));
+        Assert.AreEqual(ChatViewModel.AllConversationsScopeId, vm.SelectedThreadListScopeId);
+        vm.SelectedThread = new ThreadSummary { Id = "local", Cwd = directory.Root };
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.AreEqual("local", bridge.LastResumedThreadId);
+        Assert.IsFalse(vm.HasOriginBanner);
+
+        vm.SelectedThread = new ThreadSummary { Id = "external", Cwd = Path.Combine(directory.Root, "other") };
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsTrue(vm.HasOriginConfirmation);
+        StringAssert.Contains(vm.OriginConfirmationText, directory.Root);
+        Assert.AreEqual("local", bridge.LastResumedThreadId);
+        await RunCommandAsync(vm.OriginJoinCommand, vm.OriginConfirmationId);
+        Assert.AreEqual("external", bridge.LastResumedThreadId);
+        Assert.IsTrue(vm.HasOriginBanner);
+    }
+
+    [TestMethod]
     public async Task LateCrossSolutionResumeCannotJoinReplacementWorkspace()
     {
         using var directory = new TemporaryHistoryDirectory();

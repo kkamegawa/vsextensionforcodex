@@ -37,9 +37,11 @@ public sealed partial class ChatViewModel
                 : $"Joined a conversation from another workspace. Origin: {origin}"
             : string.Empty;
 
+    private string? CurrentOriginContext => CurrentSolutionPath ?? observedWorkspace?.Directory;
+
     private string? MismatchedOrigin(ThreadSummary thread)
     {
-        if (CurrentSolutionPath is not { } current)
+        if (CurrentOriginContext is not { } current)
         {
             return null;
         }
