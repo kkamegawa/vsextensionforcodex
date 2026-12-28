@@ -14,17 +14,29 @@ public sealed class SupportedCodexVersionsTests
 
         Assert.AreEqual(6, root.GetProperty("schemaVersion").GetInt32());
         Assert.AreEqual("0.171.0", SupportedCodexVersions.Minimum);
-        Assert.AreEqual("0.179.0", SupportedCodexVersions.Target);
+        Assert.AreEqual("0.180.0", SupportedCodexVersions.Target);
         Assert.AreEqual("0.177.3", SupportedCodexVersions.Recommended);
         Assert.AreEqual(SupportedCodexVersions.Recommended, root.GetProperty("recommendedVersion").GetString());
         Assert.AreEqual(SupportedCodexVersions.Minimum, root.GetProperty("minimumVersion").GetString());
         Assert.AreEqual(SupportedCodexVersions.Target, root.GetProperty("targetVersion").GetString());
+        JsonElement stableClientRequests = root
+            .GetProperty("methodsByVersion")
+            .GetProperty(SupportedCodexVersions.Target)
+            .GetProperty("stable")
+            .GetProperty("clientRequests");
+        foreach (string method in new[] { "account/workspaceMessages/read", "account/organizationMessages/dismiss" })
+        {
+            Assert.IsTrue(
+                stableClientRequests.EnumerateArray().Any(candidate => candidate.GetString() == method),
+                $"The 0.180.0 stable contract must include {method}.");
+        }
         Assert.AreEqual("0.170.0", SupportedCodexVersions.Tier170);
         Assert.AreEqual("0.171.0", SupportedCodexVersions.Tier171);
         Assert.AreEqual("0.172.0", SupportedCodexVersions.Tier172);
         Assert.AreEqual("0.173.0", SupportedCodexVersions.Tier173);
         Assert.AreEqual("0.174.0", SupportedCodexVersions.Tier174);
         Assert.AreEqual("0.175.0", SupportedCodexVersions.Tier175);
+        Assert.AreEqual("0.180.0", SupportedCodexVersions.Tier180);
         CollectionAssert.AreEqual(
             new[] { "0.170.0" },
             root.GetProperty("compatibilityVersions").EnumerateArray().Select(version => version.GetString()).ToArray());
@@ -57,6 +69,10 @@ public sealed class SupportedCodexVersionsTests
     [DataRow("0.174.0", CodexFeatureTier.Tier174)]
     [DataRow("0.175.0-alpha.1", CodexFeatureTier.Tier174)]
     [DataRow("0.175.0", CodexFeatureTier.Tier175)]
+    [DataRow("0.180.0-alpha.1", CodexFeatureTier.Tier175)]
+    [DataRow("0.180.0", CodexFeatureTier.Tier180)]
+    [DataRow("0.180.1", CodexFeatureTier.Tier180)]
+    [DataRow("0.181.0", CodexFeatureTier.Tier180)]
     public void GetFeatureTierUsesTheSupportedVersionBoundaries(string version, CodexFeatureTier expected)
         => Assert.AreEqual(expected, CodexCliVersion.GetFeatureTier(CodexCliVersion.Parse(version)));
 
@@ -86,8 +102,9 @@ public sealed class SupportedCodexVersionsTests
     [DataRow("0.175.1", false)]
     [DataRow("0.176.0", false)]
     [DataRow("0.179.0", false)]
-    [DataRow("0.179.1-alpha.1", true)]
-    [DataRow("0.180.0", true)]
+    [DataRow("0.179.1-alpha.1", false)]
+    [DataRow("0.180.0", false)]
+    [DataRow("0.180.1", true)]
     public void IsNewerThanTargetUsesSemVerPrecedence(string version, bool expected)
         => Assert.AreEqual(expected, CodexCliVersion.Parse(version).IsNewerThanTarget);
 
