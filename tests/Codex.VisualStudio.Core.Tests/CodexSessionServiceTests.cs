@@ -1078,6 +1078,22 @@ public sealed partial class CodexSessionServiceTests
                         new
                         {
                             turnId = "turn-1",
+                            item = new
+                            {
+                                id = "case-equivalent-roots",
+                                type = "agentMessage",
+                                text = "answer",
+                                fileEnvironment = new
+                                {
+                                    environmentId = "executor-windows",
+                                    cwd = (string?)null,
+                                    workspaceRoots = new[] { @"C:\Work", @"c:\work" },
+                                },
+                            },
+                        },
+                        new
+                        {
+                            turnId = "turn-1",
                             item = new { id = "malformed", type = "agentMessage", text = "answer", fileEnvironment = "invalid" },
                         },
                         new
@@ -1113,6 +1129,8 @@ public sealed partial class CodexSessionServiceTests
             ?? throw new AssertFailedException("The root-only file environment was not preserved.");
         MessageFileEnvironment multipleRoots = items["multiple-roots"].FileEnvironment
             ?? throw new AssertFailedException("The multi-root file environment was not preserved.");
+        MessageFileEnvironment caseEquivalentRoots = items["case-equivalent-roots"].FileEnvironment
+            ?? throw new AssertFailedException("Case-equivalent Windows roots should be preserved.");
         MessageFileEnvironment malformed = items["malformed"].FileEnvironment
             ?? throw new AssertFailedException("Malformed present metadata must be retained as invalid.");
         MessageFileEnvironment missingRoots = items["missing-roots"].FileEnvironment
@@ -1122,6 +1140,8 @@ public sealed partial class CodexSessionServiceTests
         Assert.AreEqual("executor-a", withCwd.EnvironmentId);
         Assert.AreEqual("/srv/work/project", withCwd.Cwd);
         CollectionAssert.AreEqual(new[] { "/srv/work" }, withCwd.WorkspaceRoots.ToArray());
+        Assert.IsTrue(caseEquivalentRoots.IsValid);
+        CollectionAssert.AreEqual(new[] { @"C:\Work" }, caseEquivalentRoots.WorkspaceRoots.ToArray());
         Assert.IsTrue(oneRoot.IsValid, "A root-only snapshot is preserved for the UI's ambiguity check.");
         Assert.IsNull(oneRoot.EnvironmentId);
         Assert.IsTrue(multipleRoots.IsValid, "A structurally valid multi-root snapshot is preserved for the UI's ambiguity check.");

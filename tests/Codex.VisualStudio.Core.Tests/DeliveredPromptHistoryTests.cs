@@ -119,6 +119,8 @@ public sealed partial class CodexSessionServiceTests
                         new { id = "malformed-preview", preview = "... Automation ID: hidden-run-sentinel\n… Automation memory:hidden-memory-sentinel", name = "Plain task" },
                         new { id = "single-line-metadata-preview", preview = "Automation: hidden-task-sentinel", name = "Plain task" },
                         new { id = "truncated-tag-preview", preview = "<automation_id hidden-heartbeat-id-sentinel", name = "Plain task" },
+                        new { id = "malformed-heartbeat-preview", preview = "<heartbeat>hidden-preview-heartbeat-sentinel</heartbeat", name = "Heartbeat task" },
+                        new { id = "closing-heartbeat-preview", preview = "</heartbeat>hidden-closing-heartbeat-sentinel", name = "Heartbeat task" },
                         new { id = "ordinary-preview", preview = ordinary, name = "Ordinary title" },
                         new { id = "automation-title", preview = "Home Automation: fix the dashboard", name = "Home Automation: fix" },
                         new { id = "embedded-marker-preview", preview = "This example mentions Automation ID: as a field name.", name = "Prompt field examples" },
@@ -133,6 +135,7 @@ public sealed partial class CodexSessionServiceTests
                         new { thread = new { id = "safe-search", preview = heartbeat }, snippet = cron },
                         new { thread = new { id = "malformed-search", preview = "… Automation memory: hidden-search-memory-sentinel" }, snippet = "… Automation ID: hidden-search-run-sentinel" },
                         new { thread = new { id = "malformed-heartbeat-search", preview = "<current_time_iso>hidden-search-time-sentinel" }, snippet = "<automation_id>hidden-search-automation-id-sentinel" },
+                        new { thread = new { id = "malformed-heartbeat-wrapper-search", preview = "<heartbeat>hidden-search-heartbeat-preview</heartbeat" }, snippet = "<heartbeat>hidden-search-heartbeat-snippet</heartbeat>" },
                         new { thread = new { id = "single-line-metadata-search", preview = "Automation ID:hidden-search-id-sentinel" }, snippet = "Automation memory:hidden-search-memory-line-sentinel" },
                         new { thread = new { id = "last-run-metadata-search", preview = "Last run: 2026-12-27T10:00:00Z" }, snippet = "… Last run: 2026-12-27T10:00:00Z" },
                         new { thread = new { id = "ordinary-last-run-search", preview = "Last run: failed tests" }, snippet = "Last run: failed tests" },
@@ -160,6 +163,8 @@ public sealed partial class CodexSessionServiceTests
         Assert.IsNull(threads["malformed-preview"].Preview);
         Assert.IsNull(threads["single-line-metadata-preview"].Preview);
         Assert.IsNull(threads["truncated-tag-preview"].Preview);
+        Assert.IsNull(threads["malformed-heartbeat-preview"].Preview);
+        Assert.IsNull(threads["closing-heartbeat-preview"].Preview);
         Assert.AreEqual(ordinary, threads["ordinary-preview"].Preview);
         Assert.AreEqual("Home Automation: fix", threads["automation-title"].Name);
         Assert.AreEqual("Home Automation: fix the dashboard", threads["automation-title"].Preview);
@@ -172,6 +177,8 @@ public sealed partial class CodexSessionServiceTests
         Assert.AreEqual(string.Empty, hits["malformed-search"].Snippet);
         Assert.IsNull(hits["malformed-heartbeat-search"].Thread.Preview);
         Assert.AreEqual(string.Empty, hits["malformed-heartbeat-search"].Snippet);
+        Assert.IsNull(hits["malformed-heartbeat-wrapper-search"].Thread.Preview);
+        Assert.AreEqual(string.Empty, hits["malformed-heartbeat-wrapper-search"].Snippet);
         Assert.IsNull(hits["single-line-metadata-search"].Thread.Preview);
         Assert.AreEqual(string.Empty, hits["single-line-metadata-search"].Snippet);
         Assert.IsNull(hits["last-run-metadata-search"].Thread.Preview);
@@ -202,6 +209,10 @@ public sealed partial class CodexSessionServiceTests
         Assert.IsFalse(serialized.Contains("hidden-search-automation-id-sentinel", StringComparison.Ordinal));
         Assert.IsFalse(serialized.Contains("hidden-task-sentinel", StringComparison.Ordinal));
         Assert.IsFalse(serialized.Contains("hidden-heartbeat-id-sentinel", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-preview-heartbeat-sentinel", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-closing-heartbeat-sentinel", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-search-heartbeat-preview", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-search-heartbeat-snippet", StringComparison.Ordinal));
         Assert.IsFalse(serialized.Contains("hidden-search-id-sentinel", StringComparison.Ordinal));
         Assert.IsFalse(serialized.Contains("hidden-search-memory-line-sentinel", StringComparison.Ordinal));
         Assert.IsFalse(serialized.Contains("hidden-flattened-run", StringComparison.Ordinal));

@@ -42,6 +42,13 @@ public sealed partial class ChatViewModel
 
         if (historyItem.Type != "agentMessage")
         {
+            if (historyItem.Type == "mcpToolCall"
+                && !historyItem.IsActiveMcpToolCall
+                && IsFallbackOnly(historyItem.Parts, historyItem.Text))
+            {
+                return historyItem.Parts.FirstOrDefault(static part => part.Kind == ArtifactPartKind.Fallback)?.Text ?? string.Empty;
+            }
+
             return historyItem.Text ?? string.Empty;
         }
 
