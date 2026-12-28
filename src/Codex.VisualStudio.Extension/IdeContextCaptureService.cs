@@ -15,19 +15,34 @@ internal static class IdeContextCaptureService
     public static async Task<IdeContextInfo?> CaptureAsync(
         string? workspaceRoot,
         IClientContext? clientContext,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? workspaceFilePath = null)
     {
-        if (clientContext is null || !TryGetWorkspaceRoot(workspaceRoot, out string? normalizedRoot))
+        if (!TryGetWorkspaceRoot(workspaceRoot, out string? normalizedRoot))
         {
             return null;
         }
 
+        if (clientContext is null)
+        {
+            return Build(normalizedRoot, null, null, null, workspaceFilePath);
+        }
+
         ITextViewSnapshot? activeView;
+        string? activeDocumentPath = null;
+        string? selectionText = null;
         string? selectedPath;
         try
         {
             activeView = await clientContext.GetActiveTextViewAsync(cancellationToken).ConfigureAwait(false);
-            selectedPath = GetSelectedWorkspacePathFromShellContext(clientContext[ClientContextCategory.Shell]);
+            if (activeView is not null)
+            {
+                activeDocumentPath = activeView.FilePath;
+                if (!activeView.Selection.IsEmpty)
+                {
+                    selectionText = activeView.Selection.Extent.ToString();
+                }
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -36,20 +51,28 @@ internal static class IdeContextCaptureService
         catch (Exception ex)
         {
             ExtensionDiagnostics.Write("IDE context capture failed", ex);
-            return null;
         }
 
-        string? selectionText = null;
-        if (activeView is not null && !activeView.Selection.IsEmpty)
+        try
         {
-            selectionText = activeView.Selection.Extent.ToString();
+            selectedPath = GetSelectedWorkspacePathFromShellContext(clientContext[ClientContextCategory.Shell]);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            ExtensionDiagnostics.Write("IDE selection capture failed", ex);
+            selectedPath = null;
         }
 
         return Build(
             normalizedRoot,
-            activeView?.FilePath,
+            activeDocumentPath,
             selectedPath,
-            selectionText);
+            selectionText,
+            workspaceFilePath);
     }
 
     internal static string? GetSelectedWorkspacePathFromShellContext(string? shellContext)
@@ -70,19 +93,31 @@ internal static class IdeContextCaptureService
         string workspaceRoot,
         string? activeDocumentPath,
         string? selectedFilePath,
-        string? selectionText)
+        string? selectionText,
+        string? workspaceFilePath = null)
     {
         string? activePath = NormalizeWorkspaceFile(workspaceRoot, activeDocumentPath);
+        string? normalizedWorkspaceFile = NormalizeExistingWorkspaceFile(workspaceRoot, workspaceFilePath);
         string? selectedPath = NormalizeWorkspaceFile(workspaceRoot, selectedFilePath);
-        string[] references = selectedPath is not null
+        var references = new List<string>(capacity: 2);
+        if (normalizedWorkspaceFile is not null
+            && !string.Equals(normalizedWorkspaceFile, activePath, StringComparison.OrdinalIgnoreCase))
+        {
+            references.Add(normalizedWorkspaceFile);
+        }
+
+        if (selectedPath is not null
             && !string.Equals(selectedPath, activePath, StringComparison.OrdinalIgnoreCase)
-                ? [selectedPath]
-                : [];
+            && !references.Contains(selectedPath, StringComparer.OrdinalIgnoreCase))
+        {
+            references.Add(selectedPath);
+        }
+
         string? boundedSelection = activePath is null || string.IsNullOrEmpty(selectionText)
             ? null
             : TruncateUtf8(selectionText, MaximumSelectionBytes);
 
-        if (activePath is null && references.Length == 0 && boundedSelection is null)
+        if (activePath is null && references.Count == 0 && boundedSelection is null)
         {
             return null;
         }
@@ -145,6 +180,14 @@ internal static class IdeContextCaptureService
         var mapper = new RemotePathMapper(localRoot, ServerPath.Create(localRoot.Value));
         return mapper.TryMapLocalToServer(localPath, out _)
             ? localPath.Value
+            : null;
+    }
+
+    private static string? NormalizeExistingWorkspaceFile(string workspaceRoot, string? candidatePath)
+    {
+        string? normalizedPath = NormalizeWorkspaceFile(workspaceRoot, candidatePath);
+        return normalizedPath is not null && File.Exists(normalizedPath)
+            ? normalizedPath
             : null;
     }
 }
