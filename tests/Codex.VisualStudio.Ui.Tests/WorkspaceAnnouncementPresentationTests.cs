@@ -20,7 +20,12 @@ public sealed partial class ViewModelTests
 
             WorkerStatus sharedOwner = ReadyOwnerStatus(7, "shared-announcement-owner");
             var retiredBridge = new FakeWorkerBridge();
-            var currentBridge = new FakeWorkerBridge();
+            var currentBridge = new FakeWorkerBridge
+            {
+                ConnectHandler = () => Task.FromResult(sharedOwner),
+                AccountStatusResult = new AccountStatus { State = AccountState.SignedIn },
+                GetWorkspaceAnnouncementsHandler = (_, _) => Task.FromResult(Snapshot(1, "shared-scope", "current")),
+            };
             using var viewModel = new ChatViewModel(
                 retiredBridge,
                 autoConnect: false,
@@ -35,7 +40,7 @@ public sealed partial class ViewModelTests
 
             await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(secondSolution, directory));
             await currentBridge.PublishStateAsync(sharedOwner);
-            await currentBridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "shared-scope", "current"), sharedOwner);
+            await currentBridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn }, sharedOwner);
             await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementTitle == "current");
 
             await retiredCallback(Notification(Snapshot(2, "shared-scope", "late retired notice"), sharedOwner));
