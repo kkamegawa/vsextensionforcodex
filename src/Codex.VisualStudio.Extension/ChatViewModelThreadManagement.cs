@@ -624,7 +624,8 @@ public sealed partial class ChatViewModel
 
     private async Task ResetHistoryViewAsync()
     {
-        InvalidateHistorySummaryCache();
+        // Reset changes the view, not the account or its conversations. Keep the verified
+        // default pages available for scope switches while the live refresh is pending.
         InvalidateHistorySectionCache();
         CancellationTokenSource? retiredSearch = null;
         await OnUiAsync(() =>

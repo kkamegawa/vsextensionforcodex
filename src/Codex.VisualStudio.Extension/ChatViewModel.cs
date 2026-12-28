@@ -1477,27 +1477,23 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             Dictionary<string, long> readStateWatermark = CaptureThreadReadStateSequences();
             long scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
             IReadOnlyList<string>? workingDirectories = threadListWorkingDirectories;
-            HistoryKey? historyKey = CurrentHistoryKey();
-            (ThreadPage first, ThreadPage page, int fetched) = await ReadHistoryPageAsync(
-                owner, workingDirectories, null, scopeGeneration, historyGeneration, cancellationToken).ConfigureAwait(false);
+            var read = new HistoryRead(lease, scopeGeneration, historyGeneration, CurrentHistoryKey(), readStateWatermark);
+            (ThreadPage page, int fetched, bool isFirstPage) = await ReadHistoryPageAsync(
+                read, workingDirectories, null, cancellationToken).ConfigureAwait(false);
             bool applied = false;
             IReadOnlyList<SlashCommandInvocation> canceled = Array.Empty<SlashCommandInvocation>();
             await OnUiAsync(() =>
             {
                 lock (threadHistoryStateGate)
                 {
-                    if (!ReferenceEquals(Volatile.Read(ref activeThreadListRequest), lease)
-                        || !IsCurrentOwner(owner)
-                        || !MatchesOwner(page, owner)
-                        || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
-                        || historyGeneration != Interlocked.Read(ref historyManagementGeneration))
+                    if (!IsCurrentHistoryRead(read, page))
                     {
                         return;
                     }
 
                     int filtered = ReconcileHistoryRows(page.Threads);
                     metrics = new HistoryListMetrics(selectedThreadListScopeId, fetched, filtered, ThreadRows.Count);
-                    CacheHistoryPages(historyKey, first, page, readStateWatermark);
+                    CacheHistoryPage(read, page, isFirstPage, displayed: true);
                     historyHasAdditionalPages = false;
                     ApplyThreadReadStates(page, readStateWatermark);
                     nextCursor = page.NextCursor;
@@ -5906,18 +5902,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             Dictionary<string, long> readStateWatermark = CaptureThreadReadStateSequences();
             long scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
             long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
-            HistoryKey? historyKey = CurrentHistoryKey();
-            (ThreadPage first, ThreadPage page, int fetched) = await ReadHistoryPageAsync(
-                owner, threadListWorkingDirectories, cursor, scopeGeneration, historyGeneration, lifetime.Token).ConfigureAwait(false);
+            var read = new HistoryRead(lease, scopeGeneration, historyGeneration, CurrentHistoryKey(), readStateWatermark);
+            (ThreadPage page, int fetched, bool isFirstPage) = await ReadHistoryPageAsync(
+                read, threadListWorkingDirectories, cursor, lifetime.Token).ConfigureAwait(false);
             await OnUiAsync(() =>
             {
                 lock (threadHistoryStateGate)
                 {
-                    if (!ReferenceEquals(Volatile.Read(ref activeThreadListRequest), lease)
-                        || !IsCurrentOwner(owner)
-                        || !MatchesOwner(page, owner)
-                        || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
-                        || historyGeneration != Interlocked.Read(ref historyManagementGeneration))
+                    if (!IsCurrentHistoryRead(read, page))
                     {
                         return;
                     }
@@ -5927,7 +5919,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     historyHasAdditionalPages = cursor is not null;
                     if (cursor is null)
                     {
-                        CacheHistoryPages(historyKey, first, page, readStateWatermark);
+                        CacheHistoryPage(read, page, isFirstPage, displayed: true);
                     }
                     ApplyThreadReadStates(page, readStateWatermark);
                     nextCursor = page.NextCursor;

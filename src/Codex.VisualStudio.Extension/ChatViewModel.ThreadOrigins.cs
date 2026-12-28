@@ -154,29 +154,47 @@ public sealed partial class ChatViewModel
         return SafeMarkdownService.ToSafeLiteralText(Path.GetFileName(path));
     }
 
+    private sealed record HistoryRead(ThreadListRequestLease Lease, long ScopeGeneration,
+        long HistoryGeneration, HistoryKey? Key, Dictionary<string, long> Watermarks);
+
+    private bool IsCurrentHistoryRead(HistoryRead read, ThreadPage page)
+        => ReferenceEquals(Volatile.Read(ref activeThreadListRequest), read.Lease)
+            && IsCurrentOwner(read.Lease.Owner) && MatchesOwner(page, read.Lease.Owner)
+            && read.ScopeGeneration == Interlocked.Read(ref threadListScopeGeneration)
+            && read.HistoryGeneration == Interlocked.Read(ref historyManagementGeneration);
+
     // A page of unrelated conversations should not make the current solution look empty.
-    private async Task<(ThreadPage First, ThreadPage Displayed, int FetchedCount)> ReadHistoryPageAsync(
-        OwnerSnapshot owner, IReadOnlyList<string>? directories, string? cursor,
-        long scopeGeneration, long historyGeneration, CancellationToken cancellationToken)
+    private async Task<(ThreadPage Displayed, int FetchedCount, bool IsFirstPage)> ReadHistoryPageAsync(
+        HistoryRead read, IReadOnlyList<string>? directories, string? cursor, CancellationToken cancellationToken)
     {
         originHistoryRequested = true;
         IWorkerBridge source = bridge;
-        ThreadPage? first = null;
+        OwnerSnapshot owner = read.Lease.Owner;
         int fetchedCount = 0;
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         for (int pageIndex = 0; ; pageIndex++)
         {
             ThreadPage page = await source.ListThreadsAsync(
                 StampOwner(CreateManagedThreadListRequest(directories, cursor), owner), cancellationToken).ConfigureAwait(false);
-            first ??= page;
             fetchedCount += page.Threads.Count;
-            if (!IsSolutionScope || !IsCurrentOwner(owner) || !MatchesOwner(page, owner)
-                || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
-                || historyGeneration != Interlocked.Read(ref historyManagementGeneration)
+            if (!IsSolutionScope || !IsCurrentHistoryRead(read, page)
                 || page.NextCursor is not { Length: > 0 } next || pageIndex >= 9
                 || !cursors.Add(next) || page.Threads.Any(BelongsToCurrentSolution))
             {
-                return (first, page, fetchedCount);
+                return (page, fetchedCount, cursor is null);
+            }
+
+            // All uses the same unfiltered first request. Make its page available now,
+            // even if finding a matching solution takes several more round trips.
+            if (cursor is null && read.Key is not null)
+            {
+                lock (threadHistoryStateGate)
+                {
+                    if (IsCurrentHistoryRead(read, page))
+                    {
+                        CacheHistoryPage(read, page, isFirstPage: true, displayed: false);
+                    }
+                }
             }
             cursor = next;
         }

@@ -58,6 +58,62 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task HistoryResetSharesFreshFirstPageWhileSolutionScanIsPending()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var target = new ConnectionTargetSnapshot { Kind = ConnectionTargetKind.Local };
+        var scanStarted = HistoryCacheCompletionSource<ListThreadsRequest>();
+        var releaseScan = HistoryCacheCompletionSource<ThreadPage>();
+        int calls = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(new WorkerStatus { State = WorkerConnectionState.Ready, Target = target }),
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "scan-owner" },
+            ListThreadsRequestHandler = (request, token) => Interlocked.Increment(ref calls) switch
+            {
+                1 => Task.FromResult(HistoryCachePage("expired")),
+                2 => Task.FromResult(HistoryCachePage("fresh-first", nextCursor: "second")),
+                3 => WaitForHistoryCachePageAsync(request, scanStarted, releaseScan.Task).WaitAsync(TimeSpan.FromSeconds(10), token),
+                _ => Task.FromResult(HistoryCachePage("refreshed-all")),
+            },
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()), timeProvider: clock)
+        {
+            OriginStore = new ThreadOriginStore(directory.Root),
+        };
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(Path.Combine(directory.Root, "sample.slnx"), directory.Root));
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        clock.Advance(TimeSpan.FromSeconds(31));
+
+        Task reset = RunCommandAsync(vm.ResetHistoryViewCommand);
+        try
+        {
+            var scan = await scanStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.AreEqual("second", scan.Cursor);
+            await RunCommandAsync(vm.CloseHistoryCommand);
+            await RunCommandAsync(vm.ToggleHistoryCommand);
+            Assert.AreEqual(ChatViewModel.CurrentSolutionScopeId, vm.SelectedThreadListScopeId);
+            Assert.AreEqual(0, vm.ThreadRows.Count, "Unknown origins must stay hidden until All is selected.");
+
+            vm.SelectedThreadListScopeId = ChatViewModel.AllConversationsScopeId;
+            Assert.AreEqual("fresh-first", string.Join(",", HistoryCacheThreadIds(vm)),
+                "All must reuse the new first page before the solution scan finishes.");
+            Assert.AreEqual(3, bridge.ListThreadsCallCount);
+        }
+        finally
+        {
+            releaseScan.TrySetResult(HistoryCachePage("late-second"));
+            await reset;
+        }
+
+        await WaitForHistoryCacheThreadIdsAsync(vm, ["refreshed-all"]);
+        Assert.AreEqual(4, bridge.ListThreadsCallCount);
+        Assert.IsNull(bridge.ThreadListRequests.Last().Cursor);
+    }
+
+    [TestMethod]
     public async Task OversizedSolutionPageIsNotReusedWhenSwitchingToAllConversations()
     {
         using var directory = new TemporaryHistoryDirectory();

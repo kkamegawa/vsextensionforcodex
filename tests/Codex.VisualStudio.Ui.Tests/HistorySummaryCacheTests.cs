@@ -81,6 +81,103 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task HistorySummaryCacheKeepsFreshAllPageAcrossResetWhileRefreshIsPending()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        string solution = Path.Combine(directory.Root, "sample.slnx");
+        string otherSolution = Path.Combine(directory.Root, "another.slnx");
+        var target = new ConnectionTargetSnapshot { Kind = ConnectionTargetKind.Local };
+        var ready = new WorkerStatus { State = WorkerConnectionState.Ready, Target = target };
+        var staleRefreshStarted = HistoryCacheCompletionSource<bool>();
+        var releaseStaleRefresh = HistoryCacheCompletionSource<ThreadPage>();
+        var staleRefreshCompleted = HistoryCacheCompletionSource<bool>();
+        var liveAllRefreshStarted = HistoryCacheCompletionSource<bool>();
+        int requestCount = 0;
+
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(ready),
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "history-reset-cache-owner" },
+            ListThreadsRequestHandler = async (_, cancellationToken) =>
+            {
+                int requestNumber = Interlocked.Increment(ref requestCount);
+                return requestNumber switch
+                {
+                    1 => HistoryCachePage("verified-all-page", nextCursor: "solution-page"),
+                    2 => HistoryCachePage("unrelated-solution-page"),
+                    3 => await WaitForStaleHistoryCachePageAsync(
+                        staleRefreshStarted, releaseStaleRefresh.Task, staleRefreshCompleted)
+                        .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken),
+                    _ => await ReturnLiveAllRefreshPageAsync(liveAllRefreshStarted),
+                };
+            },
+        };
+
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()))
+        {
+            OriginStore = new ThreadOriginStore(directory.Root),
+        };
+        vm.OriginStore.Remember("history-reset-cache-owner", target, "verified-all-page", otherSolution);
+        vm.OriginStore.Remember("history-reset-cache-owner", target, "unrelated-solution-page", otherSolution);
+
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(solution, directory.Root));
+        Assert.AreEqual(2, bridge.ListThreadsCallCount, "Ready should prefetch All and current-solution pages.");
+        Assert.AreEqual(0, vm.Threads.Count,
+            "The current-solution page contains only an unrelated row and must display as empty.");
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+
+        long firstAllStart = Stopwatch.GetTimestamp();
+        await SelectHistoryScopeAndWaitAsync(vm, ChatViewModel.AllConversationsScopeId, ["verified-all-page"]);
+        await staleRefreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        TestContext.WriteLine($"Warm All page before reset: {Stopwatch.GetElapsedTime(firstAllStart).TotalMilliseconds:F1} ms");
+
+        await RunCommandAsync(vm.ResetHistoryViewCommand);
+        Assert.AreEqual(ChatViewModel.CurrentSolutionScopeId, vm.SelectedThreadListScopeId);
+        Assert.AreEqual(0, vm.Threads.Count, "Reset must restore the empty current-solution view.");
+        await RunCommandAsync(vm.CloseHistoryCommand);
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        Assert.AreEqual(ChatViewModel.CurrentSolutionScopeId, vm.SelectedThreadListScopeId);
+        Assert.AreEqual(0, vm.Threads.Count,
+            "Reopening must not leak the cached All page into current-solution history.");
+
+        long reopenedAllStart = Stopwatch.GetTimestamp();
+        await SelectHistoryScopeAndWaitAsync(vm, ChatViewModel.AllConversationsScopeId, ["verified-all-page"]);
+        TestContext.WriteLine($"Cached All page after reset while refresh is pending: {Stopwatch.GetElapsedTime(reopenedAllStart).TotalMilliseconds:F1} ms");
+        Assert.AreEqual(3, bridge.ListThreadsCallCount,
+            "Selecting All again should use the still-fresh page while the original refresh remains pending.");
+        Assert.IsFalse(staleRefreshCompleted.Task.IsCompleted);
+        Assert.IsFalse(vm.Threads.Any(thread => thread.Id == "unrelated-solution-page"));
+
+        bool staleRowsWerePresented = false;
+        NotifyCollectionChangedEventHandler collectionChanged = (_, _) =>
+        {
+            if (vm.Threads.Any(thread => thread.Id == "stale-all-refresh-page"))
+            {
+                staleRowsWerePresented = true;
+            }
+        };
+        vm.Threads.CollectionChanged += collectionChanged;
+        try
+        {
+            Task liveAllRowsReady = WaitForHistoryCacheThreadIdsAsync(vm, ["live-all-refresh-page"]);
+            releaseStaleRefresh.SetResult(HistoryCachePage("stale-all-refresh-page"));
+            await staleRefreshCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await liveAllRefreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await liveAllRowsReady;
+        }
+        finally
+        {
+            vm.Threads.CollectionChanged -= collectionChanged;
+        }
+
+        Assert.IsFalse(staleRowsWerePresented,
+            "The obsolete pre-reset refresh must be discarded before the queued live All refresh is applied.");
+        Assert.AreEqual("live-all-refresh-page", string.Join(",", HistoryCacheThreadIds(vm)));
+        Assert.AreEqual(4, bridge.ListThreadsCallCount);
+    }
+
+    [TestMethod]
     public async Task HistorySummaryCachePrefetchCoalescesRepeatedOpenAndCloseWhileReadyRequestIsPending()
     {
         using var directory = new TemporaryHistoryDirectory();
@@ -385,6 +482,12 @@ public sealed partial class ViewModelTests
     {
         started.TrySetResult(true);
         return Task.FromResult(HistoryCachePage("after-account-thread"));
+    }
+
+    private static Task<ThreadPage> ReturnLiveAllRefreshPageAsync(TaskCompletionSource<bool> started)
+    {
+        started.TrySetResult(true);
+        return Task.FromResult(HistoryCachePage("live-all-refresh-page"));
     }
 
     private static Task<ThreadPage> ReturnFinalSolutionPageAsync(TaskCompletionSource<bool> returned)

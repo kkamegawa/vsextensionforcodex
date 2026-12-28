@@ -61,54 +61,55 @@ public sealed partial class ChatViewModel
         Status = thread.Status,
     };
 
-    // Called under threadHistoryStateGate immediately before the live read states are applied.
-    private void CacheHistoryPages(HistoryKey? key, ThreadPage first, ThreadPage displayed,
-        Dictionary<string, long> watermarks)
+    // Called under threadHistoryStateGate. A solution scan may cache the unfiltered
+    // first page without publishing its rows or advancing their read-state sequences.
+    private void CacheHistoryPage(HistoryRead readRequest, ThreadPage page, bool isFirstPage, bool displayed)
     {
-        if (key is null || key != CurrentHistoryKey())
+        if (readRequest.Key is not { } key || key != CurrentHistoryKey())
         {
             return;
         }
 
-        CachedHistoryPage? Snapshot(ThreadPage page)
+        CachedHistoryPage? snapshot = SnapshotHistoryPage(key, page, readRequest.Watermarks, displayed);
+        if (isFirstPage)
         {
-            // Never truncate a page and thereby skip rows when following its cursor.
-            if (page.Threads.Count > MaximumCachedHistoryRows)
-            {
-                return null;
-            }
+            allHistoryPage = snapshot;
+        }
+        if (displayed && (IsSolutionScope || (CurrentSolutionPath is not null
+            && (page.NextCursor is null || page.Threads.Any(BelongsToCurrentSolution)))))
+        {
+            solutionHistoryPage = snapshot;
+        }
+    }
 
-            var rows = new List<CachedHistoryRow>(page.Threads.Count);
-            foreach (ThreadSummary thread in page.Threads)
+    private CachedHistoryPage? SnapshotHistoryPage(HistoryKey key, ThreadPage page,
+        Dictionary<string, long> watermarks, bool displayed)
+    {
+        // Never truncate a page and thereby skip rows when following its cursor.
+        if (page.Threads.Count > MaximumCachedHistoryRows)
+        {
+            return null;
+        }
+
+        var rows = new List<CachedHistoryRow>(page.Threads.Count);
+        foreach (ThreadSummary thread in page.Threads)
+        {
+            long sequence = watermarks.GetValueOrDefault(thread.Id);
+            ThreadReadStateSnapshot? state = null;
+            if (sequence == GetThreadReadStateSequence(thread.Id))
             {
-                long sequence = watermarks.GetValueOrDefault(thread.Id);
-                ThreadReadStateSnapshot? state = null;
-                if (sequence == GetThreadReadStateSequence(thread.Id))
+                if (page.ReadStatesAvailable && page.ReadStates.TryGetValue(thread.Id, out var read))
                 {
-                    if (page.ReadStatesAvailable && page.ReadStates.TryGetValue(thread.Id, out var read))
-                    {
-                        state = new() { Kind = read.Kind, Revision = read.Revision, TurnId = read.TurnId };
-                    }
-                    if (ReferenceEquals(page, displayed))
-                    {
-                        sequence++;
-                    }
+                    state = new() { Kind = read.Kind, Revision = read.Revision, TurnId = read.TurnId };
                 }
-                rows.Add(new(CopyHistorySummary(thread), sequence, state));
+                if (displayed)
+                {
+                    sequence++;
+                }
             }
-            return new(key, timeProvider.GetUtcNow().Add(HistoryPageLifetime), rows.ToArray(), page.NextCursor);
+            rows.Add(new(CopyHistorySummary(thread), sequence, state));
         }
-
-        allHistoryPage = Snapshot(first);
-        if (IsSolutionScope)
-        {
-            solutionHistoryPage = ReferenceEquals(first, displayed) ? allHistoryPage : Snapshot(displayed);
-        }
-        else if (CurrentSolutionPath is not null
-            && (first.NextCursor is null || first.Threads.Any(BelongsToCurrentSolution)))
-        {
-            solutionHistoryPage = allHistoryPage;
-        }
+        return new(key, timeProvider.GetUtcNow().Add(HistoryPageLifetime), rows.ToArray(), page.NextCursor);
     }
 
     private CachedHistoryPage? GetHistoryPage()
