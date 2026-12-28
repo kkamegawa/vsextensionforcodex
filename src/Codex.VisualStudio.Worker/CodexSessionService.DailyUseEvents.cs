@@ -1168,23 +1168,18 @@ public sealed partial class CodexSessionService
         }
 
         string? mimeType = GetMimeTypeForPath(localPath.Value);
-        if (!await DailyUseArtifactFiles.HasMatchingImageSignatureAsync(
-            localRoot,
-            localPath,
-            localPathBoundary,
-            mimeType,
-            cancellationToken).ConfigureAwait(false))
-        {
-            return false;
-        }
-
-        ArtifactPreviewInfo? preview = await DailyUseArtifactFiles.TryReadPreviewAsync(
+        DailyUseArtifactFiles.ImageFileInspection inspection = await DailyUseArtifactFiles.InspectImageFileAsync(
             localRoot,
             localPath,
             localPathBoundary,
             mimeType,
             cancellationToken).ConfigureAwait(false);
-        ArtifactActionKind[] actions = preview is null
+        if (!inspection.IsStructurallyValid)
+        {
+            return false;
+        }
+
+        ArtifactActionKind[] actions = inspection.Preview is null
             ? [ArtifactActionKind.Open, ArtifactActionKind.Reveal]
             : [ArtifactActionKind.Preview, ArtifactActionKind.Open, ArtifactActionKind.Reveal];
         if (!dailyUseArtifactStore.TryRegister(
