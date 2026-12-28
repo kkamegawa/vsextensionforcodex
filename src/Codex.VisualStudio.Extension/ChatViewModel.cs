@@ -191,6 +191,17 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     private Dictionary<string, SkillInfo> skillSelections = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, ChatItemViewModel> inFlightMutations = [];
     private Action<WorkerRecoveryFailureKind>? bridgeConnectionLostHandler;
+    private BridgeEvents? bridgeEvents;
+
+    // Keep the originating worker with callbacks already queued when a workspace closes.
+    internal sealed class BridgeEvents(ChatViewModel owner, IWorkerBridge source)
+    {
+        internal ChatViewModel Owner { get; } = owner;
+        internal Task StateChangedAsync(WorkerNotification<WorkerStatus> value) => Owner.OnStateChangedAsync(source, value);
+        internal Task AccountChangedAsync(WorkerNotification<AccountStatus> value) => Owner.OnAccountChangedAsync(source, value);
+        internal Task ConversationEventReceivedAsync(WorkerNotification<ConversationEvent> value) => Owner.ApplyConversationEventAsync(source, value);
+        internal Task ThreadReadStateChangedAsync(WorkerNotification<ThreadReadStateChangedEvent> value) => Owner.OnThreadReadStateChangedAsync(source, value);
+    }
     private CancellationTokenSource? recoveryCancellation;
     private bool recoveryStatusIsConnectionFailure;
 
@@ -446,7 +457,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         if (autoConnect)
         {
-            _ = TryAutoConnectAsync();
+            StartWorkspaceWatch();
         }
     }
 
@@ -1014,10 +1025,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
         };
         source.ConnectionLost += bridgeConnectionLostHandler;
-        source.StateChanged += OnStateChangedAsync;
-        source.AccountChanged += OnAccountChangedAsync;
-        source.ConversationEventReceived += OnConversationEventAsync;
-        source.ThreadReadStateChanged += OnThreadReadStateChangedAsync;
+        bridgeEvents = new BridgeEvents(this, source);
+        source.StateChanged += bridgeEvents.StateChangedAsync;
+        source.AccountChanged += bridgeEvents.AccountChangedAsync;
+        source.ConversationEventReceived += bridgeEvents.ConversationEventReceivedAsync;
+        source.ThreadReadStateChanged += bridgeEvents.ThreadReadStateChangedAsync;
         source.ThreadSearchPartial += OnThreadSearchPartialAsync;
         source.ThreadHistoryChanged += OnThreadHistoryChangedAsync;
         source.ThreadAttachmentUpdated += OnThreadAttachmentUpdatedAsync;
@@ -1048,10 +1060,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             source.ConnectionLost -= bridgeConnectionLostHandler;
             bridgeConnectionLostHandler = null;
         }
-        source.StateChanged -= OnStateChangedAsync;
-        source.AccountChanged -= OnAccountChangedAsync;
-        source.ConversationEventReceived -= OnConversationEventAsync;
-        source.ThreadReadStateChanged -= OnThreadReadStateChangedAsync;
+        if (bridgeEvents is not null)
+        {
+            source.StateChanged -= bridgeEvents.StateChangedAsync;
+            source.AccountChanged -= bridgeEvents.AccountChangedAsync;
+            source.ConversationEventReceived -= bridgeEvents.ConversationEventReceivedAsync;
+            source.ThreadReadStateChanged -= bridgeEvents.ThreadReadStateChangedAsync;
+            bridgeEvents = null;
+        }
         source.ThreadSearchPartial -= OnThreadSearchPartialAsync;
         source.ThreadHistoryChanged -= OnThreadHistoryChangedAsync;
         source.ThreadAttachmentUpdated -= OnThreadAttachmentUpdatedAsync;
@@ -3154,6 +3170,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         recoveryCancellation?.Dispose();
         recoveryCancellation = null;
         UnsubscribeBridge(bridge);
+        workspaceSubscription?.Dispose();
         UnregisterWorkspaceAnnouncementResume();
         lock (interactionPresentationGate)
         {
@@ -3191,67 +3208,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>
-    /// Started once on construction. Watches for a solution/folder to be open and connects
-    /// automatically using its directory — no prompt, no persisted directory. The tool window
-    /// is restored from the previous layout on VS startup, usually BEFORE a solution finishes
-    /// loading, so a single resolve attempt almost always finds nothing; we poll until a
-    /// workspace appears. Polling stops as soon as we connect, the user connects another way
-    /// (Send/Connect moves us out of <see cref="WorkerConnectionState.Disconnected"/>), or the
-    /// view model is disposed. When no solution/folder is ever opened the window simply stays
-    /// Disconnected and the working-directory prompt is deferred to the user's first send (see
-    /// <see cref="SendAsync"/>, which calls the interactive <see cref="ConnectAsync"/>).
-    /// </summary>
-    private async Task TryAutoConnectAsync()
-    {
-        bool announced = false;
-        while (!lifetime.IsCancellationRequested)
-        {
-            // Once any connect path has moved us past Disconnected, stop watching.
-            if (Status.State != WorkerConnectionState.Disconnected)
-            {
-                return;
-            }
-
-            string? workingDirectory;
-            try
-            {
-                workingDirectory = await workspaceDirectoryResolver.TryResolveFromWorkspaceAsync(lifetime.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
-            {
-                return;
-            }
-
-            if (workingDirectory is not null)
-            {
-                ExtensionDiagnostics.Write($"Auto-connect workspace resolution: \"{workingDirectory}\"");
-                await ConnectWithDirectoryAsync(workingDirectory).ConfigureAwait(false);
-                return;
-            }
-
-            if (!announced)
-            {
-                announced = true;
-                ExtensionDiagnostics.Write("Auto-connect workspace resolution: no solution/folder open (watching for one)");
-                await OnUiAsync(() => Status = new WorkerStatus
-                {
-                    State = WorkerConnectionState.Disconnected,
-                    Message = "Open a solution or folder, or type a message to choose a working directory.",
-                }).ConfigureAwait(false);
-            }
-
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(2), lifetime.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-        }
-    }
-
-    /// <summary>
     /// Interactive connect: resolves the working directory, prompting the user for one if no
     /// solution/folder is open. Used by <see cref="ConnectCommand"/> and lazily by
     /// <see cref="SendAsync"/> before the first send. Returns <see langword="true"/> if the
@@ -3259,6 +3215,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     /// </summary>
     private async Task<bool> ConnectAsync()
     {
+        long revision = Interlocked.Read(ref workspaceRevision);
+        bool IsCurrentWorkspace() => !WorkspaceChanging && revision == Interlocked.Read(ref workspaceRevision);
+        if (!IsCurrentWorkspace())
+        {
+            return false;
+        }
+
         string? workingDirectory;
         try
         {
@@ -3271,15 +3234,26 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
         if (workingDirectory is null)
         {
-            await OnUiAsync(() => Status = new WorkerStatus
+            await OnUiAsync(() =>
             {
-                State = WorkerConnectionState.Disconnected,
-                Message = "No working directory was chosen. Click Connect to choose one.",
+                if (IsCurrentWorkspace())
+                {
+                    Status = new WorkerStatus
+                    {
+                        State = WorkerConnectionState.Disconnected,
+                        Message = "No working directory was chosen. Click Connect to choose one.",
+                    };
+                }
             }).ConfigureAwait(false);
             return false;
         }
 
-        return await ConnectWithDirectoryAsync(workingDirectory).ConfigureAwait(false);
+        // A folder picker may outlive the workspace that opened it.
+        return await profileOperationGate.ExecuteAsync(
+            () => IsCurrentWorkspace()
+                ? new ValueTask<bool>(ConnectWithDirectoryUnderGateAsync(workingDirectory, reloadThreads: false))
+                : ValueTask.FromResult(false),
+            lifetime.Token).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -3872,6 +3846,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         // New conversations omit the provider so the app-server uses its effective Codex configuration.
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        IWorkerBridge sourceBridge = bridge;
+        bool IsSameWorkspace() => !WorkspaceChanging && ReferenceEquals(sourceBridge, bridge);
         long sourceGeneration;
         long sourceUserApprovalSelectionRevision;
         string? sourceThreadId;
@@ -3894,7 +3870,12 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             try
             {
-                thread = await bridge.StartThreadAsync(
+                if (!IsSameWorkspace())
+                {
+                    return;
+                }
+
+                thread = await sourceBridge.StartThreadAsync(
                     StampOwner(new StartThreadRequest(), owner),
                     lifetime.Token).ConfigureAwait(false);
             }
@@ -3906,6 +3887,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }, exception => exception is StreamJsonRpc.RemoteInvocationException { ErrorCode: WorkerErrorCodes.UpstreamOperationFailed }
             && GetProviderErrorCode(exception) is not null)
             .ConfigureAwait(false);
+        if (!IsSameWorkspace())
+        {
+            return null;
+        }
+
         if (!started || thread is null)
         {
             if (providerStartFailure is not null && GetProviderErrorCode(providerStartFailure) is not null)
@@ -3933,7 +3919,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             lock (threadApprovalSelectionGate)
             {
-                if (!IsCurrentOwner(owner))
+                if (!IsSameWorkspace() || !IsCurrentOwner(owner))
                 {
                     return;
                 }
@@ -5425,10 +5411,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         return (result, truncated);
     }
 
-    private Task OnThreadReadStateChangedAsync(WorkerNotification<ThreadReadStateChangedEvent> notification)
+    private Task OnThreadReadStateChangedAsync(IWorkerBridge eventBridge, WorkerNotification<ThreadReadStateChangedEvent> notification)
         => OnUiAsync(() =>
         {
-            if (!IsNotificationCurrent(notification)
+            if (!ReferenceEquals(eventBridge, bridge) || !IsNotificationCurrent(notification)
                 || string.IsNullOrWhiteSpace(notification.Value.ThreadId)
                 || !IsThreadReadStateAvailable)
             {
@@ -6130,6 +6116,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return;
         }
 
+        if (!await VerifyWorkspaceForSendAsync().ConfigureAwait(false))
+        {
+            return;
+        }
+
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         // Typing a normal message supersedes a still-pending prose-detected choice card (the user
         // chose to answer in their own words instead of picking an option).
@@ -6177,7 +6168,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 break;
         }
 
-        await SendMessageAsync(text, clearComposer: true).ConfigureAwait(false);
+        bool connected = Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval;
+        await SendMessageAsync(text, clearComposer: true, expectedOwner: connected ? owner : null).ConfigureAwait(false);
     }
 
     // Core send path, shared by the composer (clearComposer: true) and the synthetic-choice resolver
@@ -6191,11 +6183,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         string? expectedThreadId, long? expectedSelectionGeneration, bool implementPlan = false, bool forceStartTurn = false,
         Action<string>? onThreadCreated = null)
     {
-        bool IsExpectedTargetCurrent() => expectedSelectionGeneration is null
-            ? expectedThreadId is null
-            : expectedSelectionGeneration == Interlocked.Read(ref selectedThreadGeneration)
-                && (expectedThreadId is null
-                    || string.Equals(SelectedThread?.Id ?? Status.ThreadId ?? string.Empty, expectedThreadId, StringComparison.Ordinal));
+        long workspaceAtSend = Interlocked.Read(ref workspaceRevision);
+        bool IsExpectedTargetCurrent() => !WorkspaceChanging && workspaceAtSend == Interlocked.Read(ref workspaceRevision)
+            && (expectedSelectionGeneration is null
+                ? expectedThreadId is null
+                : expectedSelectionGeneration == Interlocked.Read(ref selectedThreadGeneration)
+                    && (expectedThreadId is null
+                        || string.Equals(SelectedThread?.Id ?? Status.ThreadId ?? string.Empty, expectedThreadId, StringComparison.Ordinal)));
 
         if (!IsExpectedTargetCurrent())
         {
@@ -6231,9 +6225,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             // sending. Leave the composer text intact if the user cancels the prompt or the
             // connection fails, so nothing is lost.
             bool connected = await ConnectAsync().ConfigureAwait(false);
-            if (!connected)
+            if (!connected || !IsExpectedTargetCurrent())
             {
                 return false;
+            }
+            if (expectedOwner is null)
+            {
+                owner = CaptureOwnerSnapshot();
             }
         }
 
@@ -6270,7 +6268,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
         IWorkerBridge turnBridge = bridge;
 
-        if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
+        if (WorkspaceChanging || !IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
         {
             return false;
         }
@@ -6328,7 +6326,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
                 return false;
             }
-            if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
+            if (WorkspaceChanging || !IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
             {
                 if (optimisticItem is not null)
                 {
@@ -6347,7 +6345,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 {
                     lock (permissionRecoveryGate)
                     {
-                        if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge)
+                        if (WorkspaceChanging || !IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge)
                             || modeRevision != Interlocked.Read(ref selectedModeRevision)
                             || !IsExpectedTargetCurrent() || (forceStartTurn && Status.TurnId is not null)
                             || approvalFence is null || !CanDispatchThreadApproval(approvalFence)
@@ -6521,7 +6519,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             Guid operationId = Guid.NewGuid();
             await OnUiAsync(() =>
             {
-                if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge)
+                if (WorkspaceChanging || !IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge)
                     || !IsExpectedTargetCurrent())
                 {
                     return;
@@ -6663,7 +6661,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             ? await IdeContextCaptureService.CaptureAsync(
                 workingDirectory,
                 AsyncCommand.CurrentClientContext,
-                lifetime.Token).ConfigureAwait(false)
+                lifetime.Token,
+                observedWorkspace?.Path).ConfigureAwait(false)
             : null;
         TurnSettingResolution reasoning = ResolveReasoningSetting(threadId);
         TurnSettingResolution serviceTier = ResolveServiceTierSetting(threadId);
@@ -9110,6 +9109,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         IWorkerBridge turnBridge = bridge;
+        if (!await VerifyWorkspaceForSendAsync().ConfigureAwait(false) || !ReferenceEquals(turnBridge, bridge))
+        {
+            return false;
+        }
         string prompt = invocation.Arguments.Trim();
         string? blocker = prompt.Length > 0 && threadId is not null
             ? GetCollaborationModeBlocker(threadId, forcePlanMode: true)
@@ -9185,7 +9188,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             lock (permissionRecoveryGate)
             {
-                if (!IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
+                if (WorkspaceChanging || !IsCurrentOwner(owner) || IsRecovering || !ReferenceEquals(bridge, turnBridge))
                 {
                     return;
                 }
@@ -10011,7 +10014,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             lifetime.Token)).ConfigureAwait(false);
     }
 
-    private async Task OnStateChangedAsync(WorkerNotification<WorkerStatus> notification)
+    private async Task OnStateChangedAsync(IWorkerBridge statusBridge, WorkerNotification<WorkerStatus> notification)
     {
         WorkerStatus value = notification.Value;
         bool applied = false;
@@ -10019,7 +10022,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         bool refreshThreadManagementData = false;
         await OnUiAsync(() =>
         {
-            if (!CanApplyStatusNotification(notification))
+            if (!ReferenceEquals(statusBridge, bridge) || !CanApplyStatusNotification(notification))
             {
                 return;
             }
@@ -10169,18 +10172,18 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task OnAccountChangedAsync(WorkerNotification<AccountStatus> notification)
+    private async Task OnAccountChangedAsync(IWorkerBridge eventBridge, WorkerNotification<AccountStatus> notification)
     {
         AccountStatus value = notification.Value;
         await OnUiAsync(() =>
         {
-            if (IsNotificationCurrent(notification))
+            if (ReferenceEquals(eventBridge, bridge) && IsNotificationCurrent(notification))
             {
                 ExtensionDiagnostics.Write($"Account status notification received state={value.State} plan={value.PlanType ?? "none"}");
                 UpdateAccount(value);
             }
         }).ConfigureAwait(false);
-        if (IsNotificationCurrent(notification)
+        if (ReferenceEquals(eventBridge, bridge) && IsNotificationCurrent(notification)
             && value.State == AccountState.SignedIn
             && Status.State == WorkerConnectionState.Ready)
         {
@@ -10400,13 +10403,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         };
     }
 
-    private async Task OnConversationEventAsync(WorkerNotification<ConversationEvent> notification)
+    private Task OnConversationEventAsync(WorkerNotification<ConversationEvent> notification)
+        => ApplyConversationEventAsync(bridge, notification);
+
+    private async Task ApplyConversationEventAsync(IWorkerBridge eventBridge, WorkerNotification<ConversationEvent> notification)
     {
         ConversationEvent value = notification.Value;
         bool isTurnCompleted = value.Kind == ConversationEventKind.TurnCompleted;
         await OnUiAsync(() =>
         {
-            if (!IsNotificationCurrent(notification))
+            if (!ReferenceEquals(eventBridge, bridge) || !IsNotificationCurrent(notification))
             {
                 return;
             }
@@ -10743,7 +10749,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         // A completed turn is an explicit usage-consumption boundary. Refresh after the
         // transcript projection so the header and flyout show the post-turn snapshot without
         // blocking UI-bound collection updates on the rate-limit RPC.
-        if (isTurnCompleted && IsNotificationCurrent(notification))
+        if (isTurnCompleted && ReferenceEquals(eventBridge, bridge) && IsNotificationCurrent(notification))
         {
             await RefreshUsageAsync(force: true).ConfigureAwait(false);
         }
@@ -13774,6 +13780,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             ? CanStopThreadGoal()
             : (!string.IsNullOrWhiteSpace(ComposerText) || (Status.TurnId is null && (HasPendingAttachments || HasPendingSkill)))
         && !IsRecovering
+        && !WorkspaceChanging
         && !HasPermissionRecoveryHold
         && (SelectedThread is null || IsThreadJoined || IsProviderGoalRecoveryComposerText())
         && !HasComposerAdmissionReason
