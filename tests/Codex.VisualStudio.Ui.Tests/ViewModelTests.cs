@@ -20,6 +20,227 @@ public sealed partial class ViewModelTests
     private static readonly string[] ExpectedThreadIdsAfterDuplicatePages = ["thread-a", "thread-b"];
     private static readonly string[] ExpectedRowIdsAfterSelectedThreadLeavesPage = ["thread-b", "thread-c"];
 
+    [TestMethod]
+    public async Task ChatViewModel_WorkspaceChangeInSameDirectoryStartsFreshConversationOnNewBridge()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"codex workspace switch {Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var initialBridge = new FakeWorkerBridge();
+            var replacementBridge = new FakeWorkerBridge();
+            int factoryCalls = 0;
+            using var viewModel = new ChatViewModel(
+                initialBridge,
+                autoConnect: false,
+                settingsStore: new MemorySettingsStore(new ExtensionSettings()),
+                bridgeFactory: () =>
+                {
+                    factoryCalls++;
+                    return replacementBridge;
+                });
+
+            string firstSolution = Path.Combine(directory, "sample.slnx");
+            string secondSolution = Path.Combine(directory, "another.slnx");
+            await File.WriteAllTextAsync(firstSolution, "<Solution />");
+            await File.WriteAllTextAsync(secondSolution, "<Solution />");
+            await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(firstSolution, directory));
+            Assert.AreEqual(1, initialBridge.ConnectCallCount);
+            Assert.AreEqual(directory, GetWorkingDirectory(viewModel));
+
+            var previousThread = new ThreadSummary { Id = "sample-thread", Preview = "sample solution context" };
+            viewModel.Threads.Add(previousThread);
+            viewModel.SelectedThread = previousThread;
+            MarkSelectedThreadJoinedForFixture(viewModel);
+            viewModel.Items.Add(new ChatItemViewModel("Codex", "sample solution result", ConversationEventKind.AgentMessageDelta));
+
+            await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(secondSolution, directory));
+
+            Assert.AreEqual(1, factoryCalls, "A different solution in the same directory still starts a new workspace session.");
+            Assert.AreEqual(1, replacementBridge.ConnectCallCount);
+            Assert.AreEqual(directory, GetWorkingDirectory(viewModel));
+            Assert.IsNull(viewModel.SelectedThread, "The previous solution's conversation must not carry over.");
+            Assert.AreEqual(0, viewModel.Threads.Count);
+            Assert.IsFalse(viewModel.Items.Any(static item => item.Text.Contains("sample solution result", StringComparison.Ordinal)));
+
+            long beforeDuplicate = GetWorkspaceRevision(viewModel);
+            await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(secondSolution, directory));
+            Assert.AreEqual(beforeDuplicate, GetWorkspaceRevision(viewModel));
+            Assert.AreEqual(1, factoryCalls, "Repeated notifications for the same solution must not rotate the session again.");
+            Assert.AreEqual(1, replacementBridge.ConnectCallCount);
+
+            await SendMessageAsync(viewModel, "inspect the active solution", clearComposer: false);
+            Assert.AreEqual(1, replacementBridge.StartThreadCallCount, $"{viewModel.Status.State} thread={viewModel.SelectedThread?.Id} held={viewModel.HasPermissionRecoveryHold} {string.Join(" / ", viewModel.Items.Select(item => item.Text))}");
+            Assert.IsNotNull(viewModel.SelectedThread);
+            Assert.AreEqual("thread-1", viewModel.SelectedThread!.Id);
+            Assert.IsNotNull(replacementBridge.LastStartTurnRequest?.IdeContext);
+            CollectionAssert.Contains(replacementBridge.LastStartTurnRequest!.IdeContext!.ReferencedFilePaths.ToArray(), secondSolution);
+            Assert.AreEqual(0, initialBridge.StartTurnCallCount, "The previous bridge must never receive a send after the workspace switch.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_StandaloneProjectChangeAcrossDirectoriesStartsFreshConversationWithProjectContext()
+    {
+        string firstDirectory = Path.Combine(Path.GetTempPath(), $"codex standalone project first {Guid.NewGuid():N}");
+        string secondDirectory = Path.Combine(Path.GetTempPath(), $"codex standalone project second {Guid.NewGuid():N}");
+        Directory.CreateDirectory(firstDirectory);
+        Directory.CreateDirectory(secondDirectory);
+        try
+        {
+            string firstProject = Path.Combine(firstDirectory, "sample.csproj");
+            string secondProject = Path.Combine(secondDirectory, "another.csproj");
+            await File.WriteAllTextAsync(firstProject, "<Project />");
+            await File.WriteAllTextAsync(secondProject, "<Project />");
+
+            var previousBridge = new FakeWorkerBridge();
+            var replacementBridge = new FakeWorkerBridge();
+            using var viewModel = new ChatViewModel(
+                previousBridge,
+                autoConnect: false,
+                settingsStore: new MemorySettingsStore(new ExtensionSettings()),
+                bridgeFactory: () => replacementBridge);
+
+            await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(firstProject, firstDirectory));
+            await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(secondProject, secondDirectory));
+
+            Assert.AreEqual(1, replacementBridge.ConnectCallCount);
+            Assert.AreEqual(secondDirectory, GetWorkingDirectory(viewModel));
+            Assert.IsNull(viewModel.SelectedThread);
+
+            await SendMessageAsync(viewModel, "inspect the open project", clearComposer: false);
+
+            Assert.AreEqual(0, previousBridge.StartTurnCallCount, "The old project worker must not receive the new project query.");
+            Assert.AreEqual(1, replacementBridge.StartThreadCallCount);
+            Assert.AreEqual(1, replacementBridge.StartTurnCallCount);
+            Assert.IsNotNull(replacementBridge.LastStartTurnRequest?.IdeContext);
+            CollectionAssert.Contains(replacementBridge.LastStartTurnRequest!.IdeContext!.ReferencedFilePaths.ToArray(), secondProject);
+        }
+        finally
+        {
+            Directory.Delete(firstDirectory, recursive: true);
+            Directory.Delete(secondDirectory, recursive: true);
+        }
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_ClosingAndReopeningSameWorkspaceStartsFreshSession()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"codex workspace reopen {Guid.NewGuid():N}");
+        string solution = Path.Combine(directory, "sample.slnx");
+        var initialBridge = new FakeWorkerBridge();
+        var replacementBridge = new FakeWorkerBridge();
+        using var viewModel = new ChatViewModel(
+            initialBridge,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()),
+            bridgeFactory: () => replacementBridge);
+
+        var identity = new WorkspaceIdentity(solution, directory);
+        await viewModel.ObserveWorkspaceAsync(identity);
+        var previousThread = new ThreadSummary { Id = "sample-thread" };
+        viewModel.Threads.Add(previousThread);
+        viewModel.SelectedThread = previousThread;
+        MarkSelectedThreadJoinedForFixture(viewModel);
+
+        await viewModel.ObserveWorkspaceAsync(null);
+        Assert.IsNull(viewModel.SelectedThread);
+        Assert.AreEqual(0, viewModel.Threads.Count);
+        Assert.IsNull(GetWorkingDirectory(viewModel));
+
+        await viewModel.ObserveWorkspaceAsync(identity);
+
+        Assert.AreEqual(1, replacementBridge.ConnectCallCount);
+        Assert.AreEqual(directory, GetWorkingDirectory(viewModel));
+        Assert.IsNull(viewModel.SelectedThread, "Reopening the same path after a close is a new conversation session.");
+        Assert.AreEqual(0, viewModel.Threads.Count);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_StaleWorkspaceRevisionCannotReplaceCurrentWorkspace()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"codex workspace revision {Guid.NewGuid():N}");
+        var firstBridge = new FakeWorkerBridge();
+        var currentBridge = new FakeWorkerBridge();
+        int factoryCalls = 0;
+        using var viewModel = new ChatViewModel(
+            firstBridge,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()),
+            bridgeFactory: () =>
+            {
+                factoryCalls++;
+                return currentBridge;
+            });
+
+        await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(Path.Combine(directory, "sample.slnx"), directory));
+        long staleRevision = GetWorkspaceRevision(viewModel);
+        string currentSolution = Path.Combine(directory, "another.slnx");
+        await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(currentSolution, directory));
+
+        await viewModel.ObserveWorkspaceAsync(
+            new WorkspaceIdentity(Path.Combine(directory, "sample.slnx"), directory),
+            staleRevision);
+
+        Assert.AreEqual(1, factoryCalls);
+        Assert.AreEqual(1, currentBridge.ConnectCallCount);
+        Assert.AreEqual(directory, GetWorkingDirectory(viewModel));
+        Assert.IsNull(viewModel.SelectedThread);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_WorkspaceChangeDuringPendingThreadStartDoesNotAdoptPreviousThread()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"codex workspace pending send {Guid.NewGuid():N}");
+        var initialBridge = new FakeWorkerBridge();
+        var replacementBridge = new FakeWorkerBridge();
+        var startRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseOldStart = new TaskCompletionSource<ThreadSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
+        initialBridge.StartThreadHandler = (_, _) =>
+        {
+            startRequested.TrySetResult();
+#pragma warning disable VSTHRD003 // The test holds the simulated Worker response until the workspace changes.
+            return releaseOldStart.Task;
+#pragma warning restore VSTHRD003
+        };
+
+        using var viewModel = new ChatViewModel(
+            initialBridge,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()),
+            bridgeFactory: () => replacementBridge);
+        await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(Path.Combine(directory, "sample.slnx"), directory));
+
+        Task pendingSend = SendMessageAsync(viewModel, "query from sample.slnx", clearComposer: false);
+        await startRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        string currentSolution = Path.Combine(directory, "another.slnx");
+        await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(currentSolution, directory));
+        Assert.AreEqual(1, replacementBridge.ConnectCallCount);
+        Assert.AreEqual(directory, GetWorkingDirectory(viewModel));
+
+        releaseOldStart.SetResult(new ThreadSummary { Id = "late-sample-thread", Preview = "old solution" });
+        await pendingSend.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsNull(viewModel.SelectedThread, "A delayed start result from the prior workspace must not become selected.");
+        Assert.IsFalse(viewModel.Threads.Any(static thread => thread.Id == "late-sample-thread"));
+
+        await SendMessageAsync(viewModel, "query from another.slnx", clearComposer: false);
+        Assert.AreEqual(1, replacementBridge.StartThreadCallCount);
+        Assert.AreEqual("thread-1", viewModel.SelectedThread?.Id);
+    }
+
+    private static string? GetWorkingDirectory(ChatViewModel viewModel)
+        => (string?)typeof(ChatViewModel).GetField("workingDirectory", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(viewModel);
+
+    private static long GetWorkspaceRevision(ChatViewModel viewModel)
+        => (long)(typeof(ChatViewModel).GetField("workspaceRevision", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(viewModel)
+            ?? throw new InvalidOperationException("Could not find workspace revision."));
+
     private static readonly ApprovalDecision[] AcceptDeclineCancel =
         [ApprovalDecision.Accept, ApprovalDecision.Decline, ApprovalDecision.Cancel];
 
@@ -15550,7 +15771,7 @@ public sealed partial class ViewModelTests
                 // Legacy tests unrelated to approval selection use a safe preset and a verified
                 // test account. Explicit account and approval fixtures retain their own behavior.
                 Delegate[] subscribers = StateChanged!.GetInvocationList();
-                legacyViewModel = subscribers is [{ Target: ChatViewModel viewModel }]
+                legacyViewModel = subscribers is [{ Target: ChatViewModel.BridgeEvents { Owner: var viewModel } }]
                     ? viewModel
                     : throw new InvalidOperationException("Expected exactly one ChatViewModel state subscriber.");
                 ExtensionSettings settings = GetPrivateField<ExtensionSettings>(legacyViewModel, "settings")
