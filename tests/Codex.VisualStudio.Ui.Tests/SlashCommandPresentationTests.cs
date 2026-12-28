@@ -269,14 +269,50 @@ public sealed class SlashCommandPresentationTests
         Assert.AreEqual("*", hostRows[1].Attribute("Height")?.Value,
             "The history surface must use the flexible transcript row.");
         Assert.AreEqual("2", historyList.Attribute("Grid.Row")?.Value);
-        XElement actions = historyGrid.Elements(Presentation + "WrapPanel")
+        XElement actions = historyGrid.Elements(Presentation + "StackPanel")
             .Single(element => element.Attribute("Grid.Row")?.Value == "3");
+        XElement actionButtons = actions.Elements(Presentation + "WrapPanel").First();
         XElement join = historyPanel.Descendants(Presentation + "Button")
             .Single(element => element.Attribute("Command")?.Value == "{Binding JoinThreadCommand}");
-        Assert.AreSame(actions, loadMoreHistory.Parent);
-        Assert.AreSame(actions, join.Parent,
+        Assert.AreSame(actionButtons, loadMoreHistory.Parent);
+        Assert.AreSame(actionButtons, join.Parent,
             "Join must remain reachable even when conversation details are collapsed or scrolled.");
         Assert.AreEqual("{Binding IsHistoryOnly, Converter={StaticResource BoolToVis}}", join.Attribute("Visibility")?.Value);
+        XElement originConfirmation = actions.Elements(Presentation + "Border")
+            .Single(element => element.Attribute("Visibility")?.Value == "{Binding HasOriginConfirmation, Converter={StaticResource BoolToVis}}");
+        XElement confirmationText = originConfirmation.Descendants(Presentation + "TextBlock")
+            .Single(element => element.Attribute("Text")?.Value == "{Binding OriginConfirmationText}");
+        XElement confirmationScroll = confirmationText.Parent!;
+        Assert.AreEqual("ScrollViewer", confirmationScroll.Name.LocalName);
+        Assert.AreEqual("72", confirmationScroll.Attribute("MaxHeight")?.Value,
+            "Long paths in the warning must not push the decision buttons below the visible history actions.");
+        Assert.AreEqual("Auto", confirmationScroll.Attribute("VerticalScrollBarVisibility")?.Value);
+        Assert.AreEqual("Disabled", confirmationScroll.Attribute("HorizontalScrollBarVisibility")?.Value);
+        foreach ((string command, string label) in new[]
+        {
+            ("{Binding OriginNewCommand}", "{Binding OriginNewText}"),
+            ("{Binding OriginJoinCommand}", "{Binding OriginJoinText}"),
+            ("{Binding OriginCancelCommand}", "{Binding OriginCancelText}"),
+        })
+        {
+            XElement choice = originConfirmation.Descendants(Presentation + "Button")
+                .Single(element => element.Attribute("Command")?.Value == command);
+            Assert.AreEqual("{Binding OriginConfirmationId}", choice.Attribute("CommandParameter")?.Value,
+                "Every choice must carry the confirmation identity so a stale click cannot apply to a later selection.");
+            Assert.AreEqual(label, choice.Attribute("Content")?.Value);
+        }
+        XElement originBanner = document.Descendants(Presentation + "Border")
+            .Single(element => element.Attribute("Visibility")?.Value == "{Binding HasOriginBanner, Converter={StaticResource BoolToVis}}");
+        XElement originBannerText = originBanner.Element(Presentation + "TextBlock")!;
+        Assert.AreEqual("{Binding OriginBannerText}", originBannerText.Attribute("Text")?.Value);
+        Assert.AreEqual("54", originBannerText.Attribute("MaxHeight")?.Value,
+            "The persistent origin notice must not expand the main status header without limit.");
+        Assert.AreEqual("{Binding OriginBannerText}", originBannerText.Attribute("ToolTip")?.Value,
+            "The full origin notice must remain available when the compact header text is trimmed.");
+        XElement originLabel = historyList.Descendants(Presentation + "TextBlock")
+            .Single(element => element.Attribute("Text")?.Value == "{Binding OriginLabel}");
+        Assert.AreEqual("{Binding HasOriginLabel, Converter={StaticResource BoolToVis}}", originLabel.Attribute("Visibility")?.Value);
+        Assert.AreEqual("{Binding OriginLabel}", originLabel.Attribute("ToolTip")?.Value);
         Assert.IsNull(historyList.Attribute("MinHeight"),
             "The conversation list must be allowed to shrink with a short tool-window viewport instead of clipping the panel.");
         Assert.AreEqual("True", historyList.Attribute("VirtualizingPanel.IsVirtualizing")?.Value);
@@ -286,8 +322,8 @@ public sealed class SlashCommandPresentationTests
         Assert.AreEqual("{Binding IsHistoryDetailsExpanded, Mode=TwoWay}", details.Attribute("IsExpanded")?.Value);
         Assert.AreEqual("{StaticResource CommandOutputExpanderStyle}", details.Attribute("Style")?.Value,
             "The details expander must use the Visual Studio themed header and glyph.");
-        Assert.AreEqual("Visible", details.Attribute("Visibility")?.Value,
-            "The expander style must not inherit its command-output-only collapsed default.");
+        Assert.AreEqual("{Binding ShowHistoryDetails, Converter={StaticResource BoolToVis}}", details.Attribute("Visibility")?.Value,
+            "History actions must not remain visible for a filtered-out preview.");
         Assert.AreEqual("2*", historyRows[2].Attribute("Height")?.Value,
             "The virtualized history list receives twice the expanded details region's flexible space.");
         Assert.AreEqual("Auto", historyRows[3].Attribute("Height")?.Value,
