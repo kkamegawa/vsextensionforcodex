@@ -249,12 +249,12 @@ public sealed partial class ViewModelTests
     {
         var bridge = new FakeWorkerBridge
         {
-            ListThreadItemsHandler = (_, _) => Task.FromResult(new ThreadItemsPage()),
+            ListThreadItemsHandler = (_, _) => Task.FromResult(new ThreadItemsPage { NextCursor = "older" }),
         };
         using var viewModel = new ChatViewModel(bridge, autoConnect: false);
         await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "mcp-thread" });
         viewModel.SelectedThread = new ThreadSummary { Id = "mcp-thread" };
-        await WaitForAsync(() => viewModel.IsThreadJoined);
+        await WaitForAsync(() => viewModel.CanLoadOlderHistory);
         await RaiseConversationEventAsync(viewModel, new ConversationEvent
         {
             Kind = ConversationEventKind.ItemStarted,
@@ -282,11 +282,7 @@ public sealed partial class ViewModelTests
             ],
         });
 
-        var refreshMethod = typeof(ChatViewModel).GetMethod(
-            "RefreshSelectedHistoryAsync",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
-            ?? throw new InvalidOperationException("Could not find RefreshSelectedHistoryAsync.");
-        await (Task)refreshMethod.Invoke(viewModel, null)!;
+        await RunCommandAsync(viewModel.LoadOlderHistoryCommand);
 
         Assert.AreSame(card, viewModel.Items.Single(item => item.ItemId == "mcp-item"));
         Assert.AreEqual("MCP fixture / search (completed).", card.Text.TrimEnd('\r', '\n'));
