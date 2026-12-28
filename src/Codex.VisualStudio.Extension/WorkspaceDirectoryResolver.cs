@@ -22,6 +22,12 @@ public enum WorkingDirectoryChoice
 }
 
 /// <summary>
+/// Identifies the workspace opened in Visual Studio and the directory Codex should use
+/// when working in that workspace.
+/// </summary>
+internal sealed record WorkspaceIdentity(string Path, string Directory);
+
+/// <summary>
 /// Resolves the directory Codex should use as its working directory (<c>cwd</c>).
 /// </summary>
 public interface IWorkspaceDirectoryResolver
@@ -68,6 +74,122 @@ public sealed class WorkspaceDirectoryResolver : IWorkspaceDirectoryResolver
     {
         string? solutionDirectory = await TryGetSolutionDirectoryAsync(cancellationToken).ConfigureAwait(false);
         return solutionDirectory is not null && IsUsable(solutionDirectory) ? solutionDirectory : null;
+    }
+
+    internal async Task<WorkspaceIdentity?> GetWorkspaceIdentityAsync(CancellationToken cancellationToken, string? preferredProjectPath = null)
+    {
+        if (extensibility is null)
+        {
+            return null;
+        }
+
+        IQueryResults<ISolutionSnapshot> solutions = await extensibility.Workspaces().QuerySolutionAsync(
+            solution => solution.With(s => s.Path).With(s => s.Directory),
+            cancellationToken).ConfigureAwait(false);
+        ISolutionSnapshot? solution = solutions.FirstOrDefault();
+        if (solution?.Path is { Length: > 0 } solutionPath)
+        {
+            string fullSolutionPath = Path.GetFullPath(solutionPath);
+            string? solutionDirectory = solution.Directory;
+            if (string.IsNullOrWhiteSpace(solutionDirectory))
+            {
+                solutionDirectory = Directory.Exists(fullSolutionPath)
+                    ? fullSolutionPath
+                    : Path.GetDirectoryName(fullSolutionPath);
+            }
+
+            return CreateWorkspaceIdentity(fullSolutionPath, solutionDirectory);
+        }
+
+        // Open Folder workspaces expose their root through ISolutionSnapshot.Directory while
+        // Path is empty. Prefer this stable workspace identity before querying projects, since
+        // project snapshots may arrive incrementally as the folder loads.
+        if (solution?.Directory is { Length: > 0 } folderPath)
+        {
+            string fullFolderPath = Path.GetFullPath(folderPath);
+            return CreateWorkspaceIdentity(fullFolderPath, fullFolderPath);
+        }
+
+        IQueryResults<IProjectSnapshot> projects = await extensibility.Workspaces().QueryProjectsAsync(
+            project => project.With(p => p.Path)
+                .With(p => p.ProjectReferences.With(reference => reference.ReferencedProjectPath)),
+            cancellationToken).ConfigureAwait(false);
+        var references = projects.SelectMany(static project => project.ProjectReferences)
+            .Select(static reference => reference.ReferencedProjectPath);
+        string? projectPath = SelectProjectPath(projects.Select(static project => project.Path), preferredProjectPath, references);
+        return projectPath is null ? null : CreateWorkspaceIdentity(projectPath, Path.GetDirectoryName(projectPath));
+    }
+
+    // Query results include referenced projects. Keep the explicitly opened project
+    // as long as it is present, even when another project sorts before it.
+    internal static string? SelectProjectPath(IEnumerable<string?> paths, string? preferredProjectPath, IEnumerable<string?> references)
+    {
+        var candidates = paths.Where(static path => !string.IsNullOrWhiteSpace(path))
+            .Select(static path => Path.GetFullPath(path!))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (preferredProjectPath is not null && candidates.Contains(preferredProjectPath))
+        {
+            return preferredProjectPath;
+        }
+
+        foreach (string? reference in references)
+        {
+            if (reference is not null && Path.IsPathFullyQualified(reference))
+            {
+                candidates.Remove(Path.GetFullPath(reference));
+            }
+        }
+
+        // Do not silently bind the conversation to an unrelated project when the root is ambiguous.
+        return candidates.Count == 1 ? candidates.Single() : null;
+    }
+
+    internal IDisposable WatchWorkspace(Action<string?> onChanged)
+    {
+        ArgumentNullException.ThrowIfNull(onChanged);
+        if (extensibility is null)
+        {
+            return new EventSubscription(static () => { });
+        }
+
+        WorkspacesExtensibility workspaces = extensibility.Workspaces();
+        int disposed = 0;
+        Func<ProjectQueryableSpaceChangedEventArgs, Task> handler = eventArgs =>
+        {
+            if (Volatile.Read(ref disposed) == 0)
+            {
+                onChanged(eventArgs.SolutionPath);
+            }
+
+            return Task.CompletedTask;
+        };
+        workspaces.QueryableSpaceChanged += handler;
+        return new EventSubscription(() =>
+        {
+            Interlocked.Exchange(ref disposed, 1);
+            workspaces.QueryableSpaceChanged -= handler;
+        });
+    }
+
+    private WorkspaceIdentity? CreateWorkspaceIdentity(string path, string? directory)
+    {
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            return null;
+        }
+
+        string fullDirectory = Path.GetFullPath(directory);
+        return IsUsable(fullDirectory)
+            ? new WorkspaceIdentity(path, fullDirectory)
+            : null;
+    }
+
+    private sealed class EventSubscription(Action unsubscribe) : IDisposable
+    {
+        private Action? unsubscribe = unsubscribe;
+
+        public void Dispose()
+            => Interlocked.Exchange(ref unsubscribe, null)?.Invoke();
     }
 
     /// <summary>Returns only the active solution directory, never a project/current-directory fallback.</summary>
