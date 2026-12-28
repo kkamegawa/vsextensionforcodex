@@ -20,7 +20,8 @@ internal sealed class DailyUseArtifactStore
         long connectionGeneration,
         ServerPath serverPath,
         out string actionId,
-        IReadOnlyCollection<ArtifactActionKind>? allowedActions = null)
+        IReadOnlyCollection<ArtifactActionKind>? allowedActions = null,
+        bool requireImageSignature = false)
     {
         actionId = string.Empty;
         if (string.IsNullOrWhiteSpace(statePartitionFingerprint)
@@ -53,7 +54,8 @@ internal sealed class DailyUseArtifactStore
                     && existing.ConnectionGeneration == connectionGeneration
                     && string.Equals(existing.StatePartitionFingerprint, statePartitionFingerprint, StringComparison.Ordinal)
                     && string.Equals(existing.ServerPath.Value, serverPath.Value, StringComparison.Ordinal)
-                    && existing.AllowedActions.SequenceEqual(actions))
+                    && existing.AllowedActions.SequenceEqual(actions)
+                    && existing.RequireImageSignature == requireImageSignature)
                 {
                     actionId = existingId;
                     return true;
@@ -66,7 +68,7 @@ internal sealed class DailyUseArtifactStore
             }
 
             entries.Add(candidate, new Entry(statePartitionFingerprint, ownerGeneration, connectionGeneration,
-                serverPath, null, actions));
+                serverPath, null, actions, requireImageSignature));
         }
 
         actionId = candidate;
@@ -90,8 +92,20 @@ internal sealed class DailyUseArtifactStore
         string? actionId,
         ArtifactActionKind action,
         out ServerPath serverPath)
+        => TryResolve(activeStatePartitionFingerprint, ownerGeneration, connectionGeneration, actionId,
+            action, out serverPath, out _);
+
+    public bool TryResolve(
+        string? activeStatePartitionFingerprint,
+        long ownerGeneration,
+        long connectionGeneration,
+        string? actionId,
+        ArtifactActionKind action,
+        out ServerPath serverPath,
+        out bool requireImageSignature)
     {
         serverPath = null!;
+        requireImageSignature = false;
         if (string.IsNullOrWhiteSpace(activeStatePartitionFingerprint)
             || ownerGeneration <= 0
             || connectionGeneration <= 0
@@ -113,6 +127,7 @@ internal sealed class DailyUseArtifactStore
             }
 
             serverPath = entry.ServerPath;
+            requireImageSignature = entry.RequireImageSignature;
             return true;
         }
     }
@@ -145,7 +160,7 @@ internal sealed class DailyUseArtifactStore
             }
 
             entries.Add(candidate, new Entry(statePartitionFingerprint, ownerGeneration, connectionGeneration,
-                null, preview, new[] { ArtifactActionKind.Preview }));
+                null, preview, new[] { ArtifactActionKind.Preview }, false));
             previewEntryCount++;
             previewStoreBytes += preview.Bytes.Length;
         }
@@ -251,7 +266,8 @@ internal sealed class DailyUseArtifactStore
         long ConnectionGeneration,
         ServerPath? ServerPath,
         ArtifactPreviewInfo? Preview,
-        IReadOnlyCollection<ArtifactActionKind> AllowedActions);
+        IReadOnlyCollection<ArtifactActionKind> AllowedActions,
+        bool RequireImageSignature);
 }
 
 /// <summary>Validates bounded PNG/JPEG bytes and dimensions before a renderer attempts decoding.</summary>
@@ -268,27 +284,8 @@ internal static class ArtifactPreviewValidator
         out ArtifactPreviewInfo preview)
     {
         preview = default;
-        if (bytes.Length == 0 || bytes.Length > MaximumBytes || string.IsNullOrWhiteSpace(mimeType))
-        {
-            return false;
-        }
-
-        int width;
-        int height;
-        string canonicalMime;
-        if (string.Equals(mimeType, "image/png", StringComparison.OrdinalIgnoreCase)
-            && IsPng(bytes)
-            && TryReadPngDimensions(bytes, out width, out height))
-        {
-            canonicalMime = "image/png";
-        }
-        else if (string.Equals(mimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase)
-            && IsJpeg(bytes)
-            && TryReadJpegDimensions(bytes, out width, out height))
-        {
-            canonicalMime = "image/jpeg";
-        }
-        else
+        if (bytes.Length == 0 || bytes.Length > MaximumBytes
+            || !TryValidateStructure(bytes, mimeType, out string canonicalMime, out int width, out int height))
         {
             return false;
         }
@@ -302,6 +299,291 @@ internal static class ArtifactPreviewValidator
 
         preview = new ArtifactPreviewInfo(bytes.ToArray(), canonicalMime, width, height);
         return true;
+    }
+
+    public static bool TryValidateStructure(
+        ReadOnlySpan<byte> bytes,
+        string? mimeType,
+        out string canonicalMime,
+        out int width,
+        out int height)
+    {
+        width = 0;
+        height = 0;
+        canonicalMime = string.Empty;
+        if (bytes.Length == 0 || string.IsNullOrWhiteSpace(mimeType))
+        {
+            return false;
+        }
+
+        if (string.Equals(mimeType, "image/png", StringComparison.OrdinalIgnoreCase)
+            && IsPng(bytes)
+            && TryReadPngDimensions(bytes, out width, out height))
+        {
+            canonicalMime = "image/png";
+            return width > 0 && height > 0;
+        }
+
+        if (string.Equals(mimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase)
+            && IsJpeg(bytes)
+            && TryReadJpegDimensions(bytes, out width, out height))
+        {
+            canonicalMime = "image/jpeg";
+            return width > 0 && height > 0;
+        }
+
+        return false;
+    }
+
+    public static bool TryValidateStructure(
+        Stream stream,
+        long length,
+        string? mimeType,
+        out string canonicalMime,
+        out int width,
+        out int height)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        canonicalMime = string.Empty;
+        width = 0;
+        height = 0;
+        if (!stream.CanRead || !stream.CanSeek || length < 4 || length != stream.Length
+            || string.IsNullOrWhiteSpace(mimeType))
+        {
+            return false;
+        }
+
+        stream.Position = 0;
+        if (string.Equals(mimeType, "image/png", StringComparison.OrdinalIgnoreCase)
+            && TryValidatePngStream(stream, length, out width, out height))
+        {
+            canonicalMime = "image/png";
+            return width > 0 && height > 0;
+        }
+
+        if (string.Equals(mimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase)
+            && TryValidateJpegStream(stream, length, out width, out height))
+        {
+            canonicalMime = "image/jpeg";
+            return width > 0 && height > 0;
+        }
+
+        return false;
+    }
+
+    private static bool TryValidatePngStream(Stream stream, long length, out int width, out int height)
+    {
+        width = 0;
+        height = 0;
+        Span<byte> signature = stackalloc byte[8];
+        if (!TryReadExactly(stream, signature)
+            || !signature.SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }))
+        {
+            return false;
+        }
+
+        long offset = 8;
+        bool hasHeader = false;
+        bool hasData = false;
+        byte[] buffer = new byte[64 * 1024];
+        byte[] chunkHeader = new byte[8];
+        byte[] checksum = new byte[4];
+        while (offset <= length - 12)
+        {
+            if (!TryReadExactly(stream, chunkHeader))
+            {
+                return false;
+            }
+
+            offset += chunkHeader.Length;
+            uint chunkLength = BinaryPrimitives.ReadUInt32BigEndian(chunkHeader.AsSpan(0, 4));
+            if (chunkLength > (ulong)(length - offset - 4))
+            {
+                return false;
+            }
+
+            ReadOnlySpan<byte> type = chunkHeader.AsSpan(4, 4);
+            uint crc = uint.MaxValue;
+            crc = UpdatePngCrc(crc, type);
+            byte[]? headerData = !hasHeader ? new byte[13] : null;
+            int copiedHeaderBytes = 0;
+            uint remaining = chunkLength;
+            while (remaining > 0)
+            {
+                int take = (int)Math.Min((uint)buffer.Length, remaining);
+                Span<byte> data = buffer.AsSpan(0, take);
+                if (!TryReadExactly(stream, data))
+                {
+                    return false;
+                }
+
+                crc = UpdatePngCrc(crc, data);
+                if (headerData is not null)
+                {
+                    int copy = Math.Min(take, headerData.Length - copiedHeaderBytes);
+                    data[..copy].CopyTo(headerData.AsSpan(copiedHeaderBytes));
+                    copiedHeaderBytes += copy;
+                }
+
+                remaining -= (uint)take;
+                offset += take;
+            }
+
+            if (!TryReadExactly(stream, checksum)
+                || ~crc != BinaryPrimitives.ReadUInt32BigEndian(checksum))
+            {
+                return false;
+            }
+
+            offset += checksum.Length;
+            if (!hasHeader)
+            {
+                if (!type.SequenceEqual("IHDR"u8) || chunkLength != 13 || headerData is null)
+                {
+                    return false;
+                }
+
+                uint pngWidth = BinaryPrimitives.ReadUInt32BigEndian(headerData.AsSpan(0, 4));
+                uint pngHeight = BinaryPrimitives.ReadUInt32BigEndian(headerData.AsSpan(4, 4));
+                if (pngWidth > int.MaxValue || pngHeight > int.MaxValue)
+                {
+                    return false;
+                }
+
+                width = (int)pngWidth;
+                height = (int)pngHeight;
+                hasHeader = true;
+            }
+            else if (type.SequenceEqual("IDAT"u8))
+            {
+                hasData |= chunkLength > 0;
+            }
+            else if (type.SequenceEqual("IEND"u8))
+            {
+                return chunkLength == 0 && hasData && offset == length;
+            }
+            else if (!IsKnownPngChunk(type) && type[0] is >= (byte)'A' and <= (byte)'Z')
+            {
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryValidateJpegStream(Stream stream, long length, out int width, out int height)
+    {
+        width = 0;
+        height = 0;
+        Span<byte> signature = stackalloc byte[2];
+        Span<byte> endMarker = stackalloc byte[2];
+        if (!TryReadExactly(stream, signature) || signature[0] != 0xFF || signature[1] != 0xD8)
+        {
+            return false;
+        }
+
+        stream.Position = length - 2;
+        if (!TryReadExactly(stream, endMarker) || endMarker[0] != 0xFF || endMarker[1] != 0xD9)
+        {
+            return false;
+        }
+
+        stream.Position = 2;
+        long offset = 2;
+        byte[] segmentLengthBytes = new byte[2];
+        byte[] frame = new byte[5];
+        while (offset + 4 <= length - 2)
+        {
+            int prefix = stream.ReadByte();
+            offset++;
+            if (prefix != 0xFF)
+            {
+                return false;
+            }
+
+            int marker;
+            do
+            {
+                marker = stream.ReadByte();
+                offset++;
+            }
+            while (marker == 0xFF && offset < length - 2);
+
+            if (marker < 0 || marker == 0xD9)
+            {
+                return false;
+            }
+
+            if (marker is 0xD8 or 0x01 or >= 0xD0 and <= 0xD7)
+            {
+                continue;
+            }
+
+            if (!TryReadExactly(stream, segmentLengthBytes))
+            {
+                return false;
+            }
+
+            int segmentLength = BinaryPrimitives.ReadUInt16BigEndian(segmentLengthBytes);
+            long segmentStart = offset + 2;
+            if (segmentLength < 2 || segmentStart + segmentLength > length - 2)
+            {
+                return false;
+            }
+
+            if (marker == 0xDA)
+            {
+                return width > 0 && height > 0 && segmentLength >= 8
+                    && segmentStart + segmentLength < length - 2;
+            }
+
+            if (IsStartOfFrame((byte)marker))
+            {
+                if (segmentLength < 7)
+                {
+                    return false;
+                }
+
+                if (!TryReadExactly(stream, frame))
+                {
+                    return false;
+                }
+
+                height = BinaryPrimitives.ReadUInt16BigEndian(frame.AsSpan(1, 2));
+                width = BinaryPrimitives.ReadUInt16BigEndian(frame.AsSpan(3, 2));
+            }
+
+            offset = segmentStart + segmentLength;
+            stream.Position = offset;
+        }
+
+        return false;
+    }
+
+    private static bool TryReadExactly(Stream stream, Span<byte> destination)
+    {
+        while (!destination.IsEmpty)
+        {
+            int read = stream.Read(destination);
+            if (read == 0)
+            {
+                return false;
+            }
+
+            destination = destination[read..];
+        }
+
+        return true;
+    }
+
+    private static uint UpdatePngCrc(uint crc, ReadOnlySpan<byte> bytes)
+    {
+        foreach (byte value in bytes)
+        {
+            crc = PngCrcTable[(int)((crc ^ value) & 0xFF)] ^ (crc >> 8);
+        }
+
+        return crc;
     }
 
     private static bool IsPng(ReadOnlySpan<byte> bytes)

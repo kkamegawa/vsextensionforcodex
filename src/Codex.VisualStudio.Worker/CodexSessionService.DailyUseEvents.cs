@@ -14,7 +14,7 @@ public sealed partial class CodexSessionService
     private const int MaxTrackedPlanItems = 2000;
     private const int MaxModelCatalogValues = 32;
     private const int MaxModelIdentifierLength = 128;
-    private const string UnmappedArtifactReason = "File actions are unavailable because this path is outside the mapped local workspace.";
+    private static string UnmappedArtifactReason => LocalizedStrings.Get("DailyUse.Artifact.UnmappedPath");
 
     private readonly Lock dailyUseStateLock = new();
     private readonly Dictionary<ThreadStatusKey, string> threadStatuses = new();
@@ -65,7 +65,7 @@ public sealed partial class CodexSessionService
         await EmitForContextAsync(context, value, cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<ArtifactActionResult> ResolveArtifactActionAsync(
+    public async Task<ArtifactActionResult> ResolveArtifactActionAsync(
         ArtifactActionRequest request,
         CancellationToken cancellationToken)
     {
@@ -77,7 +77,7 @@ public sealed partial class CodexSessionService
             || request.OwnerGeneration != context.OwnerGeneration
             || request.ConnectionGeneration != context.Generation)
         {
-            return Task.FromResult(new ArtifactActionResult { Success = false, FailureReason = "The file action expired with its connection owner." });
+            return new ArtifactActionResult { Success = false, FailureReason = "The file action expired with its connection owner." };
         }
 
         if (request.Action == ArtifactActionKind.Preview
@@ -88,14 +88,14 @@ public sealed partial class CodexSessionService
                 request.ActionId,
                 out ArtifactPreviewInfo inlinePreview))
         {
-            return Task.FromResult(new ArtifactActionResult
+            return new ArtifactActionResult
             {
                 Success = true,
                 PreviewBytes = inlinePreview.Bytes,
                 PreviewMimeType = inlinePreview.MimeType,
                 Width = inlinePreview.Width,
                 Height = inlinePreview.Height,
-            });
+            };
         }
 
         RemotePathMapper? mapper = remotePathMapper ?? CreateLocalArtifactPathMapper(context);
@@ -106,29 +106,45 @@ public sealed partial class CodexSessionService
                 context.Generation,
                 request.ActionId,
                 request.Action,
-                out ServerPath serverPath)
+                out ServerPath serverPath,
+                out bool requireImageSignature)
             || !DailyUseArtifactFiles.TryMapExistingFile(serverPath, mapper, localPathBoundary, out LocalPath localPath))
         {
-            return Task.FromResult(new ArtifactActionResult { Success = false, FailureReason = "The file is unavailable or its path is outside the mapped root." });
+            return new ArtifactActionResult { Success = false, FailureReason = "The file is unavailable or its path is outside the mapped root." };
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        LocalPath? localRoot = GetLocalArtifactRoot();
         if (request.Action == ArtifactActionKind.Preview)
         {
-            LocalPath? localRoot = LocalPath.TryCreate(options.LocalRoot, out LocalPath parsedRoot)
-                ? parsedRoot
-                : LocalPath.TryCreate(options.WorkingDirectory, out LocalPath workingRoot) ? workingRoot : null;
             if (localRoot is null)
             {
-                return Task.FromResult(new ArtifactActionResult { Success = false, FailureReason = "A local root is not configured for image preview." });
+                return new ArtifactActionResult { Success = false, FailureReason = "A local root is not configured for image preview." };
             }
 
-            return ReadFilePreviewAsync(context, localRoot, localPath, cancellationToken);
+            return await ReadFilePreviewAsync(context, localRoot, localPath, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (requireImageSignature
+            && (localRoot is null
+                || !await DailyUseArtifactFiles.HasMatchingImageSignatureAsync(
+                    localRoot,
+                    localPath,
+                    localPathBoundary,
+                    GetMimeTypeForPath(localPath.Value),
+                    cancellationToken).ConfigureAwait(false)))
+        {
+            return new ArtifactActionResult { Success = false, FailureReason = "The generated image is no longer a supported image file." };
         }
 
         EnsureCurrent(context);
-        return Task.FromResult(new ArtifactActionResult { Success = true, LocalPath = localPath.Value });
+        return new ArtifactActionResult { Success = true, LocalPath = localPath.Value };
     }
+
+    private LocalPath? GetLocalArtifactRoot()
+        => LocalPath.TryCreate(options.LocalRoot, out LocalPath configuredRoot)
+            ? configuredRoot
+            : LocalPath.TryCreate(options.WorkingDirectory, out LocalPath workingRoot) ? workingRoot : null;
 
     private RemotePathMapper? CreateLocalArtifactPathMapper(ConnectionContext context)
     {
@@ -137,9 +153,7 @@ public sealed partial class CodexSessionService
             return null;
         }
 
-        LocalPath? root = LocalPath.TryCreate(options.LocalRoot, out LocalPath configuredRoot)
-            ? configuredRoot
-            : LocalPath.TryCreate(options.WorkingDirectory, out LocalPath workingRoot) ? workingRoot : null;
+        LocalPath? root = GetLocalArtifactRoot();
         return root is not null && ServerPath.TryCreate(root.Value, out ServerPath serverRoot)
             ? new RemotePathMapper(root, serverRoot)
             : null;
@@ -787,7 +801,7 @@ public sealed partial class CodexSessionService
             return;
         }
 
-        List<ArtifactPart> parts = ProjectArtifactParts(context, item, itemType);
+        List<ArtifactPart> parts = await ProjectArtifactPartsAsync(context, item, itemType, cancellationToken).ConfigureAwait(false);
         if (parts.Count > 0)
         {
             output.Parts = parts;
@@ -828,7 +842,11 @@ public sealed partial class CodexSessionService
         await EmitForContextAsync(context, output, cancellationToken).ConfigureAwait(false);
     }
 
-    private List<ArtifactPart> ProjectArtifactParts(ConnectionContext context, JsonElement item, string? itemType)
+    private async Task<List<ArtifactPart>> ProjectArtifactPartsAsync(
+        ConnectionContext context,
+        JsonElement item,
+        string? itemType,
+        CancellationToken cancellationToken)
     {
         var parts = new List<ArtifactPart>();
         if (itemType == "imageView")
@@ -838,7 +856,7 @@ public sealed partial class CodexSessionService
         }
         else if (itemType == "imageGeneration")
         {
-            ProjectGeneratedImage(context, parts, item);
+            await ProjectGeneratedImageAsync(context, parts, item, cancellationToken).ConfigureAwait(false);
         }
         else if (itemType == "fileChange")
         {
@@ -984,14 +1002,18 @@ public sealed partial class CodexSessionService
         });
     }
 
-    private void AddInlineImagePart(ConnectionContext context, List<ArtifactPart> parts, JsonElement contentItem)
+    private bool AddInlineImagePart(ConnectionContext context, List<ArtifactPart> parts, JsonElement contentItem)
     {
         string? mimeType = GetBoundedString(contentItem, "mimeType", 64);
         string? encoded = GetString(contentItem, "data");
         if (encoded is null || encoded.Length > ((ArtifactPreviewValidator.MaximumBytes + 2) / 3 * 4) + 8)
         {
-            parts.Add(new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Image preview exceeds the supported size." });
-            return;
+            parts.Add(new ArtifactPart
+            {
+                Kind = ArtifactPartKind.Fallback,
+                Text = LocalizedStrings.Get("DailyUse.ImagePreview.TooLarge"),
+            });
+            return false;
         }
 
         try
@@ -1006,8 +1028,12 @@ public sealed partial class CodexSessionService
                     preview.MimeType,
                     out string actionId))
             {
-                parts.Add(new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "This image cannot be previewed safely." });
-                return;
+                parts.Add(new ArtifactPart
+                {
+                    Kind = ArtifactPartKind.Fallback,
+                    Text = LocalizedStrings.Get("DailyUse.ImagePreview.Unsafe"),
+                });
+                return false;
             }
 
             parts.Add(new ArtifactPart
@@ -1017,56 +1043,93 @@ public sealed partial class CodexSessionService
                 ActionId = actionId,
                 AllowedActions = [ArtifactActionKind.Preview],
             });
+            return true;
         }
         catch (FormatException)
         {
-            parts.Add(new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "The image data is malformed." });
+            parts.Add(new ArtifactPart
+            {
+                Kind = ArtifactPartKind.Fallback,
+                Text = LocalizedStrings.Get("DailyUse.ImagePreview.Malformed"),
+            });
+            return false;
         }
     }
 
     // 0.164.0 image items carry either an attachment-store fileId or an inline Base64 result,
     // plus an optional savedPath, inputImages provenance, and a failure. No public RPC resolves a
     // fileId, so a reference without a saved path is described instead of fetched.
-    private void ProjectGeneratedImage(ConnectionContext context, List<ArtifactPart> parts, JsonElement item)
+    private async Task ProjectGeneratedImageAsync(
+        ConnectionContext context,
+        List<ArtifactPart> parts,
+        JsonElement item,
+        CancellationToken cancellationToken)
     {
         string? status = GetString(item, "status");
         bool failed = item.TryGetProperty("failure", out JsonElement failure) && failure.ValueKind != JsonValueKind.Null
             || string.Equals(status, "failed", StringComparison.Ordinal);
         if (failed)
         {
-            parts.Add(new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Image generation failed." });
+            parts.Add(new ArtifactPart
+            {
+                Kind = ArtifactPartKind.Fallback,
+                Text = LocalizedStrings.Get("DailyUse.ImageGeneration.Failed"),
+            });
             return;
         }
 
         if (status is not null && !string.Equals(status, "completed", StringComparison.Ordinal))
         {
-            parts.Add(new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Image generation has not completed." });
+            parts.Add(new ArtifactPart
+            {
+                Kind = ArtifactPartKind.Fallback,
+                Text = LocalizedStrings.Get("DailyUse.ImageGeneration.Incomplete"),
+            });
             return;
         }
 
         string? savedPath = GetString(item, "savedPath");
         string? fileId = GetString(item, "fileId");
         string? result = GetString(item, "result");
-        if (savedPath is not null)
+        bool savedFileAvailable = savedPath is not null
+            && await TryAddGeneratedImageFilePartAsync(context, parts, savedPath, cancellationToken).ConfigureAwait(false);
+        if (!savedFileAvailable && !string.IsNullOrEmpty(result))
         {
-            AddServerPathPart(context, parts, savedPath, ArtifactPartKind.Image,
-                [ArtifactActionKind.Preview, ArtifactActionKind.Open, ArtifactActionKind.Reveal]);
+            int partCountBeforePreview = parts.Count;
+            bool inlinePreviewAvailable = AddImageGenerationFallback(context, parts, result);
+            if (inlinePreviewAvailable)
+            {
+                parts.Insert(partCountBeforePreview, new ArtifactPart
+                {
+                    Kind = ArtifactPartKind.Fallback,
+                    Text = LocalizedStrings.Get("DailyUse.ImageGeneration.InlinePreviewOnly"),
+                });
+            }
         }
-        else if (!string.IsNullOrEmpty(fileId))
+        else if (!savedFileAvailable && !string.IsNullOrEmpty(fileId))
         {
             parts.Add(new ArtifactPart
             {
                 Kind = ArtifactPartKind.Fallback,
-                Text = "The generated image is stored as a reference that this connection cannot preview.",
+                Text = LocalizedStrings.Get("DailyUse.ImageGeneration.ReferenceOnly"),
             });
         }
-        else if (!string.IsNullOrEmpty(result))
+        else if (!savedFileAvailable && savedPath is not null)
         {
-            AddImageGenerationFallback(context, parts, result);
+            parts.Add(new ArtifactPart
+            {
+                Kind = ArtifactPartKind.Image,
+                DisplayName = redactor.Redact(GetServerPathDisplayName(savedPath)),
+                Text = LocalizedStrings.Get("DailyUse.ImageGeneration.SavedFileUnavailable"),
+            });
         }
-        else
+        else if (!savedFileAvailable)
         {
-            parts.Add(new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "Image generation completed without an image reference." });
+            parts.Add(new ArtifactPart
+            {
+                Kind = ArtifactPartKind.Fallback,
+                Text = LocalizedStrings.Get("DailyUse.ImageGeneration.NoReference"),
+            });
         }
 
         int inputImages = item.TryGetProperty("inputImages", out JsonElement inputs) && inputs.ValueKind == JsonValueKind.Array
@@ -1077,12 +1140,71 @@ public sealed partial class CodexSessionService
             parts.Add(new ArtifactPart
             {
                 Kind = ArtifactPartKind.Text,
-                Text = inputImages == 1 ? "Generated from 1 local input image." : $"Generated from {inputImages} local input images.",
+                Text = inputImages == 1
+                    ? LocalizedStrings.Get("DailyUse.ImageGeneration.GeneratedFromOne")
+                    : LocalizedStrings.Format("DailyUse.ImageGeneration.GeneratedFromMany", inputImages),
             });
         }
     }
 
-    private void AddImageGenerationFallback(ConnectionContext context, List<ArtifactPart> parts, string? result)
+    private async Task<bool> TryAddGeneratedImageFilePartAsync(
+        ConnectionContext context,
+        List<ArtifactPart> parts,
+        string rawPath,
+        CancellationToken cancellationToken)
+    {
+        if (!ServerPath.TryCreate(rawPath, out ServerPath serverPath))
+        {
+            return false;
+        }
+
+        RemotePathMapper? mapper = remotePathMapper ?? CreateLocalArtifactPathMapper(context);
+        LocalPath? localRoot = GetLocalArtifactRoot();
+        if (mapper is null
+            || localRoot is null
+            || !DailyUseArtifactFiles.TryMapExistingFile(serverPath, mapper, localPathBoundary, out LocalPath localPath))
+        {
+            return false;
+        }
+
+        string? mimeType = GetMimeTypeForPath(localPath.Value);
+        DailyUseArtifactFiles.ImageFileInspection inspection = await DailyUseArtifactFiles.InspectImageFileAsync(
+            localRoot,
+            localPath,
+            localPathBoundary,
+            mimeType,
+            cancellationToken).ConfigureAwait(false);
+        if (!inspection.IsStructurallyValid)
+        {
+            return false;
+        }
+
+        ArtifactActionKind[] actions = inspection.Preview is null
+            ? [ArtifactActionKind.Open, ArtifactActionKind.Reveal]
+            : [ArtifactActionKind.Preview, ArtifactActionKind.Open, ArtifactActionKind.Reveal];
+        if (!dailyUseArtifactStore.TryRegister(
+            context.StatePartitionFingerprint,
+            context.OwnerGeneration,
+            context.Generation,
+            serverPath,
+            out string actionId,
+            actions,
+            requireImageSignature: true))
+        {
+            return false;
+        }
+
+        parts.Add(new ArtifactPart
+        {
+            Kind = ArtifactPartKind.Image,
+            DisplayName = redactor.Redact(GetServerPathDisplayName(rawPath)),
+            ActionId = actionId,
+            AllowedActions = actions,
+        });
+        return true;
+    }
+
+    private bool AddImageGenerationFallback(ConnectionContext context, List<ArtifactPart> parts, string? result)
     {
         const string pngPrefix = "data:image/png;base64,";
         const string jpegPrefix = "data:image/jpeg;base64,";
@@ -1106,12 +1228,12 @@ public sealed partial class CodexSessionService
             parts.Add(new ArtifactPart
             {
                 Kind = ArtifactPartKind.Fallback,
-                Text = "Image generation completed, but no safe local preview was provided.",
+                Text = LocalizedStrings.Get("DailyUse.ImageGeneration.NoSafePreview"),
             });
-            return;
+            return false;
         }
 
-        AddInlineImagePart(context, parts, JsonSerializer.SerializeToElement(new { mimeType, data = encoded }));
+        return AddInlineImagePart(context, parts, JsonSerializer.SerializeToElement(new { mimeType, data = encoded }));
     }
 
     private void AddServerPathPart(
@@ -1366,13 +1488,14 @@ public sealed partial class CodexSessionService
         }
     }
 
-    private List<ArtifactPart> ProjectHistoryParts(
+    private async Task<List<ArtifactPart>> ProjectHistoryPartsAsync(
         ConnectionContext context,
         JsonElement item,
         string itemType,
-        string? text)
+        string? text,
+        CancellationToken cancellationToken)
     {
-        List<ArtifactPart> parts = ProjectArtifactParts(context, item, itemType);
+        List<ArtifactPart> parts = await ProjectArtifactPartsAsync(context, item, itemType, cancellationToken).ConfigureAwait(false);
         if (parts.Count > 0)
         {
             return parts;

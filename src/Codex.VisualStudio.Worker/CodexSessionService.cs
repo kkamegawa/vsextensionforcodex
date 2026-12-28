@@ -2507,7 +2507,7 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
 
             historyItem.Parts = deliveredPrompt is not null || displayDecision is { Mode: not AgentMessageDisplayMode.Show }
                 ? []
-                : ProjectHistoryParts(context, item, itemType, rawHistoryText);
+                : await ProjectHistoryPartsAsync(context, item, itemType, rawHistoryText, cancellationToken).ConfigureAwait(false);
             items.Add(historyItem);
             if (items.Count == boundedLimit)
             {

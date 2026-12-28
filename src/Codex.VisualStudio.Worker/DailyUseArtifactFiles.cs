@@ -22,6 +22,27 @@ internal static partial class DailyUseArtifactFiles
             && !Directory.Exists(localPath.Value);
     }
 
+    public static async Task<bool> HasMatchingImageSignatureAsync(
+        LocalPath localRoot,
+        LocalPath localPath,
+        ILocalPathBoundary localPathBoundary,
+        string? mimeType,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(localRoot);
+        ArgumentNullException.ThrowIfNull(localPath);
+        ArgumentNullException.ThrowIfNull(localPathBoundary);
+        if (!OperatingSystem.IsWindows()
+            || mimeType is not ("image/png" or "image/jpeg"))
+        {
+            return false;
+        }
+
+        ImageFileInspection inspection = await InspectImageFileAsync(
+            localRoot, localPath, localPathBoundary, mimeType, cancellationToken).ConfigureAwait(false);
+        return inspection.IsStructurallyValid;
+    }
+
     public static async Task<ArtifactPreviewInfo?> TryReadPreviewAsync(
         LocalPath localRoot,
         LocalPath localPath,
@@ -32,9 +53,24 @@ internal static partial class DailyUseArtifactFiles
         ArgumentNullException.ThrowIfNull(localRoot);
         ArgumentNullException.ThrowIfNull(localPath);
         ArgumentNullException.ThrowIfNull(localPathBoundary);
-        if (!OperatingSystem.IsWindows())
+        ImageFileInspection inspection = await InspectImageFileAsync(
+            localRoot, localPath, localPathBoundary, mimeType, cancellationToken).ConfigureAwait(false);
+        return inspection.Preview;
+    }
+
+    internal static async Task<ImageFileInspection> InspectImageFileAsync(
+        LocalPath localRoot,
+        LocalPath localPath,
+        ILocalPathBoundary localPathBoundary,
+        string? mimeType,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(localRoot);
+        ArgumentNullException.ThrowIfNull(localPath);
+        ArgumentNullException.ThrowIfNull(localPathBoundary);
+        if (!OperatingSystem.IsWindows() || mimeType is not ("image/png" or "image/jpeg"))
         {
-            return null;
+            return default;
         }
 
         try
@@ -42,51 +78,51 @@ internal static partial class DailyUseArtifactFiles
             await using var stream = new FileStream(localPath.Value, FileMode.Open, FileAccess.Read, FileShare.Read,
                 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
             if (!TryGetFinalPath(stream.SafeFileHandle, out LocalPath openedPath)
-                || !localPathBoundary.IsWithinRoot(localRoot, openedPath))
+                || !localPathBoundary.IsWithinRoot(localRoot, openedPath)
+                || stream.Length <= 0)
             {
-                return null;
+                return default;
             }
 
-            int initialCapacity = stream.Length > ArtifactPreviewValidator.MaximumBytes
-                ? ArtifactPreviewValidator.MaximumBytes
-                : (int)Math.Max(stream.Length, 0);
-            using var buffer = new MemoryStream(initialCapacity);
-            byte[] chunk = new byte[64 * 1024];
-            while (true)
+            if (stream.Length > ArtifactPreviewValidator.MaximumBytes)
             {
-                int bytesUntilOversize = ArtifactPreviewValidator.MaximumBytes + 1 - checked((int)buffer.Length);
-                int read = await stream.ReadAsync(chunk.AsMemory(0, Math.Min(chunk.Length, bytesUntilOversize)), cancellationToken)
-                    .ConfigureAwait(false);
-                if (read == 0)
-                {
-                    break;
-                }
-
-                buffer.Write(chunk, 0, read);
-                if (buffer.Length > ArtifactPreviewValidator.MaximumBytes)
-                {
-                    return null;
-                }
+                bool structurallyValid = ArtifactPreviewValidator.TryValidateStructure(
+                    stream, stream.Length, mimeType, out _, out _, out _);
+                return structurallyValid
+                    && TryGetFinalPath(stream.SafeFileHandle, out LocalPath largeFinalPath)
+                    && largeFinalPath.Equals(openedPath)
+                    && localPathBoundary.IsWithinRoot(localRoot, largeFinalPath)
+                        ? new ImageFileInspection(true, null)
+                        : default;
             }
 
+            byte[] bytes = GC.AllocateUninitializedArray<byte>((int)stream.Length);
+            await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
             if (!TryGetFinalPath(stream.SafeFileHandle, out LocalPath finalOpenedPath)
                 || !finalOpenedPath.Equals(openedPath)
-                || !localPathBoundary.IsWithinRoot(localRoot, finalOpenedPath))
+                || !localPathBoundary.IsWithinRoot(localRoot, finalOpenedPath)
+                || !ArtifactPreviewValidator.TryValidateStructure(bytes, mimeType, out string canonicalMime, out int width, out int height))
             {
-                return null;
+                return default;
             }
 
-            byte[] bytes = buffer.ToArray();
-            return ArtifactPreviewValidator.TryValidate(bytes, mimeType, out ArtifactPreviewInfo preview)
-                ? preview
-                : null;
+            if (width > ArtifactPreviewValidator.MaximumDimension
+                || height > ArtifactPreviewValidator.MaximumDimension
+                || (long)width * height > ArtifactPreviewValidator.MaximumPixels)
+            {
+                return new ImageFileInspection(true, null);
+            }
+
+            return new ImageFileInspection(true, new ArtifactPreviewInfo(bytes, canonicalMime, width, height));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-            or ArgumentException or NotSupportedException or PathTooLongException)
+            or ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException)
         {
-            return null;
+            return default;
         }
     }
+
+    internal readonly record struct ImageFileInspection(bool IsStructurallyValid, ArtifactPreviewInfo? Preview);
 
     private static unsafe bool TryGetFinalPath(SafeFileHandle handle, out LocalPath path)
     {
