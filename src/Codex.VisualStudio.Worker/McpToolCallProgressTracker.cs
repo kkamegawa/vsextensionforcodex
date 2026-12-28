@@ -208,20 +208,9 @@ internal sealed class McpToolCallProgressTracker
 
         lock (gate)
         {
-            if (!string.IsNullOrWhiteSpace(turnId))
+            if (IsValidIdentity(turnId))
             {
-                var completedTurn = new TurnKey(connectionGeneration, ownerGeneration, threadId, turnId);
-                if (completedTurns.Add(completedTurn))
-                {
-                    if (!completedTurnOrder.TryGetValue(connectionGeneration, out Queue<TurnKey>? order))
-                    {
-                        order = new Queue<TurnKey>();
-                        completedTurnOrder.Add(connectionGeneration, order);
-                    }
-
-                    order.Enqueue(completedTurn);
-                    TrimCompletedTurns(connectionGeneration);
-                }
+                RecordCompletedTurn(new TurnKey(connectionGeneration, ownerGeneration, threadId, turnId));
             }
 
             TurnKey[] turnKeys = activeTurns
@@ -233,6 +222,7 @@ internal sealed class McpToolCallProgressTracker
                 .ToArray();
             foreach (TurnKey turnKey in turnKeys)
             {
+                RecordCompletedTurn(turnKey);
                 ClearTurn(turnKey);
             }
         }
@@ -311,6 +301,24 @@ internal sealed class McpToolCallProgressTracker
         {
             completedTurnOrder.Remove(connectionGeneration);
         }
+    }
+
+    private void RecordCompletedTurn(TurnKey turnKey)
+    {
+        if (completedTurns.Contains(turnKey))
+        {
+            return;
+        }
+
+        if (!completedTurnOrder.TryGetValue(turnKey.ConnectionGeneration, out Queue<TurnKey>? order))
+        {
+            order = new Queue<TurnKey>();
+            completedTurnOrder.Add(turnKey.ConnectionGeneration, order);
+        }
+
+        completedTurns.Add(turnKey);
+        order.Enqueue(turnKey);
+        TrimCompletedTurns(turnKey.ConnectionGeneration);
     }
 
     private void ClearTurn(TurnKey turnKey)

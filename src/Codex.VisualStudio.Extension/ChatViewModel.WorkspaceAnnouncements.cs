@@ -338,13 +338,11 @@ public sealed partial class ChatViewModel
                             ResetGatewayAnnouncementRefreshState();
                         }
 
-                        if (periodic && gatewayWorkspaceAnnouncement is null)
-                        {
-                            return;
-                        }
-
+                        TimeSpan refreshInterval = periodic && gatewayWorkspaceAnnouncement is null
+                            ? TimeSpan.FromMinutes(5)
+                            : TimeSpan.FromMinutes(1);
                         if (!force && !ownerChanged && gatewayAnnouncementLastReadAt is { } lastRead
-                            && DateTimeOffset.UtcNow - lastRead < TimeSpan.FromMinutes(1))
+                            && DateTimeOffset.UtcNow - lastRead < refreshInterval)
                         {
                             return;
                         }
