@@ -99,6 +99,9 @@ public sealed partial class ViewModelTests
                 Path.Combine(directory, "second.slnx"),
                 directory));
 
+            WorkerStatus sharedOwner = ReadyOwnerStatus(1, "shared-workspace-owner");
+            await replacementBridge.PublishStateAsync(sharedOwner);
+            viewModel.SelectedThread = new ThreadSummary { Id = "shared-thread" };
             await replacementBridge.PublishConversationEventAsync(new ConversationEvent
             {
                 Kind = ConversationEventKind.ItemStarted,
@@ -117,7 +120,7 @@ public sealed partial class ViewModelTests
                 TurnId = "shared-turn",
                 ItemId = "shared-mcp-item",
                 Text = "Delayed progress from the previous workspace.",
-            }));
+            }, sharedOwner));
 
             Assert.AreEqual("Progress from the active workspace.", card.McpToolCallProgressText,
                 "A queued callback from the retired bridge must not update the replacement workspace's matching MCP item.");
