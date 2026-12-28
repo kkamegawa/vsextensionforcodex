@@ -10,6 +10,9 @@ using StreamJsonRpc;
 
 namespace Codex.VisualStudio.Contracts;
 
+/// <summary>Counts a displayed conversation history page without retaining conversation content.</summary>
+public readonly record struct HistoryListMetrics(string Scope, int FetchedCount, int FilteredCount, int DisplayedCount);
+
 /// <summary>Writes opt-in, metadata-only Visual Studio event diagnostics to a local JSONL file.</summary>
 public sealed class EventDiagnosticsWriter : IAsyncDisposable
 {
@@ -21,6 +24,7 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
     private const int MaximumRetainedClosedSessions = 3;
     private const int QueueCapacity = 2048;
     private const string AppServerManifestResourceName = "Codex.VisualStudio.Contracts.app-server-contract.json";
+    private static readonly string[] AllowedHistoryScopes = ["all", "currentSolution", "currentFolder", "repositoryWorktrees"];
     private static readonly ConcurrentDictionary<string, byte> RegisteredEventNames = new(StringComparer.OrdinalIgnoreCase);
     private static readonly JsonSerializerOptions SerializerOptions = new(JsonSerializerDefaults.Web)
     {
@@ -207,7 +211,8 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
         string direction,
         long? correlationId = null,
         string? outcome = null,
-        double? elapsedMilliseconds = null)
+        double? elapsedMilliseconds = null,
+        HistoryListMetrics? history = null)
     {
         lock (writeGate)
         {
@@ -223,17 +228,19 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
                     return;
                 }
 
+                string normalizedEventName = NormalizeEventName(eventName);
                 var record = new EventRecord(
                     DateTimeOffset.UtcNow,
                     Environment.ProcessId,
                     component,
                     NormalizeToken(stage, "event"),
                     NormalizeToken(direction, "local"),
-                    NormalizeEventName(eventName),
+                    normalizedEventName,
                     correlationId,
                     NormalizeOutcome(outcome),
                     NormalizeElapsed(elapsedMilliseconds),
-                    DroppedEventCount: 0);
+                    DroppedEventCount: 0,
+                    History: NormalizeHistory(history, normalizedEventName));
 
                 if (!queue.Writer.TryWrite(record))
                 {
@@ -712,6 +719,25 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
             ? Math.Round(elapsedMilliseconds.Value, 1, MidpointRounding.AwayFromZero)
             : null;
 
+    private static HistoryListMetrics? NormalizeHistory(HistoryListMetrics? history, string eventName)
+    {
+        if (history is not { } metrics)
+        {
+            return null;
+        }
+
+        if (!string.Equals(eventName, "thread/list", StringComparison.Ordinal)
+            || !AllowedHistoryScopes.Contains(metrics.Scope, StringComparer.Ordinal)
+            || metrics.FetchedCount < 0
+            || metrics.FilteredCount < 0
+            || metrics.DisplayedCount < 0)
+        {
+            throw new ArgumentException("History list diagnostic metrics are invalid.", nameof(history));
+        }
+
+        return metrics;
+    }
+
     private sealed record EventRecord(
         DateTimeOffset TimestampUtc,
         int ProcessId,
@@ -722,7 +748,8 @@ public sealed class EventDiagnosticsWriter : IAsyncDisposable
         long? CorrelationId,
         string? Outcome,
         double? ElapsedMilliseconds,
-        long DroppedEventCount);
+        long DroppedEventCount,
+        HistoryListMetrics? History = null);
 }
 
 /// <summary>Correlates JSON-RPC request and response metadata without persisting wire IDs.</summary>

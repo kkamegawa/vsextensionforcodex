@@ -588,40 +588,50 @@ public sealed partial class ChatViewModel
 
     private async Task RefreshPermissionRecoveryAsync()
     {
-        if (SelectedThread is not { } thread || !IsThreadJoined || IsRecovering
+        if (WorkspaceChanging || SelectedThread is not { } thread || !IsThreadJoined || IsRecovering
             || Status.State != WorkerConnectionState.Ready || HasPermissionRecoverySnapshot)
         {
             return;
         }
 
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        long revision = Interlocked.Read(ref workspaceRevision);
+        long selection = Interlocked.Read(ref selectedThreadGeneration);
+        IWorkerBridge source = bridge;
+        bool StillJoined() => IsThreadJoined && IsCurrentJoin(owner, selection, revision, thread.Id);
         long resumeDispatchSequence = CapturePermissionEvidenceResumeFence(thread.Id);
         ThreadSummary? resumed = null;
         bool refreshed = await RunTrackedMutationAsync("Refresh conversation permissions", owner, async () =>
         {
-            resumed = await bridge.ResumeThreadAsync(StampOwner(new ResumeThreadRequest
+            if (!StillJoined())
+            {
+                return;
+            }
+            resumed = await source.ResumeThreadAsync(StampOwner(new ResumeThreadRequest
             {
                 ThreadId = thread.Id,
                 ModelProviderId = thread.ModelProviderId,
                 UserConfirmed = true,
             }, owner), lifetime.Token).ConfigureAwait(false);
         }).ConfigureAwait(false);
-        if (!refreshed || resumed is null || !IsCurrentOwner(owner)
-            || !string.Equals(SelectedThread?.Id, thread.Id, StringComparison.Ordinal))
+        if (!refreshed || resumed is null || !StillJoined())
         {
             return;
         }
 
         await OnUiAsync(() =>
         {
-            if (IsCurrentOwner(owner) && string.Equals(SelectedThread?.Id, thread.Id, StringComparison.Ordinal))
+            if (StillJoined())
             {
                 ApplyPermissionEvidence(thread, resumed.EffectiveApprovalState, isResume: true, resumeDispatchSequence);
             }
         }).ConfigureAwait(false);
         await ReadSelectedThreadHistoryAsync(thread, "Conversation history reconciled.", replaceTranscript: true, ownerFence: owner).ConfigureAwait(false);
-        await OnUiAsync(() => ReconcilePermissionRecovery(thread.Id, owner)).ConfigureAwait(false);
-        await DrainSlashQueuesAsync(thread.Id).ConfigureAwait(false);
+        if (StillJoined())
+        {
+            await OnUiAsync(() => ReconcilePermissionRecovery(thread.Id, owner)).ConfigureAwait(false);
+            await DrainSlashQueuesAsync(thread.Id).ConfigureAwait(false);
+        }
     }
 
     private Task DiscardPermissionRecoveryAsync()
