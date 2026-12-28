@@ -4885,7 +4885,38 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     threadRows.RemoveAt(e.OldStartingIndex);
                 }
 
-                PruneThreadRows();
+                if (!reconcilingHistoryRows)
+                {
+                    PruneThreadRows();
+                }
+            }
+            else if (e.Action == NotifyCollectionChangedAction.Replace
+                && e.NewItems is not null
+                && e.NewStartingIndex >= 0
+                && e.NewStartingIndex + e.NewItems.Count <= threadRows.Count)
+            {
+                for (int index = 0; index < e.NewItems.Count; index++)
+                {
+                    ThreadHistoryRowViewModel row = GetOrCreateThreadRow((ThreadSummary)e.NewItems[index]!);
+                    int rowIndex = e.NewStartingIndex + index;
+                    if (!ReferenceEquals(threadRows[rowIndex], row))
+                    {
+                        threadRows[rowIndex] = row;
+                    }
+                }
+
+                if (!reconcilingHistoryRows)
+                {
+                    PruneThreadRows();
+                }
+            }
+            else if (e.Action == NotifyCollectionChangedAction.Move
+                && e.OldStartingIndex >= 0
+                && e.NewStartingIndex >= 0
+                && e.OldStartingIndex < threadRows.Count
+                && e.NewStartingIndex < threadRows.Count)
+            {
+                threadRows.Move(e.OldStartingIndex, e.NewStartingIndex);
             }
             else
             {
@@ -4893,7 +4924,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
         }
 
-        OnPropertyChanged(nameof(SelectedThreadRow));
+        if (!reconcilingHistoryRows)
+        {
+            OnPropertyChanged(nameof(SelectedThreadRow));
+        }
     }
 
     private void RebuildThreadRows()
@@ -15578,12 +15612,22 @@ public sealed partial class ThreadHistoryRowViewModel : ObservableObject
     private readonly SafeMarkdownService markdown = new();
     private ThreadSummary thread;
     private string searchSnippet;
+    private string currentId;
+    private string currentPreview;
+    private string currentCwd;
+    private string currentSectionName;
+    private bool currentHasSectionName;
     private ThreadReadStateSnapshot readState = new() { Kind = ThreadReadStateKind.Unavailable };
 
     internal ThreadHistoryRowViewModel(ThreadSummary thread)
     {
         this.thread = thread;
         searchSnippet = SafeMarkdownService.ToSafeLiteralText(thread.SearchSnippet ?? string.Empty);
+        currentId = Id;
+        currentPreview = Preview;
+        currentCwd = Cwd;
+        currentSectionName = SectionName;
+        currentHasSectionName = HasSectionName;
     }
 
     internal ThreadSummary Thread => thread;
@@ -15629,41 +15673,119 @@ public sealed partial class ThreadHistoryRowViewModel : ObservableObject
 
     internal ThreadReadStateSnapshot ReadState => readState;
 
+    internal bool HasSameThreadSummary(ThreadSummary value)
+        => ReferenceEquals(thread, value)
+            || (string.Equals(thread.Id, value.Id, StringComparison.Ordinal)
+                && string.Equals(thread.Name, value.Name, StringComparison.Ordinal)
+                && string.Equals(thread.Preview, value.Preview, StringComparison.Ordinal)
+                && string.Equals(thread.Cwd, value.Cwd, StringComparison.Ordinal)
+                && thread.UpdatedAt == value.UpdatedAt
+                && HasSameEffectiveApprovalState(thread.EffectiveApprovalState, value.EffectiveApprovalState)
+                && string.Equals(thread.EffectiveReasoningEffort, value.EffectiveReasoningEffort, StringComparison.Ordinal)
+                && string.Equals(thread.EffectiveServiceTier, value.EffectiveServiceTier, StringComparison.Ordinal)
+                && string.Equals(thread.EffectiveModelId, value.EffectiveModelId, StringComparison.Ordinal)
+                && string.Equals(thread.ModelProviderId, value.ModelProviderId, StringComparison.Ordinal)
+                && string.Equals(thread.ModelProviderName, value.ModelProviderName, StringComparison.Ordinal)
+                && string.Equals(thread.LinkedParentThreadId, value.LinkedParentThreadId, StringComparison.Ordinal)
+                && string.Equals(thread.ParentThreadId, value.ParentThreadId, StringComparison.Ordinal)
+                && thread.Archived == value.Archived
+                && string.Equals(thread.SectionId, value.SectionId, StringComparison.Ordinal)
+                && string.Equals(thread.SectionName, value.SectionName, StringComparison.Ordinal)
+                && string.Equals(thread.SearchSnippet, value.SearchSnippet, StringComparison.Ordinal)
+                && string.Equals(thread.Status, value.Status, StringComparison.Ordinal)
+                && thread.HasAuthoritativeTurnSettings == value.HasAuthoritativeTurnSettings
+                && (thread.DisabledPluginIds ?? Array.Empty<string>())
+                    .SequenceEqual(value.DisabledPluginIds ?? Array.Empty<string>(), StringComparer.Ordinal));
+
+    private static bool HasSameEffectiveApprovalState(EffectiveApprovalState? left, EffectiveApprovalState? right)
+        => ReferenceEquals(left, right)
+            || (left is not null && right is not null
+                && string.Equals(left.ActivePermissionProfile, right.ActivePermissionProfile, StringComparison.Ordinal)
+                && string.Equals(left.ApprovalPolicy, right.ApprovalPolicy, StringComparison.Ordinal)
+                && string.Equals(left.ApprovalsReviewer, right.ApprovalsReviewer, StringComparison.Ordinal)
+                && string.Equals(left.SandboxMode, right.SandboxMode, StringComparison.Ordinal)
+                && string.Equals(left.ApprovalPolicyDetails, right.ApprovalPolicyDetails, StringComparison.Ordinal)
+                && string.Equals(left.SandboxPolicyDetails, right.SandboxPolicyDetails, StringComparison.Ordinal)
+                && string.Equals(left.ScopeFingerprint, right.ScopeFingerprint, StringComparison.Ordinal)
+                && string.Equals(left.ThreadId, right.ThreadId, StringComparison.Ordinal)
+                && left.Revision == right.Revision
+                && string.Equals(left.WorkspaceRoot, right.WorkspaceRoot, StringComparison.Ordinal)
+                && (left.WritableRoots ?? Array.Empty<string>())
+                    .SequenceEqual(right.WritableRoots ?? Array.Empty<string>(), StringComparer.Ordinal)
+                && left.IsConfirmed == right.IsConfirmed);
+
     internal void UpdateThread(ThreadSummary value)
     {
-        if (ReferenceEquals(thread, value))
-        {
-            searchSnippet = SafeMarkdownService.ToSafeLiteralText(value.SearchSnippet ?? string.Empty);
-            OnPropertyChanged(nameof(Preview));
-            OnPropertyChanged(nameof(Cwd));
-            OnPropertyChanged(nameof(SearchSnippet));
-            OnPropertyChanged(nameof(SectionName));
-            OnPropertyChanged(nameof(HasSectionName));
-            OnPropertyChanged(nameof(HasSearchSnippet));
-            OnPropertyChanged(nameof(AccessibilityName));
-            return;
-        }
+        string previousId = currentId;
+        string previousPreview = currentPreview;
+        string previousCwd = currentCwd;
+        string previousSectionName = currentSectionName;
+        bool previousHasSectionName = currentHasSectionName;
+        string previousSearchSnippet = searchSnippet;
+        bool previousHasSearchSnippet = !string.IsNullOrWhiteSpace(previousSearchSnippet);
+        string previousAccessibilityName = IsUnread
+            ? $"{previousPreview}, unread conversation"
+            : previousPreview;
 
         thread = value;
         searchSnippet = SafeMarkdownService.ToSafeLiteralText(value.SearchSnippet ?? string.Empty);
-        OnPropertyChanged(nameof(Id));
-        OnPropertyChanged(nameof(Preview));
-        OnPropertyChanged(nameof(Cwd));
-        OnPropertyChanged(nameof(SearchSnippet));
-        OnPropertyChanged(nameof(SectionName));
-        OnPropertyChanged(nameof(HasSectionName));
-        OnPropertyChanged(nameof(HasSearchSnippet));
-        OnPropertyChanged(nameof(AccessibilityName));
+        currentId = Id;
+        currentPreview = Preview;
+        currentCwd = Cwd;
+        currentSectionName = SectionName;
+        currentHasSectionName = HasSectionName;
+
+        if (!string.Equals(previousId, currentId, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(Id));
+        }
+        if (!string.Equals(previousPreview, currentPreview, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(Preview));
+        }
+        if (!string.Equals(previousCwd, currentCwd, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(Cwd));
+        }
+        if (!string.Equals(previousSearchSnippet, searchSnippet, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(SearchSnippet));
+        }
+        if (!string.Equals(previousSectionName, currentSectionName, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(SectionName));
+        }
+        if (previousHasSectionName != currentHasSectionName)
+        {
+            OnPropertyChanged(nameof(HasSectionName));
+        }
+        if (previousHasSearchSnippet != HasSearchSnippet)
+        {
+            OnPropertyChanged(nameof(HasSearchSnippet));
+        }
+        if (!string.Equals(previousAccessibilityName, AccessibilityName, StringComparison.Ordinal))
+        {
+            OnPropertyChanged(nameof(AccessibilityName));
+        }
     }
 
     internal void UpdateReadState(ThreadReadStateSnapshot? value)
     {
+        if (readState.Kind == (value?.Kind ?? ThreadReadStateKind.Unavailable)
+            && readState.Revision == value?.Revision && readState.TurnId == value?.TurnId)
+        {
+            return;
+        }
+        bool wasUnread = IsUnread;
         readState = value is null
             ? new ThreadReadStateSnapshot { Kind = ThreadReadStateKind.Unavailable }
             : new ThreadReadStateSnapshot { Kind = value.Kind, Revision = value.Revision, TurnId = value.TurnId };
-        OnPropertyChanged(nameof(IsUnread));
-        OnPropertyChanged(nameof(ReadStateBadgeText));
-        OnPropertyChanged(nameof(AccessibilityName));
+        if (wasUnread != IsUnread)
+        {
+            OnPropertyChanged(nameof(IsUnread));
+            OnPropertyChanged(nameof(ReadStateBadgeText));
+            OnPropertyChanged(nameof(AccessibilityName));
+        }
     }
 }
 

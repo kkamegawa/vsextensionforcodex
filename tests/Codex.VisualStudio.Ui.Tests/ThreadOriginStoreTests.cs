@@ -58,6 +58,56 @@ public sealed class ThreadOriginStoreTests
     }
 
     [TestMethod]
+    public void MissingOriginCacheExpiresAndObservesAnotherStoreWrite()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var reader = new ThreadOriginStore(root, clock);
+        var writer = new ThreadOriginStore(root, clock);
+        ConnectionTargetSnapshot target = LocalTarget();
+        string origin = Path.Combine(Path.GetTempPath(), "Repo", "sample.slnx");
+
+        Assert.IsNull(reader.Find("account-a", target, "thread-a"));
+        writer.Remember("account-a", target, "thread-a", origin);
+        Assert.IsNull(reader.Find("account-a", target, "thread-a"), "A negative cache is valid only until its short expiry.");
+
+        clock.Advance(TimeSpan.FromSeconds(3));
+
+        Assert.AreEqual(origin, reader.Find("account-a", target, "thread-a"));
+    }
+
+    [TestMethod]
+    public void RememberImmediatelyOverridesItsMissingCacheEntry()
+    {
+        var store = new ThreadOriginStore(root, new ManualTimeProvider(DateTimeOffset.UnixEpoch));
+        ConnectionTargetSnapshot target = LocalTarget();
+        string origin = Path.Combine(Path.GetTempPath(), "Repo", "sample.slnx");
+
+        Assert.IsNull(store.Find("account-a", target, "thread-a"));
+        store.Remember("account-a", target, "thread-a", origin);
+
+        Assert.AreEqual(origin, store.Find("account-a", target, "thread-a"));
+    }
+
+    [TestMethod]
+    public void MissingOriginCacheRemainsBounded()
+    {
+        var clock = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var reader = new ThreadOriginStore(root, clock);
+        ConnectionTargetSnapshot target = LocalTarget();
+        const string firstThread = "thread-0";
+        for (int index = 0; index <= 1024; index++)
+        {
+            Assert.IsNull(reader.Find("account-a", target, $"thread-{index}"));
+        }
+
+        string origin = Path.Combine(Path.GetTempPath(), "Repo", "sample.slnx");
+        new ThreadOriginStore(root, clock).Remember("account-a", target, firstThread, origin);
+
+        Assert.AreEqual(origin, reader.Find("account-a", target, firstThread),
+            "After the capacity is reached, evicted misses must check storage again.");
+    }
+
+    [TestMethod]
     public void InvalidIdentityTargetThreadAndWorkspaceAreIgnored()
     {
         var store = new ThreadOriginStore(root);
