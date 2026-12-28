@@ -130,6 +130,111 @@ public sealed partial class ViewModelTests
         Assert.IsTrue(vm.ThreadRows.Single().IsUnread);
     }
 
+    [TestMethod]
+    public async Task SolutionScopeAndResetDismissFilteredPreviewBeforeRefreshCompletes()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        var target = new ConnectionTargetSnapshot { Kind = ConnectionTargetKind.Local };
+        var solution = new WorkspaceIdentity(Path.Combine(directory.Root, "current.slnx"), directory.Root);
+        var page = new ThreadPage
+        {
+            Threads = [
+                new ThreadSummary { Id = "current", Cwd = directory.Root },
+                new ThreadSummary { Id = "other", Cwd = Path.Combine(directory.Root, "elsewhere") },
+            ],
+        };
+        bool failRefresh = false;
+        var bridge = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(new WorkerStatus { State = WorkerConnectionState.Ready, Target = target }),
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "owner" },
+            ListThreadsHandler = (_, _) => failRefresh
+                ? Task.FromException<ThreadPage>(new IOException("History unavailable"))
+                : Task.FromResult(page),
+        };
+        using var vm = new ChatViewModel(bridge, autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()))
+        {
+            OriginStore = new ThreadOriginStore(directory.Root),
+        };
+        vm.OriginStore.Remember("owner", target, "current", solution.Path);
+        ThreadListScopeOption all = vm.ThreadListScopes.Single();
+        await vm.ObserveWorkspaceAsync(solution);
+        await RunCommandAsync(vm.ToggleHistoryCommand);
+        ThreadListScopeOption current = vm.ThreadListScopes.Single(option => option.Id == ChatViewModel.CurrentSolutionScopeId);
+        Assert.AreSame(current, vm.SelectedThreadListScope);
+        Assert.AreSame(all, vm.ThreadListScopes.Single(option => option.Id == ChatViewModel.AllConversationsScopeId));
+        foreach (bool reset in new[] { false, true })
+        {
+            vm.SelectedThreadListScope = all;
+            ThreadHistoryRowViewModel stale = vm.ThreadRows.Single(row => row.Id == "other");
+            vm.SelectedThreadRow = stale;
+            vm.IsHistoryDetailsExpanded = true;
+            Assert.IsTrue(vm.ShowHistoryDetails);
+            await RunCommandAsync(vm.JoinThreadCommand);
+            Assert.IsTrue(vm.HasOriginConfirmation);
+            string prompt = vm.OriginConfirmationId;
+            failRefresh = true;
+            if (reset)
+            {
+                await RunCommandAsync(vm.ResetHistoryViewCommand);
+            }
+            else
+            {
+                vm.SelectedThreadListScope = current;
+            }
+            failRefresh = false;
+            vm.SelectedThreadListScope = null;
+            vm.SelectedThreadRow = stale;
+            await RunCommandAsync(vm.OriginJoinCommand, prompt);
+            Assert.AreSame(current, vm.SelectedThreadListScope);
+            Assert.AreEqual("current", vm.ThreadRows.Single().Id);
+            Assert.IsNull(vm.SelectedThread);
+            Assert.IsNull(vm.SelectedThreadRow);
+            Assert.IsFalse(vm.HasOriginConfirmation);
+            Assert.IsFalse(vm.IsHistoryDetailsExpanded);
+            Assert.IsFalse(vm.ShowHistoryDetails);
+            Assert.IsNull(bridge.LastResumedThreadId);
+        }
+
+        vm.SelectedThreadListScope = all;
+        vm.SelectedThreadRow = vm.ThreadRows.Single(row => row.Id == "other");
+        await RunCommandAsync(vm.JoinThreadCommand);
+        await RunCommandAsync(vm.OriginJoinCommand, vm.OriginConfirmationId);
+        await RunCommandAsync(vm.ResetHistoryViewCommand);
+        Assert.IsTrue(vm.IsThreadJoined);
+        Assert.IsTrue(vm.HasOriginBanner);
+        Assert.IsFalse(vm.ShowHistoryDetails);
+        Assert.AreEqual("current", vm.ThreadRows.Single().Id);
+        Assert.AreSame(current, vm.SelectedThreadListScope);
+    }
+
+    [TestMethod]
+    public void RememberDoesNotCreateMissingLeafUnderRedirectedAncestor()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        string target = Path.Combine(directory.Root, "outside");
+        string link = Path.Combine(directory.Root, "redirected");
+        Directory.CreateDirectory(target);
+        CreateDirectoryLink(link, target);
+
+        try
+        {
+            var store = new ThreadOriginStore(Path.Combine(link, "missing", "ThreadOrigins"));
+            store.Remember("account-a", new ConnectionTargetSnapshot { Kind = ConnectionTargetKind.Local }, "thread-a", Path.Combine(Path.GetTempPath(), "Repo", "sample.slnx"));
+
+            Assert.IsFalse(Directory.Exists(Path.Combine(target, "missing")),
+                "A missing storage leaf must not be created through a redirected ancestor.");
+        }
+        finally
+        {
+            if (Directory.Exists(link))
+            {
+                Directory.Delete(link);
+            }
+        }
+    }
+
     private sealed class TemporaryHistoryDirectory : IDisposable
     {
         internal string Root { get; } = Directory.CreateTempSubdirectory("codex-account-history-").FullName;

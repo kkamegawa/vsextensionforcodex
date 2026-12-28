@@ -322,8 +322,8 @@ public sealed class SlashCommandPresentationTests
         Assert.AreEqual("{Binding IsHistoryDetailsExpanded, Mode=TwoWay}", details.Attribute("IsExpanded")?.Value);
         Assert.AreEqual("{StaticResource CommandOutputExpanderStyle}", details.Attribute("Style")?.Value,
             "The details expander must use the Visual Studio themed header and glyph.");
-        Assert.AreEqual("Visible", details.Attribute("Visibility")?.Value,
-            "The expander style must not inherit its command-output-only collapsed default.");
+        Assert.AreEqual("{Binding ShowHistoryDetails, Converter={StaticResource BoolToVis}}", details.Attribute("Visibility")?.Value,
+            "History actions must not remain visible for a filtered-out preview.");
         Assert.AreEqual("2*", historyRows[2].Attribute("Height")?.Value,
             "The virtualized history list receives twice the expanded details region's flexible space.");
         Assert.AreEqual("Auto", historyRows[3].Attribute("Height")?.Value,

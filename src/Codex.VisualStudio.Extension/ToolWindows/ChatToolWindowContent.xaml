@@ -2253,8 +2253,7 @@
                   <ComboBox Grid.Column="0" Margin="0,0,4,0"
                             ItemsSource="{Binding ThreadListScopes}"
                             DisplayMemberPath="DisplayText"
-                            SelectedValuePath="Id"
-                            SelectedValue="{Binding SelectedThreadListScopeId, Mode=TwoWay}"
+                            SelectedItem="{Binding SelectedThreadListScope, Mode=TwoWay}"
                             ToolTip="{Binding ThreadListScopeToolTipText}"
                             AutomationProperties.Name="{Binding ThreadListScopeAutomationName}"
                             AutomationProperties.HelpText="{Binding ThreadListScopeHelpText}" />
@@ -2435,7 +2434,8 @@
                 </Border>
               </StackPanel>
               <Expander Grid.Row="4" Margin="0,6,0,0"
-                        Style="{StaticResource CommandOutputExpanderStyle}" Visibility="Visible"
+                        Style="{StaticResource CommandOutputExpanderStyle}"
+                        Visibility="{Binding ShowHistoryDetails, Converter={StaticResource BoolToVis}}"
                         IsExpanded="{Binding IsHistoryDetailsExpanded, Mode=TwoWay}"
                         Header="{Binding HistoryDetailsHeaderText}"
                         AutomationProperties.Name="{Binding HistoryDetailsHeaderText}">

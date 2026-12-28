@@ -82,8 +82,10 @@ internal sealed class ThreadOriginStore
                     return;
                 }
 
+                EnsureNotRedirected(temporaryPath);
                 File.WriteAllBytes(temporaryPath, JsonSerializer.SerializeToUtf8Bytes(
                     new OriginRecord(FormatVersion, key, normalizedPath), JsonOptions));
+                EnsureNotRedirected(temporaryPath);
                 EnsureNotRedirected(recordPath);
                 File.Move(temporaryPath, recordPath); // Atomic and no-overwrite across processes.
                 cache[key] = normalizedPath;
@@ -241,18 +243,23 @@ internal sealed class ThreadOriginStore
 
     private static void EnsureNotRedirected(string path)
     {
-        try
+        for (string? current = Path.GetFullPath(path); current is not null; current = Path.GetDirectoryName(current))
         {
-            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            try
             {
-                throw new IOException("Thread-origin storage path is redirected.");
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new IOException("Thread-origin storage path is redirected.");
+                }
             }
-        }
-        catch (FileNotFoundException)
-        {
-        }
-        catch (DirectoryNotFoundException)
-        {
+            catch (FileNotFoundException)
+            {
+                // Keep walking so a missing leaf under a redirected ancestor is rejected.
+            }
+            catch (DirectoryNotFoundException)
+            {
+                // Keep walking so a missing leaf under a redirected ancestor is rejected.
+            }
         }
     }
 

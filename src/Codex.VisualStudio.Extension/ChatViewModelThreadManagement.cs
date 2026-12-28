@@ -596,15 +596,9 @@ public sealed partial class ChatViewModel
         {
             // Invalidate an already queued scope selection before applying the reset defaults.
             Interlocked.Increment(ref threadListScopeSelectionGeneration);
-            string defaultScope = string.IsNullOrWhiteSpace(CurrentSolutionPath)
-                ? AllConversationsScopeId
-                : CurrentSolutionScopeId;
-            AddCurrentSolutionScopeOption();
-            if (!string.Equals(selectedThreadListScopeId, defaultScope, StringComparison.Ordinal))
-            {
-                selectedThreadListScopeId = defaultScope;
-                OnPropertyChanged(nameof(SelectedThreadListScopeId));
-            }
+            SelectDefaultHistoryScope();
+            SetOriginConfirmation(null);
+            ApplySolutionHistoryBoundary();
 
             if (showArchivedThreads)
             {
@@ -1809,12 +1803,14 @@ public sealed partial class ChatViewModel
         OnPropertyChanged(nameof(ThreadManagementDeleteUnavailableText));
         OnPropertyChanged(nameof(ShowThreadManagementDeleteUnavailable));
         OnPropertyChanged(nameof(HasSelectedThread));
+        OnPropertyChanged(nameof(ShowHistoryDetails));
         OnPropertyChanged(nameof(ShowThreadRevertControls));
         OnPropertyChanged(nameof(ThreadArchiveActionText));
     }
 
     private void OnThreadManagementHistoryOpened()
     {
+        OnPropertyChanged(nameof(SelectedThreadListScope));
         _ = LoadThreadSectionsAsync();
     }
 
@@ -1835,6 +1831,7 @@ public sealed partial class ChatViewModel
         }
 
         OnPropertyChanged(nameof(HasSelectedThread));
+        OnPropertyChanged(nameof(ShowHistoryDetails));
         OnPropertyChanged(nameof(ShowThreadRevertControls));
         OnPropertyChanged(nameof(ThreadArchiveActionText));
         SelectedRevertTurnId = null;

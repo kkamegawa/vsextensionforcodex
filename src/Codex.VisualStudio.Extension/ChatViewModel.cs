@@ -514,6 +514,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            // A removed row can still arrive through a delayed Remote UI selection update.
+            if (!ThreadRows.Contains(value) || (IsSolutionScope && !BelongsToCurrentSolution(value.Thread)))
+            {
+                OnPropertyChanged(nameof(SelectedThreadRow));
+                return;
+            }
+
             historyRowSelectionCleared = false;
             if (!string.Equals(selectedThread?.Id, value.Id, StringComparison.Ordinal))
             {
@@ -2175,6 +2182,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         ClearLocalTurnTracking();
         providerRejectedThreadId = null;
         OnPropertyChanged(nameof(SelectedThread));
+        OnPropertyChanged(nameof(ShowHistoryDetails));
         ThreadReadStateStatusText = string.Empty;
         NotifySelectedThreadReadStateChanged();
         OnPropertyChanged(nameof(PlanModeEnabled));
@@ -3997,6 +4005,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 IsThreadJoined = true;
                 NotifyOriginBanner();
                 OnPropertyChanged(nameof(SelectedThread));
+                OnPropertyChanged(nameof(ShowHistoryDetails));
                 NotifyModelProviderPresentationChanged();
                 ThreadReadStateStatusText = string.Empty;
                 NotifySelectedThreadReadStateChanged();
@@ -8855,6 +8864,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             IsThreadJoined = true;
             NotifyOriginBanner();
             OnPropertyChanged(nameof(SelectedThread));
+            OnPropertyChanged(nameof(ShowHistoryDetails));
             NotifyModelProviderPresentationChanged();
             ThreadReadStateStatusText = string.Empty;
             NotifySelectedThreadReadStateChanged();
