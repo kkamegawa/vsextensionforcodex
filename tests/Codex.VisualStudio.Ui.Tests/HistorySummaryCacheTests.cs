@@ -81,6 +81,125 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task HistorySummaryCacheKeepsUnreadPushForUnselectedAllRowAcrossScopeSwitch(bool notifyBeforePruning)
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        const string ownerId = "history-read-cache-owner";
+        const string allOnlyThreadId = "legacy-first-page";
+        string solution = Path.Combine(directory.Root, "sample.slnx");
+        var target = new ConnectionTargetSnapshot
+        {
+            Kind = ConnectionTargetKind.Local,
+            Generation = 1,
+            OwnerGeneration = 1,
+            StatePartitionFingerprint = "history-read-cache-owner",
+            ExperimentalApi = true,
+        };
+        var ready = new WorkerStatus { State = WorkerConnectionState.Ready, Target = target };
+        var pendingRefreshStarted = HistoryCacheCompletionSource<bool>();
+        var releasePendingRefresh = HistoryCacheCompletionSource<ThreadPage>();
+        var pendingRefreshCompleted = HistoryCacheCompletionSource<bool>();
+        var finalRefreshStarted = HistoryCacheCompletionSource<bool>();
+        int requestCount = 0;
+
+        ThreadPage ReadStatePage(string id, ThreadReadStateKind kind, string revision, string? cursor = null)
+            => new()
+            {
+                Threads = [new ThreadSummary { Id = id }],
+                NextCursor = cursor,
+                ReadStatesAvailable = true,
+                ReadStates = new Dictionary<string, ThreadReadStateSnapshot>(StringComparer.Ordinal)
+                {
+                    [id] = new() { Kind = kind, Revision = revision, TurnId = kind == ThreadReadStateKind.UnreadTurn ? "turn-2" : null },
+                },
+            };
+
+        Task<ThreadPage> ReturnLatestAllPageAsync()
+        {
+            finalRefreshStarted.TrySetResult(true);
+            return Task.FromResult(ReadStatePage(allOnlyThreadId, ThreadReadStateKind.UnreadTurn, "revision-2"));
+        }
+
+        var bridge = new FakeWorkerBridge
+        {
+            ExperimentalApi = true,
+            ConnectHandler = () => Task.FromResult(ready),
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = ownerId },
+            ListThreadsRequestHandler = (request, cancellationToken) =>
+            {
+                int requestNumber = Interlocked.Increment(ref requestCount);
+                return requestNumber switch
+                {
+                    1 => Task.FromResult(ReadStatePage(allOnlyThreadId, ThreadReadStateKind.Read, "revision-1", "solution-page")),
+                    2 => Task.FromResult(ReadStatePage("solution-page", ThreadReadStateKind.Read, "solution-revision")),
+                    3 => WaitForStaleHistoryCachePageAsync(
+                            pendingRefreshStarted, releasePendingRefresh.Task, pendingRefreshCompleted)
+                        .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken),
+                    _ => ReturnLatestAllPageAsync(),
+                };
+            },
+        };
+
+        using var vm = new ChatViewModel(
+            bridge,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings { ExperimentalApiEnabled = true }))
+        {
+            OriginStore = new ThreadOriginStore(directory.Root),
+        };
+        vm.OriginStore.Remember(ownerId, target, "solution-page", solution);
+
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(solution, directory.Root));
+        Assert.IsTrue(vm.IsThreadReadStateAvailable, "The test requires the negotiated experimental API on the account-scoped connection.");
+        await SelectHistoryScopeAndWaitAsync(vm, ChatViewModel.AllConversationsScopeId, [allOnlyThreadId]);
+        ThreadHistoryRowViewModel cachedRow = vm.ThreadRows.Single(row => row.Id == allOnlyThreadId);
+        Assert.AreEqual(ThreadReadStateKind.Read, cachedRow.ReadState.Kind);
+
+        await pendingRefreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var notification = new ThreadReadStateChangedEvent
+        {
+            ThreadId = allOnlyThreadId,
+            State = new ThreadReadStateSnapshot
+            {
+                Kind = ThreadReadStateKind.UnreadTurn,
+                Revision = "revision-2",
+                TurnId = "turn-2",
+            },
+        };
+        if (notifyBeforePruning)
+        {
+            await bridge.PublishThreadReadStateChangedAsync(notification, ready);
+            Assert.IsTrue(cachedRow.IsUnread);
+        }
+
+        await SelectHistoryScopeAndWaitAsync(vm, ChatViewModel.CurrentSolutionScopeId, ["solution-page"]);
+        Assert.IsFalse(vm.ThreadRows.Any(row => row.Id == allOnlyThreadId));
+        if (!notifyBeforePruning)
+        {
+            await bridge.PublishThreadReadStateChangedAsync(notification, ready);
+        }
+
+        await SelectHistoryScopeAndWaitAsync(vm, ChatViewModel.AllConversationsScopeId, [allOnlyThreadId]);
+        ThreadHistoryRowViewModel restoredRow = vm.ThreadRows.Single(row => row.Id == allOnlyThreadId);
+        Assert.IsTrue(restoredRow.IsUnread,
+            "The event state must be restored from the bounded, account-scoped cache before the pending refresh finishes.");
+        Assert.AreEqual("revision-2", restoredRow.ReadState.Revision);
+        Assert.AreEqual(3, bridge.ListThreadsCallCount,
+            "Switching scopes while the older refresh is pending must not require another request to show unread state.");
+
+        releasePendingRefresh.SetResult(ReadStatePage(allOnlyThreadId, ThreadReadStateKind.Read, "revision-1"));
+        await pendingRefreshCompleted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await finalRefreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await WaitForHistoryCacheThreadsAsync(
+            vm,
+            static () => { },
+            () => vm.ThreadRows.SingleOrDefault(row => row.Id == allOnlyThreadId)?.ReadState.Revision == "revision-2");
+        Assert.IsTrue(vm.ThreadRows.Single(row => row.Id == allOnlyThreadId).IsUnread);
+    }
+
+    [TestMethod]
     public async Task HistorySummaryCacheKeepsFreshAllPageAcrossResetWhileRefreshIsPending()
     {
         using var directory = new TemporaryHistoryDirectory();

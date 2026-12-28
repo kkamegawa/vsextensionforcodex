@@ -29,12 +29,9 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private HistoryKey? CurrentHistoryKey()
+    private HistoryKey? CurrentHistoryOwnerKey()
     {
-        if (selectedThreadListScopeId is not (AllConversationsScopeId or CurrentSolutionScopeId)
-            || showArchivedThreads || !string.IsNullOrWhiteSpace(selectedThreadSectionId)
-            || !string.IsNullOrWhiteSpace(historySearchText) || threadListWorkingDirectories is not null
-            || OriginIdentity is not { Length: > 0 } identity || Status.Target is not { } target
+        if (OriginIdentity is not { Length: > 0 } identity || Status.Target is not { } target
             || (target.Kind == ConnectionTargetKind.Remote && string.IsNullOrWhiteSpace(target.Fingerprint)))
         {
             return null;
@@ -42,6 +39,18 @@ public sealed partial class ChatViewModel
 
         return new(CaptureOwnerSnapshot(), identity, target.Kind, target.Fingerprint, CurrentSolutionPath,
             Interlocked.Read(ref workspaceRevision), Interlocked.Read(ref historySummaryEpoch));
+    }
+
+    private HistoryKey? CurrentHistoryKey()
+    {
+        if (selectedThreadListScopeId is not (AllConversationsScopeId or CurrentSolutionScopeId)
+            || showArchivedThreads || !string.IsNullOrWhiteSpace(selectedThreadSectionId)
+            || !string.IsNullOrWhiteSpace(historySearchText) || threadListWorkingDirectories is not null)
+        {
+            return null;
+        }
+
+        return CurrentHistoryOwnerKey();
     }
 
     private static ThreadSummary CopyHistorySummary(ThreadSummary thread) => new()
@@ -100,7 +109,7 @@ public sealed partial class ChatViewModel
             {
                 if (page.ReadStatesAvailable && page.ReadStates.TryGetValue(thread.Id, out var read))
                 {
-                    state = new() { Kind = read.Kind, Revision = read.Revision, TurnId = read.TurnId };
+                    state = CopyHistoryReadState(read);
                 }
                 if (displayed)
                 {
@@ -110,6 +119,43 @@ public sealed partial class ChatViewModel
             rows.Add(new(CopyHistorySummary(thread), sequence, state));
         }
         return new(key, timeProvider.GetUtcNow().Add(HistoryPageLifetime), rows.ToArray(), page.NextCursor);
+    }
+
+    private static ThreadReadStateSnapshot? CopyHistoryReadState(ThreadReadStateSnapshot? state)
+        => state is null ? null : new() { Kind = state.Kind, Revision = state.Revision, TurnId = state.TurnId };
+
+    // Called under threadHistoryStateGate. Keep newer receipts even when the row
+    // has been pruned from the visible list, without extending either page's lifetime.
+    private void UpdateCachedHistoryReadState(string threadId, ThreadReadStateSnapshot? state)
+    {
+        if ((allHistoryPage is null && solutionHistoryPage is null) || CurrentHistoryOwnerKey() is not { } key)
+        {
+            return;
+        }
+
+        long sequence = GetThreadReadStateSequence(threadId);
+        UpdatePage(allHistoryPage);
+        if (!ReferenceEquals(allHistoryPage, solutionHistoryPage))
+        {
+            UpdatePage(solutionHistoryPage);
+        }
+
+        void UpdatePage(CachedHistoryPage? page)
+        {
+            if (page is null || page.Key != key)
+            {
+                return;
+            }
+
+            for (int i = 0; i < page.Rows.Length; i++)
+            {
+                CachedHistoryRow row = page.Rows[i];
+                if (row.Sequence < sequence && string.Equals(row.Summary.Id, threadId, StringComparison.Ordinal))
+                {
+                    page.Rows[i] = row with { Sequence = sequence, ReadState = CopyHistoryReadState(state) };
+                }
+            }
+        }
     }
 
     private CachedHistoryPage? GetHistoryPage()

@@ -5089,6 +5089,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 row = thread is null ? null : GetOrCreateThreadRow(thread);
             }
 
+            UpdateCachedHistoryReadState(threadId, state);
             row?.UpdateReadState(state);
             if (string.Equals(selectedThread?.Id, threadId, StringComparison.Ordinal))
             {
