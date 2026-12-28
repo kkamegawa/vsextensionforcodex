@@ -275,10 +275,15 @@ public sealed class DailyUseArtifactStoreTests
         string validPath = Path.Combine(root, "valid.png");
         string malformedPath = Path.Combine(root, "malformed.png");
         string oversizedPath = Path.Combine(root, "oversized.png");
+        string signatureOnlyPath = Path.Combine(root, "signature-only.png");
+        string markerOnlyJpegPath = Path.Combine(root, "marker-only.jpg");
         byte[] png = CreatePng(1, 1);
         await File.WriteAllBytesAsync(validPath, png);
         await File.WriteAllBytesAsync(malformedPath, new byte[33]);
-        await File.WriteAllBytesAsync(oversizedPath, new byte[ArtifactPreviewValidator.MaximumBytes + 1]);
+        await File.WriteAllBytesAsync(oversizedPath,
+            CreatePng(1, 1, ArtifactPreviewValidator.MaximumBytes + 1));
+        await File.WriteAllBytesAsync(signatureOnlyPath, [137, 80, 78, 71, 13, 10, 26, 10]);
+        await File.WriteAllBytesAsync(markerOnlyJpegPath, [0xFF, 0xD8, 0xFF, 0xD9]);
         try
         {
             var boundary = new LocalPathBoundary();
@@ -289,10 +294,19 @@ public sealed class DailyUseArtifactStoreTests
                 LocalPath.Create(malformedPath), boundary, "image/png", CancellationToken.None);
             ArtifactPreviewInfo? oversized = await DailyUseArtifactFiles.TryReadPreviewAsync(localRoot,
                 LocalPath.Create(oversizedPath), boundary, "image/png", CancellationToken.None);
+            bool signatureOnlyAccepted = await DailyUseArtifactFiles.HasMatchingImageSignatureAsync(localRoot,
+                LocalPath.Create(signatureOnlyPath), boundary, "image/png", CancellationToken.None);
+            bool markerOnlyJpegAccepted = await DailyUseArtifactFiles.HasMatchingImageSignatureAsync(localRoot,
+                LocalPath.Create(markerOnlyJpegPath), boundary, "image/jpeg", CancellationToken.None);
+            bool validOversizedAccepted = await DailyUseArtifactFiles.HasMatchingImageSignatureAsync(localRoot,
+                LocalPath.Create(oversizedPath), boundary, "image/png", CancellationToken.None);
 
             Assert.IsNotNull(valid);
             Assert.IsNull(malformed);
             Assert.IsNull(oversized);
+            Assert.IsFalse(signatureOnlyAccepted, "A PNG signature alone must not permit file actions.");
+            Assert.IsFalse(markerOnlyJpegAccepted, "JPEG start/end markers alone must not permit file actions.");
+            Assert.IsTrue(validOversizedAccepted, "A structurally valid image over the preview byte limit retains file actions.");
         }
         finally
         {

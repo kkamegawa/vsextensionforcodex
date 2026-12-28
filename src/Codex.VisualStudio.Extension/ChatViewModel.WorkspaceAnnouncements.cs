@@ -372,7 +372,8 @@ public sealed partial class ChatViewModel
                     if (!ReferenceEquals(currentSource, bridge)
                         || !IsCurrentOwner(owner)
                         || epoch != announcementEpoch
-                        || requestRevision != gatewayAnnouncementLatestRequestRevision)
+                        || requestRevision != gatewayAnnouncementLatestRequestRevision
+                        || Status.State is not (WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval))
                     {
                         return;
                     }
@@ -433,7 +434,7 @@ public sealed partial class ChatViewModel
                         && IsCurrentOwner(owner)
                         && epoch == announcementEpoch
                         && requestRevision == gatewayAnnouncementLatestRequestRevision
-                        )
+                        && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
                     {
                         gatewayAnnouncementConsecutiveFailures++;
                         gatewayAnnouncementFirstFailureAt ??= DateTimeOffset.UtcNow;

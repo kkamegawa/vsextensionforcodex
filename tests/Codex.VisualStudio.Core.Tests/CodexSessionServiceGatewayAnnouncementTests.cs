@@ -36,6 +36,8 @@ public sealed partial class CodexSessionServiceTests
         Assert.AreEqual("Notice", snapshot.Message);
         Assert.IsTrue(dismissed);
         Assert.AreEqual(2, connection.Requests.Count(request => request.Method == "account/workspaceMessages/read"));
+        Assert.IsTrue(connection.Requests.Where(request => request.Method == "account/workspaceMessages/read").All(request => request.Parameters is null),
+            "The 0.180 read method omits params rather than sending an empty object.");
         Assert.AreEqual(1, connection.Requests.Count(request => request.Method == "account/organizationMessages/dismiss"));
         JsonElement dismissParameters = ParametersFor(connection, "account/organizationMessages/dismiss");
         Assert.AreEqual("gateway-scope", dismissParameters.GetProperty("scopeId").GetString());

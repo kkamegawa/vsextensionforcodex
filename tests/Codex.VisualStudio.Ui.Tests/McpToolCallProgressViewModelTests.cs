@@ -38,6 +38,41 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task ChatViewModel_McpProgressClearsWhenThreadCloses()
+    {
+        var bridge = new FakeWorkerBridge();
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "mcp-thread" });
+        await RaiseConversationEventAsync(viewModel, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemStarted,
+            ThreadId = "mcp-thread",
+            TurnId = "mcp-turn",
+            ItemId = "mcp-item",
+            ItemType = "mcpToolCall",
+        });
+        await RaiseConversationEventAsync(viewModel, new ConversationEvent
+        {
+            Kind = ConversationEventKind.McpToolCallProgress,
+            ThreadId = "mcp-thread",
+            TurnId = "mcp-turn",
+            ItemId = "mcp-item",
+            Text = "Waiting for the server.",
+        });
+
+        ChatItemViewModel card = viewModel.Items.Single(item => item.ItemId == "mcp-item");
+        Assert.AreEqual("Waiting for the server.", card.McpToolCallProgressText);
+        await RaiseConversationEventAsync(viewModel, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ThreadClosed,
+            ThreadId = "mcp-thread",
+            TurnId = "another-mcp-turn",
+        });
+
+        Assert.AreEqual(string.Empty, card.McpToolCallProgressText);
+    }
+
+    [TestMethod]
     [DataRow("en-US", "MCP tool", "MCP tool call started.")]
     [DataRow("ja-JP", "MCP ツール", "MCP ツール呼び出しを開始しました。")]
     public async Task ChatViewModel_McpToolCardLabelsFollowUiCulture(string cultureName, string expectedRole, string expectedStartedText)
@@ -207,6 +242,95 @@ public sealed partial class ViewModelTests
 
         ChatItemViewModel completedFallbackCard = viewModel.Items.Single(item => item.ItemId == "mcp-item-b");
         Assert.AreEqual("MCP fixture / search (completed).", completedFallbackCard.Text.TrimEnd('\r', '\n'));
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_McpFallbackCompletionFromHistoryUpdatesExistingCard()
+    {
+        var bridge = new FakeWorkerBridge
+        {
+            ListThreadItemsHandler = (_, _) => Task.FromResult(new ThreadItemsPage()),
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "mcp-thread" });
+        viewModel.SelectedThread = new ThreadSummary { Id = "mcp-thread" };
+        await WaitForAsync(() => viewModel.IsThreadJoined);
+        await RaiseConversationEventAsync(viewModel, new ConversationEvent
+        {
+            Kind = ConversationEventKind.ItemStarted,
+            ThreadId = "mcp-thread",
+            TurnId = "mcp-turn",
+            ItemId = "mcp-item",
+            ItemType = "mcpToolCall",
+        });
+
+        ChatItemViewModel card = viewModel.Items.Single(item => item.ItemId == "mcp-item");
+        Assert.AreEqual(LocalizedStrings.Get("McpTool.Started"), card.Text.TrimEnd('\r', '\n'));
+        bridge.ListThreadItemsHandler = (_, _) => Task.FromResult(new ThreadItemsPage
+        {
+            Items =
+            [
+                new ThreadHistoryItem
+                {
+                    Id = "mcp-item",
+                    TurnId = "mcp-turn",
+                    Type = "mcpToolCall",
+                    StartedAtMs = 1000,
+                    CompletedAtMs = 2500,
+                    Parts = [new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = "MCP fixture / search (completed)." }],
+                },
+            ],
+        });
+
+        var refreshMethod = typeof(ChatViewModel).GetMethod(
+            "RefreshSelectedHistoryAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            ?? throw new InvalidOperationException("Could not find RefreshSelectedHistoryAsync.");
+        await (Task)refreshMethod.Invoke(viewModel, null)!;
+
+        Assert.AreSame(card, viewModel.Items.Single(item => item.ItemId == "mcp-item"));
+        Assert.AreEqual("MCP fixture / search (completed).", card.Text.TrimEnd('\r', '\n'));
+        Assert.AreEqual(1000, card.StartedAtMs);
+        Assert.AreEqual(2500, card.CompletedAtMs);
+        Assert.IsTrue(card.IsHistoryCompleted);
+        Assert.AreEqual(string.Empty, card.McpToolCallProgressText);
+    }
+
+    [TestMethod]
+    public async Task ChatViewModel_McpFallbackCompletionFromHistoryCreatesCompletedCard()
+    {
+        const string completionText = "MCP fixture / search (completed).";
+        var bridge = new FakeWorkerBridge
+        {
+            ListThreadItemsHandler = (_, _) => Task.FromResult(new ThreadItemsPage
+            {
+                Items =
+                [
+                    new ThreadHistoryItem
+                    {
+                        Id = "mcp-item",
+                        TurnId = "mcp-turn",
+                        Type = "mcpToolCall",
+                        StartedAtMs = 1000,
+                        CompletedAtMs = 2500,
+                        Parts = [new ArtifactPart { Kind = ArtifactPartKind.Fallback, Text = completionText }],
+                    },
+                ],
+            }),
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready, ThreadId = "mcp-thread" });
+        viewModel.SelectedThread = new ThreadSummary { Id = "mcp-thread" };
+
+        await WaitForAsync(() => viewModel.Items.Any(item => item.ItemId == "mcp-item"));
+
+        ChatItemViewModel card = viewModel.Items.Single(item => item.ItemId == "mcp-item");
+        Assert.AreEqual(LocalizedStrings.Get("McpTool.Role"), card.Role);
+        Assert.AreEqual(completionText, card.Text.TrimEnd('\r', '\n'));
+        Assert.AreEqual(1000, card.StartedAtMs);
+        Assert.AreEqual(2500, card.CompletedAtMs);
+        Assert.IsTrue(card.IsMcpToolCall);
+        Assert.IsTrue(card.IsHistoryCompleted);
     }
 
     [TestMethod]

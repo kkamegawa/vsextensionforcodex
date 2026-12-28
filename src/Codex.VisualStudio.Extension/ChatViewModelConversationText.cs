@@ -253,7 +253,7 @@ public sealed partial class ChatViewModel
         }
 
         string type = item.Type.ToLowerInvariant();
-        return item.IsActiveMcpToolCall ? LocalizedStrings.Get("McpTool.Role")
+        return item.IsActiveMcpToolCall || type == "mcptoolcall" ? LocalizedStrings.Get("McpTool.Role")
             : item.ErrorReason is not null ? "Error"
             : type.Contains("user", StringComparison.Ordinal) ? "You"
             : type.Contains("command", StringComparison.Ordinal) ? "Command"

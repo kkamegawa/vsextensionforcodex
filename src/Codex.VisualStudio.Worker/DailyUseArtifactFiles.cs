@@ -38,54 +38,9 @@ internal static partial class DailyUseArtifactFiles
             return false;
         }
 
-        try
-        {
-            await using var stream = new FileStream(localPath.Value, FileMode.Open, FileAccess.Read, FileShare.Read,
-                8 * 1024, FileOptions.Asynchronous | FileOptions.RandomAccess);
-            if (!TryGetFinalPath(stream.SafeFileHandle, out LocalPath openedPath)
-                || !localPathBoundary.IsWithinRoot(localRoot, openedPath))
-            {
-                return false;
-            }
-
-            bool matches;
-            if (string.Equals(mimeType, "image/png", StringComparison.Ordinal))
-            {
-                byte[] signature = new byte[8];
-                if (stream.Length < signature.Length)
-                {
-                    return false;
-                }
-
-                await stream.ReadExactlyAsync(signature, cancellationToken).ConfigureAwait(false);
-                matches = signature.AsSpan().SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
-            }
-            else
-            {
-                byte[] signature = new byte[2];
-                byte[] endMarker = new byte[2];
-                if (stream.Length < signature.Length + endMarker.Length)
-                {
-                    return false;
-                }
-
-                await stream.ReadExactlyAsync(signature, cancellationToken).ConfigureAwait(false);
-                stream.Position = stream.Length - endMarker.Length;
-                await stream.ReadExactlyAsync(endMarker, cancellationToken).ConfigureAwait(false);
-                matches = signature[0] == 0xFF && signature[1] == 0xD8
-                    && endMarker[0] == 0xFF && endMarker[1] == 0xD9;
-            }
-
-            return matches
-                && TryGetFinalPath(stream.SafeFileHandle, out LocalPath finalOpenedPath)
-                && finalOpenedPath.Equals(openedPath)
-                && localPathBoundary.IsWithinRoot(localRoot, finalOpenedPath);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-            or ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException)
-        {
-            return false;
-        }
+        ImageFileInspection inspection = await InspectImageFileAsync(
+            localRoot, localPath, localPathBoundary, mimeType, cancellationToken).ConfigureAwait(false);
+        return inspection.IsStructurallyValid;
     }
 
     public static async Task<ArtifactPreviewInfo?> TryReadPreviewAsync(
@@ -98,9 +53,24 @@ internal static partial class DailyUseArtifactFiles
         ArgumentNullException.ThrowIfNull(localRoot);
         ArgumentNullException.ThrowIfNull(localPath);
         ArgumentNullException.ThrowIfNull(localPathBoundary);
-        if (!OperatingSystem.IsWindows())
+        ImageFileInspection inspection = await InspectImageFileAsync(
+            localRoot, localPath, localPathBoundary, mimeType, cancellationToken).ConfigureAwait(false);
+        return inspection.Preview;
+    }
+
+    internal static async Task<ImageFileInspection> InspectImageFileAsync(
+        LocalPath localRoot,
+        LocalPath localPath,
+        ILocalPathBoundary localPathBoundary,
+        string? mimeType,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(localRoot);
+        ArgumentNullException.ThrowIfNull(localPath);
+        ArgumentNullException.ThrowIfNull(localPathBoundary);
+        if (!OperatingSystem.IsWindows() || mimeType is not ("image/png" or "image/jpeg"))
         {
-            return null;
+            return default;
         }
 
         try
@@ -108,51 +78,51 @@ internal static partial class DailyUseArtifactFiles
             await using var stream = new FileStream(localPath.Value, FileMode.Open, FileAccess.Read, FileShare.Read,
                 64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
             if (!TryGetFinalPath(stream.SafeFileHandle, out LocalPath openedPath)
-                || !localPathBoundary.IsWithinRoot(localRoot, openedPath))
+                || !localPathBoundary.IsWithinRoot(localRoot, openedPath)
+                || stream.Length <= 0)
             {
-                return null;
+                return default;
             }
 
-            int initialCapacity = stream.Length > ArtifactPreviewValidator.MaximumBytes
-                ? ArtifactPreviewValidator.MaximumBytes
-                : (int)Math.Max(stream.Length, 0);
-            using var buffer = new MemoryStream(initialCapacity);
-            byte[] chunk = new byte[64 * 1024];
-            while (true)
+            if (stream.Length > ArtifactPreviewValidator.MaximumBytes)
             {
-                int bytesUntilOversize = ArtifactPreviewValidator.MaximumBytes + 1 - checked((int)buffer.Length);
-                int read = await stream.ReadAsync(chunk.AsMemory(0, Math.Min(chunk.Length, bytesUntilOversize)), cancellationToken)
-                    .ConfigureAwait(false);
-                if (read == 0)
-                {
-                    break;
-                }
-
-                buffer.Write(chunk, 0, read);
-                if (buffer.Length > ArtifactPreviewValidator.MaximumBytes)
-                {
-                    return null;
-                }
+                bool structurallyValid = ArtifactPreviewValidator.TryValidateStructure(
+                    stream, stream.Length, mimeType, out _, out _, out _);
+                return structurallyValid
+                    && TryGetFinalPath(stream.SafeFileHandle, out LocalPath largeFinalPath)
+                    && largeFinalPath.Equals(openedPath)
+                    && localPathBoundary.IsWithinRoot(localRoot, largeFinalPath)
+                        ? new ImageFileInspection(true, null)
+                        : default;
             }
 
+            byte[] bytes = GC.AllocateUninitializedArray<byte>((int)stream.Length);
+            await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
             if (!TryGetFinalPath(stream.SafeFileHandle, out LocalPath finalOpenedPath)
                 || !finalOpenedPath.Equals(openedPath)
-                || !localPathBoundary.IsWithinRoot(localRoot, finalOpenedPath))
+                || !localPathBoundary.IsWithinRoot(localRoot, finalOpenedPath)
+                || !ArtifactPreviewValidator.TryValidateStructure(bytes, mimeType, out string canonicalMime, out int width, out int height))
             {
-                return null;
+                return default;
             }
 
-            byte[] bytes = buffer.ToArray();
-            return ArtifactPreviewValidator.TryValidate(bytes, mimeType, out ArtifactPreviewInfo preview)
-                ? preview
-                : null;
+            if (width > ArtifactPreviewValidator.MaximumDimension
+                || height > ArtifactPreviewValidator.MaximumDimension
+                || (long)width * height > ArtifactPreviewValidator.MaximumPixels)
+            {
+                return new ImageFileInspection(true, null);
+            }
+
+            return new ImageFileInspection(true, new ArtifactPreviewInfo(bytes, canonicalMime, width, height));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-            or ArgumentException or NotSupportedException or PathTooLongException)
+            or ArgumentException or NotSupportedException or PathTooLongException or System.Security.SecurityException)
         {
-            return null;
+            return default;
         }
     }
+
+    internal readonly record struct ImageFileInspection(bool IsStructurallyValid, ArtifactPreviewInfo? Preview);
 
     private static unsafe bool TryGetFinalPath(SafeFileHandle handle, out LocalPath path)
     {
