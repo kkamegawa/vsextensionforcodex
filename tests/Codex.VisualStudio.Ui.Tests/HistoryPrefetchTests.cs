@@ -161,6 +161,7 @@ public sealed partial class ViewModelTests
 
         ThreadListScopeOption allScope = viewModel.ThreadListScopes.Single(
             option => option.Id == ChatViewModel.AllConversationsScopeId);
+        var liveRowAdded = HistoryCacheCompletionSource<bool>();
         viewModel.SelectedThreadListScopeId = allScope.Id;
         try
         {
@@ -174,13 +175,20 @@ public sealed partial class ViewModelTests
         }
         finally
         {
+            viewModel.ThreadRows.CollectionChanged += (_, change) =>
+            {
+                if (change.NewItems is [ThreadHistoryRowViewModel { Id: legacyThreadId }])
+                {
+                    liveRowAdded.TrySetResult(true);
+                }
+            };
             liveRefresh.TrySetResult(new ThreadPage
             {
                 Threads = [new ThreadSummary { Id = legacyThreadId, Preview = "Returned by the live All-scope refresh" }],
             });
         }
 
-        await WaitForAsync(() => viewModel.ThreadRows.Any(row => row.Id == legacyThreadId));
+        await liveRowAdded.Task.WaitAsync(TimeSpan.FromSeconds(2));
     }
 
     [TestMethod]
