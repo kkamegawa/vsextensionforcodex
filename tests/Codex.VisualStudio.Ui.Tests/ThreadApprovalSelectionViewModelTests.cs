@@ -7,6 +7,76 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed partial class ViewModelTests
 {
     [TestMethod]
+    public async Task ThreadApproval_LatePermissionRefreshCannotApplyAfterWorkspaceSwitch()
+    {
+        using var directory = new TemporaryHistoryDirectory();
+        string firstSolution = Path.Combine(directory.Root, "first.slnx");
+        string secondSolution = Path.Combine(directory.Root, "second.slnx");
+        var refreshStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRefresh = new TaskCompletionSource<ThreadSummary>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int resumeCalls = 0;
+        var first = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(ReadyOwnerStatus(1, "first-workspace")),
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "owner" },
+            ResumeThreadHandler = (request, _) =>
+            {
+                if (Interlocked.Increment(ref resumeCalls) == 1)
+                {
+                    return Task.FromResult(new ThreadSummary { Id = request.ThreadId });
+                }
+
+                refreshStarted.SetResult();
+#pragma warning disable VSTHRD003 // Hold the simulated refresh response until the workspace changes.
+                return releaseRefresh.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+#pragma warning restore VSTHRD003
+            },
+        };
+        var replacement = new FakeWorkerBridge
+        {
+            ConnectHandler = () => Task.FromResult(ReadyOwnerStatus(1, "second-workspace")),
+            AccountStatusResult = new AccountStatus { State = AccountState.SignedIn, RecoveryOwnerIdentity = "owner" },
+        };
+        using var vm = new ChatViewModel(
+            first,
+            autoConnect: false,
+            settingsStore: new MemorySettingsStore(new ExtensionSettings()),
+            bridgeFactory: () => replacement);
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(firstSolution, directory.Root));
+        var originalThread = new ThreadSummary { Id = "thread-a", Cwd = directory.Root };
+        vm.SelectedThread = originalThread;
+        await RunCommandAsync(vm.JoinThreadCommand);
+        Assert.IsTrue(vm.IsThreadJoined);
+
+        Task pendingRefresh = RunCommandAsync(vm.RefreshPermissionRecoveryCommand);
+        await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await vm.ObserveWorkspaceAsync(new WorkspaceIdentity(secondSolution, directory.Root))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        releaseRefresh.SetResult(new ThreadSummary
+        {
+            Id = originalThread.Id,
+            EffectiveApprovalState = new EffectiveApprovalState
+            {
+                ThreadId = originalThread.Id,
+                ScopeFingerprint = "old-workspace",
+                IsConfirmed = true,
+                Revision = 4,
+                WorkspaceRoot = directory.Root,
+                WritableRoots = [directory.Root],
+                ApprovalPolicy = "on-request",
+                ApprovalsReviewer = "user",
+                SandboxMode = "workspaceWrite",
+            },
+        });
+        await pendingRefresh.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.IsFalse(vm.IsThreadJoined);
+        Assert.IsNull(originalThread.EffectiveApprovalState);
+        Assert.IsNull(replacement.LastResumeRequest);
+    }
+
+    [TestMethod]
     public async Task ThreadApproval_AskAndCustomSendTheirOwnPermissionTuples()
     {
         using var workspace = new ApprovalSelectionWorkspace();
