@@ -15,6 +15,28 @@ public sealed class FakeInteractionIntegrationTests
     [TestMethod]
     public async Task FakeAppServerExercisesConcurrentInteractionsAndAuthenticationRecoveryOverStdio()
     {
+        string directory = Directory.CreateTempSubdirectory("verification-events-").FullName;
+        try
+        {
+            await using (var writer = new EventDiagnosticsWriter(
+                "worker", ["mcpServer/elicitation/request"], [], false, static text => text, new byte[32], directory))
+            {
+                await ExerciseInteractionsAsync(writer);
+            }
+
+            string events = string.Join(Environment.NewLine, Directory.EnumerateFiles(directory, "*.jsonl").Select(File.ReadAllText));
+            StringAssert.Contains(events, "mcpServer/elicitation/request");
+            Assert.IsFalse(events.Contains("fake-secret-challenge", StringComparison.Ordinal));
+            Assert.IsFalse(events.Contains("fake-secret-proof", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static async Task ExerciseInteractionsAsync(EventDiagnosticsWriter writer)
+    {
         string repositoryRoot = FindRepositoryRoot();
 #if DEBUG
         const string configuration = "Debug";
@@ -41,7 +63,7 @@ public sealed class FakeInteractionIntegrationTests
         Assert.IsTrue(process.Start(), "The fake app-server process did not start.");
         _ = process.StandardError.ReadToEndAsync();
 
-        await using var connection = new JsonLineRpcConnection(process.StandardOutput.BaseStream, process.StandardInput.BaseStream);
+        await using var connection = new JsonLineRpcConnection(process.StandardOutput.BaseStream, process.StandardInput.BaseStream, eventDiagnostics: writer);
         await connection.StartAsync(CancellationToken.None);
         var incomingNotificationMethods = new ConcurrentQueue<string>();
         connection.NotificationReceived += (message, _) =>
