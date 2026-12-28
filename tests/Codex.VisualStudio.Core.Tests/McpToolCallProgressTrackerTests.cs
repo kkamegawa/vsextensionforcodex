@@ -183,4 +183,28 @@ public sealed class McpToolCallProgressTrackerTests
         tracker.OnTurnStarted(3, 4, "thread", "turn-other-connection");
         Assert.IsTrue(tracker.TryRecordProgress(3, 4, "thread", "turn-other-connection", "item", "new connection", out _));
     }
+
+    [TestMethod]
+    public void CompletionWithoutTurnIdTombstonesEveryClearedTurn()
+    {
+        foreach (string? completionTurnId in new string?[] { null, string.Empty })
+        {
+            var tracker = new McpToolCallProgressTracker();
+            tracker.OnTurnStarted(1, 2, "thread", "turn-a");
+            tracker.OnTurnStarted(1, 2, "thread", "turn-b");
+
+            tracker.OnTurnCompleted(1, 2, "thread", completionTurnId);
+            tracker.OnTurnStarted(1, 2, "thread", "turn-a");
+            tracker.OnTurnStarted(1, 2, "thread", "turn-b");
+
+            Assert.IsFalse(tracker.TryRecordProgress(1, 2, "thread", "turn-a", "item", "stale", out _));
+            Assert.IsFalse(tracker.TryRecordProgress(1, 2, "thread", "turn-b", "item", "stale", out _));
+        }
+
+        var invalidIdTracker = new McpToolCallProgressTracker();
+        invalidIdTracker.OnTurnStarted(1, 2, "thread", "turn");
+        invalidIdTracker.OnTurnCompleted(1, 2, "thread", new string('x', 257));
+        invalidIdTracker.OnTurnStarted(1, 2, "thread", "turn");
+        Assert.IsTrue(invalidIdTracker.TryRecordProgress(1, 2, "thread", "turn", "item", "valid turn remains active", out _));
+    }
 }

@@ -123,6 +123,7 @@ public sealed partial class CodexSessionServiceTests
                         new { id = "automation-title", preview = "Home Automation: fix the dashboard", name = "Home Automation: fix" },
                         new { id = "embedded-marker-preview", preview = "This example mentions Automation ID: as a field name.", name = "Prompt field examples" },
                         new { id = "flattened-metadata-preview", preview = "… task title Automation ID: hidden-flattened-run Automation memory: hidden-flattened-memory Last run: 2026-12-27T10:00:00Z", name = "Flattened task" },
+                        new { id = "clipped-metadata-name", preview = "Ordinary preview", name = "… task title Automation ID: hidden-name-id" },
                     },
                 }),
                 "thread/search" or "thread/search/stream" => JsonSerializer.SerializeToElement(new
@@ -164,6 +165,7 @@ public sealed partial class CodexSessionServiceTests
         Assert.AreEqual("Home Automation: fix the dashboard", threads["automation-title"].Preview);
         Assert.AreEqual("This example mentions Automation ID: as a field name.", threads["embedded-marker-preview"].Preview);
         Assert.IsNull(threads["flattened-metadata-preview"].Preview);
+        Assert.IsNull(threads["clipped-metadata-name"].Name);
         Assert.AreEqual("Check the latest result.", hits["safe-search"].Thread.Preview);
         Assert.AreEqual("Preview instruction.", hits["safe-search"].Snippet);
         Assert.IsNull(hits["malformed-search"].Thread.Preview);
@@ -208,6 +210,7 @@ public sealed partial class CodexSessionServiceTests
         Assert.IsFalse(serialized.Contains("hidden-search-flat-memory", StringComparison.Ordinal));
         Assert.IsFalse(serialized.Contains("hidden-snippet-run", StringComparison.Ordinal));
         Assert.IsFalse(serialized.Contains("hidden-snippet-memory", StringComparison.Ordinal));
+        Assert.IsFalse(serialized.Contains("hidden-name-id", StringComparison.Ordinal));
     }
 
     [TestMethod]
