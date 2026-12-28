@@ -614,7 +614,7 @@ public sealed partial class ChatViewModel
                 UserConfirmed = true,
             }, owner), lifetime.Token).ConfigureAwait(false);
         }).ConfigureAwait(false);
-        if (!refreshed || resumed is null || !StillJoined())
+        if (!refreshed || resumed is null || resumed.Id != thread.Id || !StillJoined())
         {
             return;
         }
@@ -626,6 +626,11 @@ public sealed partial class ChatViewModel
                 ApplyPermissionEvidence(thread, resumed.EffectiveApprovalState, isResume: true, resumeDispatchSequence);
             }
         }).ConfigureAwait(false);
+        if (!StillJoined())
+        {
+            return;
+        }
+
         await ReadSelectedThreadHistoryAsync(thread, "Conversation history reconciled.", replaceTranscript: true, ownerFence: owner).ConfigureAwait(false);
         if (StillJoined())
         {
