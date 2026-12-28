@@ -83,5 +83,5 @@
   "McpTool.Role": "MCP ツール",
   "McpTool.Started": "MCP ツール呼び出しを開始しました。",
   "McpTool.ProgressLabel": "MCP ツールの進行状況",
-  "Approval.UnconfirmedByAppServer": "app-server による確認待ち"
+  "Approval.UnconfirmedByAppServer": "app-server で未確認"
 }

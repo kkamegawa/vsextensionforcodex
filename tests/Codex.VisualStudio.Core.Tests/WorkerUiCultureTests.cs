@@ -44,7 +44,7 @@ public sealed class WorkerUiCultureTests
             CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("en-US");
             Assert.AreEqual("Unconfirmed by the app-server", LocalizedStrings.Get("Approval.UnconfirmedByAppServer"));
             CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("ja-JP");
-            Assert.AreEqual("app-server による確認待ち", LocalizedStrings.Get("Approval.UnconfirmedByAppServer"));
+            Assert.AreEqual("app-server で未確認", LocalizedStrings.Get("Approval.UnconfirmedByAppServer"));
         }
         finally
         {
