@@ -8,7 +8,22 @@ namespace Codex.VisualStudio.Extension;
 
 public sealed partial class ChatViewModel
 {
-    private sealed record AnnouncementPresentation(string ActionId, string SessionKey, string? PersistentKey, string Title, string Message);
+    private enum AnnouncementSource
+    {
+        Managed,
+        Gateway,
+    }
+
+    private sealed record AnnouncementPresentation(
+        AnnouncementSource Source,
+        string ActionId,
+        string SessionKey,
+        string? PersistentKey,
+        string Title,
+        string Message,
+        bool IsStale,
+        string? GatewayScopeId = null,
+        string? GatewayMessageId = null);
 
     private readonly object announcementStateGate = new();
     private List<AnnouncementPresentation> workspaceAnnouncements = [];
@@ -17,6 +32,17 @@ public sealed partial class ChatViewModel
     private readonly HashSet<string> knownAnnouncementSessionKeys = new(StringComparer.Ordinal);
     private readonly HashSet<string> knownAnnouncementPersistentKeys = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ManagedWorkspaceAnnouncements> pendingAnnouncementSnapshots = new(StringComparer.Ordinal);
+    private readonly HashSet<string> dismissedGatewayAnnouncements = new(StringComparer.Ordinal);
+    private List<AnnouncementPresentation> managedWorkspaceAnnouncements = [];
+    private AnnouncementPresentation? gatewayWorkspaceAnnouncement;
+    private OwnerSnapshot? gatewayAnnouncementOwner;
+    private long gatewayAnnouncementRequestRevision;
+    private long gatewayAnnouncementLatestRequestRevision;
+    private OwnerSnapshot? gatewayAnnouncementRequestedOwner;
+    private DateTimeOffset? gatewayAnnouncementLastReadAt;
+    private DateTimeOffset? gatewayAnnouncementFirstFailureAt;
+    private int gatewayAnnouncementConsecutiveFailures;
+    private int gatewayAnnouncementRefreshLoopStarted;
     private OwnerSnapshot? pendingAnnouncementOwner;
     private long announcementEpoch;
     private bool announcementAwaitingSnapshot;
@@ -28,14 +54,13 @@ public sealed partial class ChatViewModel
     private string? announcementScope;
     private long announcementRevision;
     private int announcementIndex;
-    private bool announcementStale;
     private bool resumeRegistered;
     private AsyncCommand? dismissWorkspaceAnnouncementCommand;
     private AsyncCommand? nextWorkspaceAnnouncementCommand;
 
     [DataMember] public bool HasWorkspaceAnnouncement { get { lock (announcementStateGate) return workspaceAnnouncements.Count > 0; } }
     [DataMember] public bool HasMultipleWorkspaceAnnouncements { get { lock (announcementStateGate) return workspaceAnnouncements.Count > 1; } }
-    [DataMember] public bool IsWorkspaceAnnouncementStale { get { lock (announcementStateGate) return workspaceAnnouncements.Count > 0 && announcementStale; } }
+    [DataMember] public bool IsWorkspaceAnnouncementStale { get { lock (announcementStateGate) return workspaceAnnouncements.Count > 0 && workspaceAnnouncements[announcementIndex].IsStale; } }
     [DataMember] public string WorkspaceAnnouncementActionId { get { lock (announcementStateGate) return workspaceAnnouncements.Count > 0 ? workspaceAnnouncements[announcementIndex].ActionId : string.Empty; } }
     [DataMember] public string WorkspaceAnnouncementTitle { get { lock (announcementStateGate) return workspaceAnnouncements.Count > 0 ? workspaceAnnouncements[announcementIndex].Title : string.Empty; } }
     [DataMember] public string WorkspaceAnnouncementMessage { get { lock (announcementStateGate) return workspaceAnnouncements.Count > 0 ? workspaceAnnouncements[announcementIndex].Message : string.Empty; } }
@@ -107,12 +132,12 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private Task OnWorkspaceAnnouncementsChangedAsync(WorkerNotification<ManagedWorkspaceAnnouncements> notification)
+    private Task OnWorkspaceAnnouncementsChangedAsync(IWorkerBridge eventBridge, WorkerNotification<ManagedWorkspaceAnnouncements> notification)
         => OnUiAsync(() =>
         {
             lock (announcementStateGate)
             {
-                if (!IsNotificationCurrent(notification))
+                if (!ReferenceEquals(eventBridge, bridge) || !IsNotificationCurrent(notification))
                 {
                     return;
                 }
@@ -167,6 +192,9 @@ public sealed partial class ChatViewModel
                 return;
             }
 
+            EnsureGatewayAnnouncementRefreshLoopStarted();
+            _ = RefreshGatewayWorkspaceAnnouncementAsync();
+
             ManagedWorkspaceAnnouncements snapshot = await Task.Run(() =>
                 currentSource.GetWorkspaceAnnouncementsAsync(
                     StampOwner(new GetWorkspaceAnnouncementsRequest(), owner), lifetime.Token),
@@ -185,7 +213,7 @@ public sealed partial class ChatViewModel
                             if (announcementRevision == revisionAtStart)
                             {
                                 announcementAwaitingSnapshot |= announcementRevision > 0;
-                                ClearWorkspaceAnnouncements();
+                                ClearManagedWorkspaceAnnouncements();
                             }
                             return;
                         }
@@ -214,7 +242,12 @@ public sealed partial class ChatViewModel
 
             if (announcementOwner != owner)
             {
-                ClearWorkspaceAnnouncements();
+                managedWorkspaceAnnouncements.Clear();
+                if (gatewayAnnouncementOwner != owner)
+                {
+                    gatewayWorkspaceAnnouncement = null;
+                    dismissedGatewayAnnouncements.Clear();
+                }
                 announcementOwner = owner;
                 announcementScope = null;
                 announcementRevision = 0;
@@ -225,7 +258,7 @@ public sealed partial class ChatViewModel
 
             if (snapshot.Revision < announcementRevision
                 || (snapshot.Revision == announcementRevision
-                    && (announcementAwaitingSnapshot || !announcementPresentationCleared
+                    && (!announcementPresentationCleared
                         || !string.Equals(snapshot.ScopeId, announcementScope, StringComparison.Ordinal))))
             {
                 return;
@@ -248,7 +281,6 @@ public sealed partial class ChatViewModel
             pendingAnnouncementSnapshots.Clear();
             pendingAnnouncementOwner = null;
             announcementPresentationCleared = false;
-            announcementStale = snapshot.IsStale;
             HashSet<string> persisted = new(
                 (settings.DismissedWorkspaceAnnouncementKeys ?? []).TakeLast(MaximumDismissedAnnouncementKeys), StringComparer.Ordinal);
             List<AnnouncementPresentation> allAnnouncements = snapshot.Items.Select(item =>
@@ -256,11 +288,13 @@ public sealed partial class ChatViewModel
                 string title = markdown.ToSafeText(item.Title).Trim();
                 string message = markdown.ToSafeText(item.Message).Trim();
                 return new AnnouncementPresentation(
+                    AnnouncementSource.Managed,
                     item.ActionId,
                     ContentKey(item.SessionDismissalKey, title, message),
                     item.DismissalKey is null ? null : ContentKey(item.DismissalKey, title, message),
                     title,
-                    message);
+                    message,
+                    snapshot.IsStale);
             }).ToList();
             InvalidateDismissalsForConfirmedChanges(allAnnouncements, snapshot.IsStale);
             if (!snapshot.IsStale)
@@ -276,12 +310,193 @@ public sealed partial class ChatViewModel
             persisted = new HashSet<string>(
                 (settings.DismissedWorkspaceAnnouncementKeys ?? []).TakeLast(MaximumDismissedAnnouncementKeys)
                     .Where(key => !invalidatedPersistentDismissals.Contains(key)), StringComparer.Ordinal);
-            workspaceAnnouncements = allAnnouncements.Where(item => !dismissedWorkspaceAnnouncements.Contains(item.SessionKey)
+            managedWorkspaceAnnouncements = allAnnouncements.Where(item => !dismissedWorkspaceAnnouncements.Contains(item.SessionKey)
                 && (item.PersistentKey is null || !persisted.Contains(item.PersistentKey))).ToList();
-            int index = workspaceAnnouncements.FindIndex(item => string.Equals(item.ActionId, selectedAction, StringComparison.Ordinal));
-            announcementIndex = index < 0 ? 0 : index;
-            NotifyWorkspaceAnnouncements();
+            RebuildWorkspaceAnnouncements(selectedAction);
         }
+    }
+
+    private async Task RefreshGatewayWorkspaceAnnouncementAsync(bool force = false, bool periodic = false)
+    {
+        OwnerSnapshot owner = default;
+        IWorkerBridge? source = null;
+        long epoch = 0;
+        long requestRevision = 0;
+        try
+        {
+            await OnUiAsync(() =>
+            {
+                lock (announcementStateGate)
+                {
+                    if (!announcementsSuspended
+                        && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+                    {
+                        owner = CaptureOwnerSnapshot();
+                        bool ownerChanged = gatewayAnnouncementRequestedOwner != owner;
+                        if (ownerChanged)
+                        {
+                            ResetGatewayAnnouncementRefreshState();
+                        }
+
+                        TimeSpan refreshInterval = periodic && gatewayWorkspaceAnnouncement is null
+                            ? TimeSpan.FromMinutes(5)
+                            : TimeSpan.FromMinutes(1);
+                        if (!force && !ownerChanged && gatewayAnnouncementLastReadAt is { } lastRead
+                            && DateTimeOffset.UtcNow - lastRead < refreshInterval)
+                        {
+                            return;
+                        }
+
+                        gatewayAnnouncementRequestedOwner = owner;
+                        gatewayAnnouncementLastReadAt = DateTimeOffset.UtcNow;
+                        source = bridge;
+                        epoch = announcementEpoch;
+                        requestRevision = ++gatewayAnnouncementRequestRevision;
+                        gatewayAnnouncementLatestRequestRevision = requestRevision;
+                    }
+                }
+            }).ConfigureAwait(false);
+            if (source is not { } currentSource)
+            {
+                return;
+            }
+
+            GatewayWorkspaceAnnouncementSnapshot snapshot = await Task.Run(() =>
+                currentSource.GetGatewayWorkspaceAnnouncementAsync(
+                    StampOwner(new GetGatewayWorkspaceAnnouncementRequest(), owner), lifetime.Token),
+                lifetime.Token).ConfigureAwait(false);
+            await OnUiAsync(() =>
+            {
+                lock (announcementStateGate)
+                {
+                    if (!ReferenceEquals(currentSource, bridge)
+                        || !IsCurrentOwner(owner)
+                        || epoch != announcementEpoch
+                        || requestRevision != gatewayAnnouncementLatestRequestRevision
+                        || Status.State is not (WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval))
+                    {
+                        return;
+                    }
+
+                    string? selectedAction = workspaceAnnouncements.Count > 0
+                        ? workspaceAnnouncements[announcementIndex].ActionId
+                        : null;
+                    if (gatewayAnnouncementOwner != owner)
+                    {
+                        gatewayAnnouncementOwner = owner;
+                        gatewayWorkspaceAnnouncement = null;
+                        dismissedGatewayAnnouncements.Clear();
+                    }
+
+                    if (string.IsNullOrWhiteSpace(snapshot.ScopeId))
+                    {
+                        gatewayWorkspaceAnnouncement = null;
+                    }
+                    else if (string.IsNullOrWhiteSpace(snapshot.MessageId) || string.IsNullOrWhiteSpace(snapshot.Message))
+                    {
+                        gatewayWorkspaceAnnouncement = null;
+                    }
+                    else
+                    {
+                        string dismissalKey = GatewayDismissalKey(snapshot.ScopeId, snapshot.MessageId);
+                        gatewayWorkspaceAnnouncement = dismissedGatewayAnnouncements.Contains(dismissalKey)
+                            ? null
+                            : new AnnouncementPresentation(
+                                AnnouncementSource.Gateway,
+                                GatewayActionId(snapshot.ScopeId, snapshot.MessageId),
+                                dismissalKey,
+                                null,
+                                LocalizedStrings.Get("WorkspaceAnnouncement.Title"),
+                                markdown.ToSafeText(snapshot.Message).Trim(),
+                                false,
+                                snapshot.ScopeId,
+                                snapshot.MessageId);
+                    }
+
+                    gatewayAnnouncementConsecutiveFailures = 0;
+                    gatewayAnnouncementFirstFailureAt = null;
+
+                    RebuildWorkspaceAnnouncements(selectedAction);
+                }
+            }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+        {
+        }
+        catch (Exception)
+        {
+            await OnUiAsync(() =>
+            {
+                lock (announcementStateGate)
+                {
+                    if (source is not null
+                        && ReferenceEquals(source, bridge)
+                        && IsCurrentOwner(owner)
+                        && epoch == announcementEpoch
+                        && requestRevision == gatewayAnnouncementLatestRequestRevision
+                        && Status.State is WorkerConnectionState.Ready or WorkerConnectionState.Busy or WorkerConnectionState.WaitingForApproval)
+                    {
+                        gatewayAnnouncementConsecutiveFailures++;
+                        gatewayAnnouncementFirstFailureAt ??= DateTimeOffset.UtcNow;
+                        if (gatewayAnnouncementConsecutiveFailures >= 3
+                            || DateTimeOffset.UtcNow - gatewayAnnouncementFirstFailureAt >= TimeSpan.FromMinutes(15))
+                        {
+                            string? selectedAction = workspaceAnnouncements.Count > 0
+                                ? workspaceAnnouncements[announcementIndex].ActionId
+                                : null;
+                            gatewayWorkspaceAnnouncement = null;
+                            gatewayAnnouncementConsecutiveFailures = 0;
+                            gatewayAnnouncementFirstFailureAt = null;
+                            RebuildWorkspaceAnnouncements(selectedAction);
+                        }
+                        else if (gatewayWorkspaceAnnouncement is { } current)
+                        {
+                            string? selectedAction = workspaceAnnouncements.Count > 0
+                                ? workspaceAnnouncements[announcementIndex].ActionId
+                                : null;
+                            gatewayWorkspaceAnnouncement = current with { IsStale = true };
+                            RebuildWorkspaceAnnouncements(selectedAction);
+                        }
+                    }
+                }
+            }).ConfigureAwait(false);
+        }
+    }
+
+    private void EnsureGatewayAnnouncementRefreshLoopStarted()
+    {
+        if (Interlocked.CompareExchange(ref gatewayAnnouncementRefreshLoopStarted, 1, 0) == 0)
+        {
+            _ = RunGatewayAnnouncementRefreshLoopAsync(lifetime.Token);
+        }
+    }
+
+    private async Task RunGatewayAnnouncementRefreshLoopAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(TimeSpan.FromMinutes(1), cancellationToken).ConfigureAwait(false);
+                await RefreshGatewayWorkspaceAnnouncementAsync(periodic: true).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+    }
+
+    private void RebuildWorkspaceAnnouncements(string? selectedAction)
+    {
+        workspaceAnnouncements = [.. managedWorkspaceAnnouncements];
+        if (gatewayWorkspaceAnnouncement is { } gateway)
+        {
+            workspaceAnnouncements.Add(gateway);
+        }
+
+        int index = workspaceAnnouncements.FindIndex(item => string.Equals(item.ActionId, selectedAction, StringComparison.Ordinal));
+        announcementIndex = index < 0 ? 0 : index;
+        NotifyWorkspaceAnnouncements();
     }
 
     private ManagedWorkspaceAnnouncements ReconcileAnnouncementSnapshot(ManagedWorkspaceAnnouncements snapshot, OwnerSnapshot owner)
@@ -336,6 +551,7 @@ public sealed partial class ChatViewModel
         }
 
         OwnerSnapshot owner = default;
+        IWorkerBridge source = bridge;
         AnnouncementPresentation? selected = null;
         await OnUiAsync(() =>
         {
@@ -349,19 +565,30 @@ public sealed partial class ChatViewModel
                 }
             }
         }).ConfigureAwait(false);
-        if (selected is null)
+        if (selected is null || WorkspaceChanging || !ReferenceEquals(source, bridge) || !IsCurrentOwner(owner))
         {
+            return;
+        }
+
+        if (selected.Source == AnnouncementSource.Gateway)
+        {
+            await DismissGatewayWorkspaceAnnouncementAsync(selected, owner, source).ConfigureAwait(false);
             return;
         }
 
         bool valid;
         try
         {
-            valid = await bridge.ValidateWorkspaceAnnouncementDismissalAsync(
+            valid = await source.ValidateWorkspaceAnnouncementDismissalAsync(
                 StampOwner(new DismissWorkspaceAnnouncementRequest { ActionId = selected.ActionId }, owner),
                 lifetime.Token).ConfigureAwait(false);
         }
         catch (Exception)
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(source, bridge) || !IsCurrentOwner(owner))
         {
             return;
         }
@@ -376,7 +603,7 @@ public sealed partial class ChatViewModel
         {
             lock (announcementStateGate)
             {
-                if (announcementsSuspended || announcementAwaitingSnapshot || !IsCurrentOwner(owner)
+                if (!ReferenceEquals(source, bridge) || announcementsSuspended || announcementAwaitingSnapshot || !IsCurrentOwner(owner)
                     || workspaceAnnouncements.Count == 0
                     || !string.Equals(workspaceAnnouncements[announcementIndex].ActionId, selected.ActionId, StringComparison.Ordinal))
                 {
@@ -399,11 +626,67 @@ public sealed partial class ChatViewModel
                     }
                 }
 
-                workspaceAnnouncements.RemoveAll(item => item.ActionId == selected.ActionId);
-                announcementIndex = workspaceAnnouncements.Count == 0 ? 0 : announcementIndex % workspaceAnnouncements.Count;
-                NotifyWorkspaceAnnouncements();
+                string? nextAction = workspaceAnnouncements.Count > 1
+                    ? workspaceAnnouncements[(announcementIndex + 1) % workspaceAnnouncements.Count].ActionId
+                    : null;
+                managedWorkspaceAnnouncements.RemoveAll(item => item.ActionId == selected.ActionId);
+                RebuildWorkspaceAnnouncements(nextAction);
             }
         }).ConfigureAwait(false);
+    }
+
+    private async Task DismissGatewayWorkspaceAnnouncementAsync(AnnouncementPresentation selected, OwnerSnapshot owner, IWorkerBridge source)
+    {
+        bool dismissed;
+        try
+        {
+            dismissed = await source.DismissGatewayWorkspaceAnnouncementAsync(
+                StampOwner(new DismissGatewayWorkspaceAnnouncementRequest
+                {
+                    ScopeId = selected.GatewayScopeId!,
+                    MessageId = selected.GatewayMessageId!,
+                }, owner),
+                lifetime.Token).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+
+        if (!ReferenceEquals(source, bridge) || !IsCurrentOwner(owner))
+        {
+            return;
+        }
+
+        if (!dismissed)
+        {
+            await RefreshGatewayWorkspaceAnnouncementAsync(force: true).ConfigureAwait(false);
+            return;
+        }
+
+        await OnUiAsync(() =>
+        {
+            lock (announcementStateGate)
+            {
+                if (!ReferenceEquals(source, bridge) || announcementsSuspended || !IsCurrentOwner(owner))
+                {
+                    return;
+                }
+
+                dismissedGatewayAnnouncements.Add(selected.SessionKey);
+                string? selectedAction = workspaceAnnouncements.Count > 0
+                    ? workspaceAnnouncements[announcementIndex].ActionId
+                    : null;
+                if (gatewayWorkspaceAnnouncement?.ActionId == selected.ActionId)
+                {
+                    gatewayWorkspaceAnnouncement = null;
+                }
+
+                RebuildWorkspaceAnnouncements(selectedAction == selected.ActionId ? null : selectedAction);
+            }
+        }).ConfigureAwait(false);
+
+        await RefreshGatewayWorkspaceAnnouncementAsync(force: true).ConfigureAwait(false);
     }
 
     private void InvalidateWorkspaceAnnouncements()
@@ -412,6 +695,7 @@ public sealed partial class ChatViewModel
         {
             // Wait for a fresh Worker snapshot after account verification before accepting notifications.
             announcementEpoch++;
+            ResetGatewayAnnouncementRefreshState();
             announcementAwaitingSnapshot = true;
             pendingAnnouncementSnapshots.Clear();
             pendingAnnouncementOwner = CaptureOwnerSnapshot();
@@ -424,18 +708,30 @@ public sealed partial class ChatViewModel
         lock (announcementStateGate)
         {
             announcementEpoch++;
+            ResetGatewayAnnouncementRefreshState();
             announcementAwaitingSnapshot = false;
             pendingAnnouncementSnapshots.Clear();
             pendingAnnouncementOwner = null;
             announcementOwner = null;
             announcementScope = null;
             announcementRevision = 0;
+            gatewayAnnouncementOwner = null;
+            gatewayWorkspaceAnnouncement = null;
+            dismissedGatewayAnnouncements.Clear();
             dismissedWorkspaceAnnouncements.Clear();
             knownAnnouncementSessionKeys.Clear();
             knownAnnouncementPersistentKeys.Clear();
             invalidatedPersistentDismissals.Clear();
             ClearWorkspaceAnnouncements();
         }
+    }
+
+    private void ResetGatewayAnnouncementRefreshState()
+    {
+        gatewayAnnouncementRequestedOwner = null;
+        gatewayAnnouncementLastReadAt = null;
+        gatewayAnnouncementConsecutiveFailures = 0;
+        gatewayAnnouncementFirstFailureAt = null;
     }
 
     private async Task RefreshWorkspaceAnnouncementAccountAsync()
@@ -529,10 +825,18 @@ public sealed partial class ChatViewModel
             // A temporary connection state can recover with the same scope and revision.
             announcementPresentationCleared = true;
             announcementIndex = 0;
-            announcementStale = false;
+            managedWorkspaceAnnouncements.Clear();
+            gatewayWorkspaceAnnouncement = null;
             workspaceAnnouncements.Clear();
             NotifyWorkspaceAnnouncements();
         }
+    }
+
+    private void ClearManagedWorkspaceAnnouncements()
+    {
+        announcementPresentationCleared = true;
+        managedWorkspaceAnnouncements.Clear();
+        RebuildWorkspaceAnnouncements(null);
     }
 
     private void NotifyWorkspaceAnnouncements()
@@ -553,4 +857,10 @@ public sealed partial class ChatViewModel
         string input = FormattableString.Invariant($"{identity.Length}:{identity}{title.Length}:{title}{message.Length}:{message}");
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input)));
     }
+
+    private static string GatewayDismissalKey(string scopeId, string messageId)
+        => ContentKey(scopeId, messageId, string.Empty);
+
+    private static string GatewayActionId(string scopeId, string messageId)
+        => "gateway:" + GatewayDismissalKey(scopeId, messageId);
 }

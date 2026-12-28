@@ -203,6 +203,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         internal Task StateChangedAsync(WorkerNotification<WorkerStatus> value) => Owner.OnStateChangedAsync(source, value);
         internal Task AccountChangedAsync(WorkerNotification<AccountStatus> value) => Owner.OnAccountChangedAsync(source, value);
         internal Task ConversationEventReceivedAsync(WorkerNotification<ConversationEvent> value) => Owner.ApplyConversationEventAsync(source, value);
+        internal Task WorkspaceAnnouncementsChangedAsync(WorkerNotification<ManagedWorkspaceAnnouncements> value) => Owner.OnWorkspaceAnnouncementsChangedAsync(source, value);
         internal Task ThreadReadStateChangedAsync(WorkerNotification<ThreadReadStateChangedEvent> value) => Owner.OnThreadReadStateChangedAsync(source, value);
     }
     private CancellationTokenSource? recoveryCancellation;
@@ -1044,6 +1045,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         source.StateChanged += bridgeEvents.StateChangedAsync;
         source.AccountChanged += bridgeEvents.AccountChangedAsync;
         source.ConversationEventReceived += bridgeEvents.ConversationEventReceivedAsync;
+        source.WorkspaceAnnouncementsChanged += bridgeEvents.WorkspaceAnnouncementsChangedAsync;
         source.ThreadReadStateChanged += bridgeEvents.ThreadReadStateChangedAsync;
         source.ThreadSearchPartial += OnThreadSearchPartialAsync;
         source.ThreadHistoryChanged += OnThreadHistoryChangedAsync;
@@ -1059,7 +1061,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         source.McpElicitationResolved += OnMcpElicitationResolvedAsync;
         source.UnsupportedInteractionReceived += OnUnsupportedInteractionReceivedAsync;
         source.InteractionAuthStatusChanged += OnInteractionAuthStatusChangedAsync;
-        source.WorkspaceAnnouncementsChanged += OnWorkspaceAnnouncementsChangedAsync;
         source.ContextCompacted += OnContextCompactedAsync;
         source.ReviewModeChanged += OnReviewModeChangedAsync;
         source.ThreadGoalChanged += OnThreadGoalChangedAsync;
@@ -1080,6 +1081,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             source.StateChanged -= bridgeEvents.StateChangedAsync;
             source.AccountChanged -= bridgeEvents.AccountChangedAsync;
             source.ConversationEventReceived -= bridgeEvents.ConversationEventReceivedAsync;
+            source.WorkspaceAnnouncementsChanged -= bridgeEvents.WorkspaceAnnouncementsChangedAsync;
             source.ThreadReadStateChanged -= bridgeEvents.ThreadReadStateChangedAsync;
             bridgeEvents = null;
         }
@@ -1096,7 +1098,6 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         source.McpElicitationResolved -= OnMcpElicitationResolvedAsync;
         source.UnsupportedInteractionReceived -= OnUnsupportedInteractionReceivedAsync;
         source.InteractionAuthStatusChanged -= OnInteractionAuthStatusChangedAsync;
-        source.WorkspaceAnnouncementsChanged -= OnWorkspaceAnnouncementsChangedAsync;
         source.ContextCompacted -= OnContextCompactedAsync;
         source.ReviewModeChanged -= OnReviewModeChangedAsync;
         source.ThreadGoalChanged -= OnThreadGoalChangedAsync;

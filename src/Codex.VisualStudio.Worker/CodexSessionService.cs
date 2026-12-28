@@ -117,6 +117,12 @@ public partial interface ICodexSessionService : IAsyncDisposable
 
     ManagedWorkspaceAnnouncements GetWorkspaceAnnouncements() => new();
 
+    Task<GatewayWorkspaceAnnouncementSnapshot> GetGatewayWorkspaceAnnouncementAsync(CancellationToken cancellationToken)
+        => Task.FromResult(new GatewayWorkspaceAnnouncementSnapshot());
+
+    Task<bool> DismissGatewayWorkspaceAnnouncementAsync(string scopeId, string messageId, CancellationToken cancellationToken)
+        => Task.FromResult(false);
+
     event Func<ContextCompactionEvent, CancellationToken, Task>? ContextCompacted;
 
     event Func<ReviewModeEvent, CancellationToken, Task>? ReviewModeChanged;

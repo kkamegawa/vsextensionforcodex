@@ -86,6 +86,16 @@ internal partial interface IWorkerBridge : IAsyncDisposable
     Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
         => Task.FromResult(false);
 
+    Task<GatewayWorkspaceAnnouncementSnapshot> GetGatewayWorkspaceAnnouncementAsync(
+        GetGatewayWorkspaceAnnouncementRequest request,
+        CancellationToken cancellationToken)
+        => Task.FromResult(new GatewayWorkspaceAnnouncementSnapshot());
+
+    Task<bool> DismissGatewayWorkspaceAnnouncementAsync(
+        DismissGatewayWorkspaceAnnouncementRequest request,
+        CancellationToken cancellationToken)
+        => Task.FromResult(false);
+
     event Func<WorkerNotification<ContextCompactionEvent>, Task>? ContextCompacted;
 
     event Func<WorkerNotification<ReviewModeEvent>, Task>? ReviewModeChanged;
@@ -427,6 +437,22 @@ public sealed partial class WorkerBridge : IWorkerBridge, ICodexWorkerObserver
 
     public Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
         => RequireRpc().InvokeWithCancellationAsync<bool>("worker/workspaceAnnouncements/validateDismissal", new object[] { request }, cancellationToken);
+
+    public Task<GatewayWorkspaceAnnouncementSnapshot> GetGatewayWorkspaceAnnouncementAsync(
+        GetGatewayWorkspaceAnnouncementRequest request,
+        CancellationToken cancellationToken)
+        => RequireRpc().InvokeWithCancellationAsync<GatewayWorkspaceAnnouncementSnapshot>(
+            "worker/gatewayWorkspaceAnnouncement/read",
+            new object[] { request },
+            cancellationToken);
+
+    public Task<bool> DismissGatewayWorkspaceAnnouncementAsync(
+        DismissGatewayWorkspaceAnnouncementRequest request,
+        CancellationToken cancellationToken)
+        => RequireRpc().InvokeWithCancellationAsync<bool>(
+            "worker/gatewayWorkspaceAnnouncement/dismiss",
+            new object[] { request },
+            cancellationToken);
 
     public Task<AccountStatus> GetAccountStatusAsync(CancellationToken cancellationToken)
         => RequireRpc().InvokeWithCancellationAsync<AccountStatus>("worker/account/status", Array.Empty<object>(), cancellationToken);

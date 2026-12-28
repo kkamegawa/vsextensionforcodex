@@ -15598,8 +15598,28 @@ public sealed partial class ViewModelTests
         public Task<bool> ValidateWorkspaceAnnouncementDismissalAsync(DismissWorkspaceAnnouncementRequest request, CancellationToken cancellationToken)
             => ValidateAnnouncementHandler?.Invoke(request) ?? Task.FromResult(true);
 
+        public Func<GetGatewayWorkspaceAnnouncementRequest, CancellationToken, Task<GatewayWorkspaceAnnouncementSnapshot>>? GetGatewayAnnouncementHandler { get; set; }
+
+        public Task<GatewayWorkspaceAnnouncementSnapshot> GetGatewayWorkspaceAnnouncementAsync(
+            GetGatewayWorkspaceAnnouncementRequest request,
+            CancellationToken cancellationToken)
+            => GetGatewayAnnouncementHandler?.Invoke(request, cancellationToken)
+                ?? Task.FromResult(new GatewayWorkspaceAnnouncementSnapshot());
+
+        public Func<DismissGatewayWorkspaceAnnouncementRequest, CancellationToken, Task<bool>>? DismissGatewayAnnouncementHandler { get; set; }
+
+        public Task<bool> DismissGatewayWorkspaceAnnouncementAsync(
+            DismissGatewayWorkspaceAnnouncementRequest request,
+            CancellationToken cancellationToken)
+            => DismissGatewayAnnouncementHandler?.Invoke(request, cancellationToken) ?? Task.FromResult(false);
+
         public Task PublishWorkspaceAnnouncementsAsync(ManagedWorkspaceAnnouncements value, WorkerStatus? owner = null)
             => WorkspaceAnnouncementsChanged?.Invoke(Notification(value, owner ?? currentStatus)) ?? Task.CompletedTask;
+
+        public Func<WorkerNotification<ManagedWorkspaceAnnouncements>, Task>[] CaptureWorkspaceAnnouncementCallbacks()
+            => WorkspaceAnnouncementsChanged?.GetInvocationList()
+                .Cast<Func<WorkerNotification<ManagedWorkspaceAnnouncements>, Task>>()
+                .ToArray() ?? [];
 
         public event Func<WorkerNotification<ContextCompactionEvent>, Task>? ContextCompacted { add { } remove { } }
 
