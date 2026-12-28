@@ -14,6 +14,7 @@ public sealed partial class ChatViewModel
 
     private string? CurrentSolutionPath { get; set; }
     private bool originHistoryRequested;
+    private bool historyAccountRefreshPending;
 
     private string? OriginIdentity => verifiedThreadApprovalOwner is { } verified
         && IsCurrentOwner(verified.Owner) ? verified.Identity : null;
@@ -25,21 +26,34 @@ public sealed partial class ChatViewModel
     private void RefreshOriginAccount(string? previousIdentity, AccountState state)
     {
         string? identity = OriginIdentity;
-        if (previousIdentity == identity && state != AccountState.SignedOut)
+        if (previousIdentity == identity && state is not (AccountState.SignedOut or AccountState.SigningIn)
+            && !(state == AccountState.SignedIn && historyAccountRefreshPending))
         {
             return;
         }
 
-        // Never carry session data across a verified account boundary. Associations made
-        // before the first successful account read are local to this worker owner.
+        historyAccountRefreshPending = state != AccountState.SignedIn;
+        RetireHistoryRequests();
+        historyHasAdditionalPages = false;
+        InvalidateHistorySummaryCache();
+        Interlocked.Increment(ref threadListScopeGeneration);
+        Interlocked.Increment(ref historyManagementGeneration);
+        ClearHistorySectionsForOriginChange();
+
+        // Associations made before the first successful account read are local to this worker.
         if (previousIdentity is not null || state is AccountState.SignedOut or AccountState.SigningIn)
         {
             sessionOrigins.Clear();
-        }
-
-        if (CurrentSolutionPath is null)
-        {
-            return;
+            lock (threadHistoryStateGate)
+            {
+                Threads.Clear();
+                nextCursor = null;
+                ClearHistoryRowSelection();
+            }
+            if (!IsThreadJoined)
+            {
+                SelectedThread = null;
+            }
         }
 
         lock (threadHistoryStateGate)
@@ -50,9 +64,17 @@ public sealed partial class ChatViewModel
             }
         }
 
-        if (originHistoryRequested && IsSolutionScope && IsConnectedState(Status.State))
+        // Session-only accounts can still load live data. Only cache reuse needs an identity.
+        if (state == AccountState.SignedIn && IsConnectedState(Status.State))
         {
-            _ = ReloadThreadsAsync();
+            if (IsHistoryOpen)
+            {
+                _ = LoadThreadSectionsAsync();
+            }
+            if (originHistoryRequested)
+            {
+                _ = ReloadThreadsAsync();
+            }
         }
     }
 
@@ -65,6 +87,7 @@ public sealed partial class ChatViewModel
             return;
         }
 
+        InvalidateHistorySummaryCache();
         OriginStore.Remember(OriginIdentity, Status.Target, threadId, path);
         sessionOrigins.TryAdd(threadId, path);
     }
@@ -92,24 +115,26 @@ public sealed partial class ChatViewModel
     }
 
     // A page of unrelated conversations should not make the current solution look empty.
-    private async Task<ThreadPage> ReadHistoryPageAsync(
+    private async Task<(ThreadPage First, ThreadPage Displayed)> ReadHistoryPageAsync(
         OwnerSnapshot owner, IReadOnlyList<string>? directories, string? cursor,
         long scopeGeneration, long historyGeneration, CancellationToken cancellationToken)
     {
         originHistoryRequested = true;
         IWorkerBridge source = bridge;
+        ThreadPage? first = null;
         var cursors = new HashSet<string>(StringComparer.Ordinal);
         for (int pageIndex = 0; ; pageIndex++)
         {
             ThreadPage page = await source.ListThreadsAsync(
                 StampOwner(CreateManagedThreadListRequest(directories, cursor), owner), cancellationToken).ConfigureAwait(false);
+            first ??= page;
             if (!IsSolutionScope || !IsCurrentOwner(owner) || !MatchesOwner(page, owner)
                 || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
                 || historyGeneration != Interlocked.Read(ref historyManagementGeneration)
                 || page.NextCursor is not { Length: > 0 } next || pageIndex >= 9
                 || !cursors.Add(next) || page.Threads.Any(BelongsToCurrentSolution))
             {
-                return page;
+                return (first, page);
             }
             cursor = next;
         }

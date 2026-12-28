@@ -1467,6 +1467,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return ThreadListRefreshOutcome.Busy;
         }
 
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
@@ -1474,7 +1475,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             Dictionary<string, long> readStateWatermark = CaptureThreadReadStateSequences();
             long scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
             IReadOnlyList<string>? workingDirectories = threadListWorkingDirectories;
-            ThreadPage page = await ReadHistoryPageAsync(
+            HistoryKey? historyKey = CurrentHistoryKey();
+            (ThreadPage first, ThreadPage page) = await ReadHistoryPageAsync(
                 owner, workingDirectories, null, scopeGeneration, historyGeneration, cancellationToken).ConfigureAwait(false);
             bool applied = false;
             IReadOnlyList<SlashCommandInvocation> canceled = Array.Empty<SlashCommandInvocation>();
@@ -1482,7 +1484,8 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             {
                 lock (threadHistoryStateGate)
                 {
-                    if (!IsCurrentOwner(owner)
+                    if (!ReferenceEquals(Volatile.Read(ref activeThreadListRequest), lease)
+                        || !IsCurrentOwner(owner)
                         || !MatchesOwner(page, owner)
                         || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
                         || historyGeneration != Interlocked.Read(ref historyManagementGeneration))
@@ -1490,9 +1493,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                         return;
                     }
 
-                    Threads.Clear();
-                    AddDistinctThreads(page.Threads, skipExisting: false);
-                    KeepSelectedThreadRow();
+                    ReconcileHistoryRows(page.Threads);
+                    CacheHistoryPages(historyKey, first, page, readStateWatermark);
+                    historyHasAdditionalPages = false;
                     ApplyThreadReadStates(page, readStateWatermark);
                     nextCursor = page.NextCursor;
                     initialized = true;
@@ -1534,9 +1537,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            EndThreadListRequest(lease);
+            bool reload = EndThreadListRequest(lease);
+            LogHistoryTiming("history_refresh_completed", start);
             await OnUiAsync(RaiseCommandStates).ConfigureAwait(false);
-            await ReloadPendingThreadListAsync().ConfigureAwait(false);
+            if (reload)
+            {
+                await ReloadThreadsAsync().ConfigureAwait(false);
+            }
         }
     }
 
@@ -1557,14 +1564,28 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
     }
 
-    private void EndThreadListRequest(ThreadListRequestLease lease)
+    // An account or workspace change can retain the same worker owner. A request
+    // for the old origin must not block the new one or drain its queued refresh.
+    private void RetireHistoryRequests()
     {
         lock (threadListRequestGate)
         {
-            if (ReferenceEquals(activeThreadListRequest, lease))
+            activeThreadListRequest = null;
+            threadListReloadPending = 0;
+        }
+    }
+
+    private bool EndThreadListRequest(ThreadListRequestLease lease)
+    {
+        lock (threadListRequestGate)
+        {
+            if (!ReferenceEquals(activeThreadListRequest, lease))
             {
-                activeThreadListRequest = null;
+                return false;
             }
+
+            activeThreadListRequest = null;
+            return Interlocked.Exchange(ref threadListReloadPending, 0) != 0;
         }
     }
 
@@ -2523,23 +2544,35 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         private set => SetProperty(ref shouldFocusHistoryOpenButton, value);
     }
 
-    private async Task SetHistoryOpenAsync(bool isOpen)
+    private Task SetHistoryOpenAsync(bool isOpen)
     {
         if (IsHistoryOpen == isOpen)
         {
-            return;
+            return Task.CompletedTask;
         }
 
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         IsHistoryOpen = isOpen;
         if (isOpen)
         {
+            // Ready already projected the rows. Do not replace a paged list on reopen.
+            CachedHistoryPage? page = GetHistoryPage();
+            bool expired = page is not null && timeProvider.GetUtcNow() >= page.ExpiresAt;
+            LogHistoryTiming("history_open_presented", start, page is not null && !expired ? "hit" : "miss");
             OnThreadManagementHistoryOpened();
-            await RefreshThreadListScopesAsync().ConfigureAwait(false);
-            return;
+            _ = RefreshThreadListScopesAsync();
+            if (!historyHasAdditionalPages && !IsThreadListRequestActive
+                && (expired || (page is null && originHistoryRequested && !WorkspaceChanging && CurrentHistoryKey() is not null)))
+            {
+                _ = ReloadThreadsAsync();
+            }
         }
-
-        int focusGeneration = Volatile.Read(ref historyFocusGeneration);
-        _ = RestoreHistoryToggleFocusAsync(focusGeneration);
+        else
+        {
+            int focusGeneration = Volatile.Read(ref historyFocusGeneration);
+            _ = RestoreHistoryToggleFocusAsync(focusGeneration);
+        }
+        return Task.CompletedTask;
     }
 
     private async Task RestoreHistoryToggleFocusAsync(int focusGeneration)
@@ -3780,23 +3813,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     internal async Task RefreshReadyStateAsync(bool reloadThreads)
     {
-        OwnerSnapshot owner = CaptureOwnerSnapshot();
-        if (!await RefreshReadyCatalogsAsync().ConfigureAwait(false) || !IsCurrentOwner(owner))
-        {
-            return;
-        }
-
-        if (reloadThreads)
-        {
-            await ReloadThreadsAsync().ConfigureAwait(false);
-        }
-        else
-        {
-            await LoadMoreAsync().ConfigureAwait(false);
-        }
+        _ = RefreshThreadListScopesAsync();
+        await RefreshReadyCatalogsAsync(reloadThreads).ConfigureAwait(false);
     }
 
-    private async Task<bool> RefreshReadyCatalogsAsync()
+    private async Task<bool> RefreshReadyCatalogsAsync(bool? reloadThreads = null)
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
         long accountStatusRevision = Interlocked.Read(ref accountStatusUpdateRevision);
@@ -3847,10 +3868,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return false;
         }
 
-        if (isSignedIn)
+        // Recovery synchronizes its own first page. Normal Ready can overlap the
+        // authenticated list request with usage without delaying an open History panel.
+        Task history = reloadThreads switch
         {
-            await RefreshUsageAsync(force: false).ConfigureAwait(false);
-        }
+            true => ReloadThreadsAsync(),
+            false => LoadMoreAsync(),
+            null => Task.CompletedTask,
+        };
+        Task usage = isSignedIn ? RefreshUsageAsync(force: false) : Task.CompletedTask;
+        await Task.WhenAll(history, usage).ConfigureAwait(false);
         return IsCurrentOwner(owner);
     }
 
@@ -5852,6 +5879,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return;
         }
 
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             await OnUiAsync(RaiseCommandStates).ConfigureAwait(false);
@@ -5859,13 +5887,15 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             Dictionary<string, long> readStateWatermark = CaptureThreadReadStateSequences();
             long scopeGeneration = Interlocked.Read(ref threadListScopeGeneration);
             long historyGeneration = Interlocked.Read(ref historyManagementGeneration);
-            ThreadPage page = await ReadHistoryPageAsync(
+            HistoryKey? historyKey = CurrentHistoryKey();
+            (ThreadPage first, ThreadPage page) = await ReadHistoryPageAsync(
                 owner, threadListWorkingDirectories, cursor, scopeGeneration, historyGeneration, lifetime.Token).ConfigureAwait(false);
             await OnUiAsync(() =>
             {
                 lock (threadHistoryStateGate)
                 {
-                    if (!IsCurrentOwner(owner)
+                    if (!ReferenceEquals(Volatile.Read(ref activeThreadListRequest), lease)
+                        || !IsCurrentOwner(owner)
                         || !MatchesOwner(page, owner)
                         || scopeGeneration != Interlocked.Read(ref threadListScopeGeneration)
                         || historyGeneration != Interlocked.Read(ref historyManagementGeneration))
@@ -5874,6 +5904,11 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                     }
 
                     AddDistinctThreads(page.Threads, skipExisting: true);
+                    historyHasAdditionalPages = cursor is not null;
+                    if (cursor is null)
+                    {
+                        CacheHistoryPages(historyKey, first, page, readStateWatermark);
+                    }
                     ApplyThreadReadStates(page, readStateWatermark);
                     nextCursor = page.NextCursor;
                     initialized = true;
@@ -5895,9 +5930,13 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            EndThreadListRequest(lease);
+            bool reload = EndThreadListRequest(lease);
+            LogHistoryTiming("history_refresh_completed", start);
             await OnUiAsync(RaiseCommandStates).ConfigureAwait(false);
-            await ReloadPendingThreadListAsync().ConfigureAwait(false);
+            if (reload)
+            {
+                await ReloadThreadsAsync().ConfigureAwait(false);
+            }
         }
     }
 

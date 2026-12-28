@@ -32,7 +32,7 @@ public sealed partial class ChatViewModel
 
     private string selectedThreadListScopeId = AllConversationsScopeId;
     private ThreadListScopesResult? threadListScopes;
-    private OwnerSnapshot? threadListScopesOwner;
+    private ScopeLookup? completedScopeLookup;
     private IReadOnlyList<string>? threadListWorkingDirectories;
     private long threadListScopeGeneration;
     private long threadListScopeSelectionGeneration;
@@ -150,12 +150,20 @@ public sealed partial class ChatViewModel
         }
     }
 
+    private sealed record ScopeLookup(OwnerSnapshot Owner, long Revision);
+    private ScopeLookup? pendingScopeLookup;
+
     private async Task RefreshThreadListScopesAsync()
     {
         OwnerSnapshot owner = CaptureOwnerSnapshot();
-        if (threadListScopesOwner == owner)
+        var lookup = new ScopeLookup(owner, Interlocked.Read(ref workspaceRevision));
+        lock (threadHistoryStateGate)
         {
-            return;
+            if (completedScopeLookup == lookup || pendingScopeLookup == lookup)
+            {
+                return;
+            }
+            pendingScopeLookup = lookup;
         }
 
         try
@@ -164,13 +172,14 @@ public sealed partial class ChatViewModel
                 StampOwner(new GetThreadListScopesRequest(), owner), lifetime.Token).ConfigureAwait(false);
             await OnUiAsync(() =>
             {
-                if (!IsCurrentOwner(owner))
+                if (!IsCurrentOwner(owner) || !ReferenceEquals(pendingScopeLookup, lookup)
+                    || lookup.Revision != Interlocked.Read(ref workspaceRevision))
                 {
                     return;
                 }
 
                 threadListScopes = scopes;
-                threadListScopesOwner = owner;
+                completedScopeLookup = lookup;
                 // Keep the selected built-in options alive when the server adds its folder scopes.
                 for (int i = ThreadListScopes.Count - 1; i >= 0; i--)
                 {
@@ -199,10 +208,21 @@ public sealed partial class ChatViewModel
             // All stays available, and the next time the history opens tries again.
             ExtensionDiagnostics.Write($"History scope lookup failed ({ex.GetType().Name}).");
         }
+        finally
+        {
+            lock (threadHistoryStateGate)
+            {
+                if (ReferenceEquals(pendingScopeLookup, lookup))
+                {
+                    pendingScopeLookup = null;
+                }
+            }
+        }
     }
 
     private async Task ApplyThreadListScopeAsync(string scopeId, long selectionGeneration)
     {
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             bool applied = false;
@@ -233,7 +253,10 @@ public sealed partial class ChatViewModel
                 CancelRetiredHistorySearch(retiredSearch);
                 ApplySolutionHistoryBoundary();
                 nextCursor = null;
+                historyHasAdditionalPages = false;
+                bool cached = PresentCachedHistory();
                 RaiseCommandStates();
+                LogHistoryTiming("history_scope_presented", start, cached ? "hit" : "miss");
                 applied = true;
             }).ConfigureAwait(false);
 
@@ -281,30 +304,6 @@ public sealed partial class ChatViewModel
         }
     }
 
-    private async Task ReloadPendingThreadListAsync()
-    {
-        if (Interlocked.Exchange(ref threadListReloadPending, 0) != 0)
-        {
-            await ReloadThreadsAsync().ConfigureAwait(false);
-        }
-    }
-
-    // Folder scopes pin the active conversation. The exact solution filter hides outside
-    // rows without closing the conversation or changing its join state.
-    private void KeepSelectedThreadRow()
-    {
-        bool selectedIsInScope = IsSolutionScope
-            ? selectedThread is { } selectedSolutionThread && BelongsToCurrentSolution(selectedSolutionThread)
-            : threadListWorkingDirectories is not null;
-        if (selectedIsInScope
-            && selectedThread is { } selected
-            && string.IsNullOrWhiteSpace(selected.LinkedParentThreadId)
-            && !Threads.Any(thread => string.Equals(thread.Id, selected.Id, StringComparison.Ordinal)))
-        {
-            Threads.Insert(0, selected);
-        }
-    }
-
     private static void CancelRetiredHistorySearch(CancellationTokenSource? retiredSearch)
     {
         try
@@ -321,7 +320,15 @@ public sealed partial class ChatViewModel
     {
         Interlocked.Increment(ref threadListScopeSelectionGeneration);
         threadListScopes = null;
-        threadListScopesOwner = null;
+        lock (threadHistoryStateGate)
+        {
+            completedScopeLookup = null;
+            pendingScopeLookup = null;
+            historyHasAdditionalPages = false;
+        }
+        InvalidateHistorySummaryCache();
+        originHistoryRequested = false;
+        historyAccountRefreshPending = false;
         CancellationTokenSource? retiredSearch;
         lock (threadHistoryStateGate)
         {
@@ -334,7 +341,7 @@ public sealed partial class ChatViewModel
             }
         }
         CancelRetiredHistorySearch(retiredSearch);
-        Volatile.Write(ref threadListReloadPending, 0);
+        RetireHistoryRequests();
         SelectDefaultHistoryScope();
         for (int i = ThreadListScopes.Count - 1; i >= 0; i--)
         {

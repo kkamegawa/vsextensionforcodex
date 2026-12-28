@@ -1,0 +1,146 @@
+﻿using System.Diagnostics;
+using Codex.VisualStudio.Contracts;
+
+namespace Codex.VisualStudio.Extension;
+
+public sealed partial class ChatViewModel
+{
+    // Only two first pages survive a scope switch. Never retain a worker response,
+    // transcript, permission state or resume settings in the display cache.
+    private const int MaximumCachedHistoryRows = 25;
+    private static readonly TimeSpan HistoryPageLifetime = TimeSpan.FromSeconds(30);
+    private sealed record HistoryKey(OwnerSnapshot Owner, string Account, ConnectionTargetKind Kind,
+        string? Target, string? Solution, long Workspace, long Epoch);
+    private sealed record CachedHistoryRow(ThreadSummary Summary, long Sequence, ThreadReadStateSnapshot? ReadState);
+    private sealed record CachedHistoryPage(HistoryKey Key, DateTimeOffset ExpiresAt, CachedHistoryRow[] Rows, string? NextCursor);
+
+    private long historySummaryEpoch;
+    private bool historyHasAdditionalPages;
+    private CachedHistoryPage? allHistoryPage;
+    private CachedHistoryPage? solutionHistoryPage;
+
+    private void InvalidateHistorySummaryCache()
+    {
+        lock (threadHistoryStateGate)
+        {
+            Interlocked.Increment(ref historySummaryEpoch);
+            allHistoryPage = null;
+            solutionHistoryPage = null;
+        }
+    }
+
+    private HistoryKey? CurrentHistoryKey()
+    {
+        if (selectedThreadListScopeId is not (AllConversationsScopeId or CurrentSolutionScopeId)
+            || showArchivedThreads || !string.IsNullOrWhiteSpace(selectedThreadSectionId)
+            || !string.IsNullOrWhiteSpace(historySearchText) || threadListWorkingDirectories is not null
+            || OriginIdentity is not { Length: > 0 } identity || Status.Target is not { } target
+            || (target.Kind == ConnectionTargetKind.Remote && string.IsNullOrWhiteSpace(target.Fingerprint)))
+        {
+            return null;
+        }
+
+        return new(CaptureOwnerSnapshot(), identity, target.Kind, target.Fingerprint, CurrentSolutionPath,
+            Interlocked.Read(ref workspaceRevision), Interlocked.Read(ref historySummaryEpoch));
+    }
+
+    private static ThreadSummary CopyHistorySummary(ThreadSummary thread) => new()
+    {
+        Id = thread.Id,
+        Name = thread.Name,
+        Preview = thread.Preview,
+        Cwd = thread.Cwd,
+        UpdatedAt = thread.UpdatedAt,
+        ModelProviderId = thread.ModelProviderId,
+        ModelProviderName = thread.ModelProviderName,
+        LinkedParentThreadId = thread.LinkedParentThreadId,
+        ParentThreadId = thread.ParentThreadId,
+        Archived = thread.Archived,
+        SectionId = thread.SectionId,
+        SectionName = thread.SectionName,
+        Status = thread.Status,
+    };
+
+    // Called under threadHistoryStateGate immediately before the live read states are applied.
+    private void CacheHistoryPages(HistoryKey? key, ThreadPage first, ThreadPage displayed,
+        Dictionary<string, long> watermarks)
+    {
+        if (key is null || key != CurrentHistoryKey())
+        {
+            return;
+        }
+
+        CachedHistoryPage? Snapshot(ThreadPage page)
+        {
+            // Never truncate a page and thereby skip rows when following its cursor.
+            if (page.Threads.Count > MaximumCachedHistoryRows)
+            {
+                return null;
+            }
+
+            var rows = new List<CachedHistoryRow>(page.Threads.Count);
+            foreach (ThreadSummary thread in page.Threads)
+            {
+                long sequence = watermarks.GetValueOrDefault(thread.Id);
+                ThreadReadStateSnapshot? state = null;
+                if (sequence == GetThreadReadStateSequence(thread.Id))
+                {
+                    if (page.ReadStatesAvailable && page.ReadStates.TryGetValue(thread.Id, out var read))
+                    {
+                        state = new() { Kind = read.Kind, Revision = read.Revision, TurnId = read.TurnId };
+                    }
+                    if (ReferenceEquals(page, displayed))
+                    {
+                        sequence++;
+                    }
+                }
+                rows.Add(new(CopyHistorySummary(thread), sequence, state));
+            }
+            return new(key, timeProvider.GetUtcNow().Add(HistoryPageLifetime), rows.ToArray(), page.NextCursor);
+        }
+
+        allHistoryPage = Snapshot(first);
+        if (IsSolutionScope)
+        {
+            solutionHistoryPage = ReferenceEquals(first, displayed) ? allHistoryPage : Snapshot(displayed);
+        }
+        else if (CurrentSolutionPath is not null
+            && (first.NextCursor is null || first.Threads.Any(BelongsToCurrentSolution)))
+        {
+            solutionHistoryPage = allHistoryPage;
+        }
+    }
+
+    private CachedHistoryPage? GetHistoryPage()
+    {
+        CachedHistoryPage? page = IsSolutionScope ? solutionHistoryPage : allHistoryPage;
+        return page is not null && !WorkspaceChanging && page.Key == CurrentHistoryKey() ? page : null;
+    }
+
+    private bool PresentCachedHistory()
+    {
+        lock (threadHistoryStateGate)
+        {
+            if (GetHistoryPage() is not { } page || timeProvider.GetUtcNow() >= page.ExpiresAt)
+            {
+                return false;
+            }
+
+            ReconcileHistoryRows(page.Rows.Select(row => CopyHistorySummary(row.Summary)), trackLinkedRelationships: false);
+            foreach (CachedHistoryRow row in page.Rows)
+            {
+                if (row.Sequence == GetThreadReadStateSequence(row.Summary.Id))
+                {
+                    FindThreadRow(row.Summary.Id)?.UpdateReadState(row.ReadState);
+                }
+            }
+            nextCursor = page.NextCursor;
+            historyHasAdditionalPages = false;
+            return true;
+        }
+    }
+
+    private static void LogHistoryTiming(string stage, long start, string? cacheStatus = null)
+        => ExtensionDiagnostics.WriteEvent("thread/list", cacheStatus is null ? stage : $"{stage}_{cacheStatus}",
+            elapsedMilliseconds: Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+}

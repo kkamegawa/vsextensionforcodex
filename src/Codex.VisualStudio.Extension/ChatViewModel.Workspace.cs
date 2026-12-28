@@ -233,6 +233,12 @@ public sealed partial class ChatViewModel
         {
             Interlocked.Exchange(ref appliedWorkspaceRevision, revision);
             await OnUiAsync(RaiseCommandStates).ConfigureAwait(false);
+            if (IsHistoryOpen && IsConnectedState(Status.State) && !WorkspaceChanging)
+            {
+                // Reuse Ready lookups, or replace an in-flight lookup retired by the switch.
+                _ = RefreshThreadListScopesAsync();
+                _ = LoadThreadSectionsAsync();
+            }
         }
     }
 
