@@ -234,12 +234,14 @@ public sealed partial class ViewModelTests
         int reads = 0;
         var bridge = new FakeWorkerBridge
         {
+            #pragma warning disable VSTHRD003
             GetGatewayAnnouncementHandler = (_, _) =>
             {
                 Interlocked.Increment(ref reads);
                 readStarted.TrySetResult();
                 return releaseRead.Task;
             },
+            #pragma warning restore VSTHRD003
         };
         using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
         await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
