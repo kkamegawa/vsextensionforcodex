@@ -6,6 +6,49 @@ namespace Codex.VisualStudio.Ui.Tests;
 public sealed partial class ViewModelTests
 {
     [TestMethod]
+    public async Task WorkspaceAnnouncements_RetiredBridgeCannotReplaceCurrentWorkspaceNotice()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"codex announcement workspace switch {Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            string firstSolution = Path.Combine(directory, "first.slnx");
+            string secondSolution = Path.Combine(directory, "second.slnx");
+            await File.WriteAllTextAsync(firstSolution, "<Solution />");
+            await File.WriteAllTextAsync(secondSolution, "<Solution />");
+
+            WorkerStatus sharedOwner = ReadyOwnerStatus(7, "shared-announcement-owner");
+            var retiredBridge = new FakeWorkerBridge();
+            var currentBridge = new FakeWorkerBridge();
+            using var viewModel = new ChatViewModel(
+                retiredBridge,
+                autoConnect: false,
+                settingsStore: new MemorySettingsStore(new ExtensionSettings()),
+                bridgeFactory: () => currentBridge);
+
+            await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(firstSolution, directory));
+            await retiredBridge.PublishStateAsync(sharedOwner);
+            await retiredBridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "shared-scope", "retired"), sharedOwner);
+            Func<WorkerNotification<ManagedWorkspaceAnnouncements>, Task> retiredCallback =
+                retiredBridge.CaptureWorkspaceAnnouncementCallbacks().Single();
+
+            await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(secondSolution, directory));
+            await currentBridge.PublishStateAsync(sharedOwner);
+            await currentBridge.PublishWorkspaceAnnouncementsAsync(Snapshot(1, "shared-scope", "current"), sharedOwner);
+            await WaitForAnnouncementAsync(() => viewModel.WorkspaceAnnouncementTitle == "current");
+
+            await retiredCallback(Notification(Snapshot(2, "shared-scope", "late retired notice"), sharedOwner));
+
+            Assert.AreEqual("current", viewModel.WorkspaceAnnouncementTitle,
+                "A delayed callback from the retired bridge must be rejected even when its generation identifiers match the current bridge.");
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [TestMethod]
     public async Task GatewayWorkspaceAnnouncement_DismissesThroughServerAndSuppressesOlderReads()
     {
         var gateway = new GatewayWorkspaceAnnouncementSnapshot
