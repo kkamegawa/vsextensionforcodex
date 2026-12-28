@@ -48,6 +48,7 @@ public sealed partial class ViewModelTests
         await RunCommandAsync(vm.JoinThreadCommand);
         Assert.IsTrue(vm.IsThreadJoined);
 
+        EffectiveApprovalState? priorEvidence = originalThread.EffectiveApprovalState;
         Task pendingRefresh = RunCommandAsync(vm.RefreshPermissionRecoveryCommand);
         await refreshStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -72,7 +73,7 @@ public sealed partial class ViewModelTests
         await pendingRefresh.WaitAsync(TimeSpan.FromSeconds(5));
 
         Assert.IsFalse(vm.IsThreadJoined);
-        Assert.IsNull(originalThread.EffectiveApprovalState);
+        Assert.AreSame(priorEvidence, originalThread.EffectiveApprovalState);
         Assert.IsNull(replacement.LastResumeRequest);
     }
 
