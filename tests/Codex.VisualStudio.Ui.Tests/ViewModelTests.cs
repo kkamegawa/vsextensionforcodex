@@ -15824,6 +15824,9 @@ public sealed partial class ViewModelTests
         public Task PublishConversationEventAsync(ConversationEvent value, WorkerStatus? status = null)
             => ConversationEventReceived?.Invoke(Notification(value, status ?? currentStatus)) ?? Task.CompletedTask;
 
+        public Func<WorkerNotification<ConversationEvent>, Task>? CaptureConversationEventHandler()
+            => ConversationEventReceived;
+
         public Task PublishThreadReadStateChangedAsync(ThreadReadStateChangedEvent value, WorkerStatus? status = null)
             => ThreadReadStateChanged?.Invoke(Notification(value, status ?? currentStatus)) ?? Task.CompletedTask;
 
