@@ -264,7 +264,7 @@ public sealed partial class ViewModelTests
 #pragma warning restore VSTHRD003
 
         Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
-        Assert.IsNull(viewModel.WorkspaceAnnouncementMessage);
+        Assert.AreEqual(string.Empty, viewModel.WorkspaceAnnouncementMessage);
         Assert.IsTrue(reads >= 1);
     }
     [TestMethod]
