@@ -1,4 +1,5 @@
-﻿using Codex.VisualStudio.Contracts;
+﻿using System.IO;
+using Codex.VisualStudio.Contracts;
 using Codex.VisualStudio.Extension;
 
 namespace Codex.VisualStudio.Ui.Tests;
