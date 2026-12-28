@@ -167,6 +167,7 @@ public sealed partial class ChatViewModel
             }
 
             result.Thread.LinkedParentThreadId = parent.Id;
+            RememberOrigin(result.Thread.Id, parent.Id);
             TrackLinkedForkRelationship(result.Thread);
             await OnUiAsync(() =>
             {

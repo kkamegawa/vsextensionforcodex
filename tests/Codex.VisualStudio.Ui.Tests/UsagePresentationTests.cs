@@ -473,7 +473,9 @@ public sealed class UsagePresentationTests
 
         XElement scopePicker = historyPanel.Descendants(presentation + "ComboBox")
             .Single(value => value.Attribute("AutomationProperties.Name")?.Value == "{Binding ThreadListScopeAutomationName}");
-        Assert.AreEqual("{Binding SelectedThreadListScopeId, Mode=TwoWay}", scopePicker.Attribute("SelectedValue")?.Value);
+        Assert.AreEqual("{Binding ThreadListScopes}", scopePicker.Attribute("ItemsSource")?.Value);
+        Assert.AreEqual("DisplayText", scopePicker.Attribute("DisplayMemberPath")?.Value);
+        Assert.AreEqual("{Binding SelectedThreadListScope, Mode=TwoWay}", scopePicker.Attribute("SelectedItem")?.Value);
         Assert.AreEqual("{Binding ThreadListScopeToolTipText}", scopePicker.Attribute("ToolTip")?.Value);
         Assert.AreEqual("{Binding ThreadListScopeAutomationName}", scopePicker.Attribute("AutomationProperties.Name")?.Value);
         Assert.AreEqual("{Binding ThreadListScopeHelpText}", scopePicker.Attribute("AutomationProperties.HelpText")?.Value);

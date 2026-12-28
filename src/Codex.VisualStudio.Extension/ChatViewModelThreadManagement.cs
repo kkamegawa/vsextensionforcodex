@@ -596,11 +596,9 @@ public sealed partial class ChatViewModel
         {
             // Invalidate an already queued scope selection before applying the reset defaults.
             Interlocked.Increment(ref threadListScopeSelectionGeneration);
-            if (selectedThreadListScopeId != AllConversationsScopeId)
-            {
-                selectedThreadListScopeId = AllConversationsScopeId;
-                OnPropertyChanged(nameof(SelectedThreadListScopeId));
-            }
+            SelectDefaultHistoryScope();
+            SetOriginConfirmation(null);
+            ApplySolutionHistoryBoundary();
 
             if (showArchivedThreads)
             {
@@ -1211,8 +1209,9 @@ public sealed partial class ChatViewModel
         throw new InvalidDataException("The thread list exceeded the maximum page count.");
     }
 
-    private static IEnumerable<ThreadSearchHit> FilterEligibleSearchHits(IEnumerable<ThreadSearchHit> hits, HashSet<string>? eligible)
-        => eligible is null ? hits : hits.Where(hit => eligible.Contains(hit.Thread.Id));
+    private IEnumerable<ThreadSearchHit> FilterEligibleSearchHits(IEnumerable<ThreadSearchHit> hits, HashSet<string>? eligible)
+        => (eligible is null ? hits : hits.Where(hit => eligible.Contains(hit.Thread.Id)))
+            .Where(hit => !IsSolutionScope || BelongsToCurrentSolution(hit.Thread));
 
     private async Task ArchiveSelectedThreadAsync()
     {
@@ -1804,12 +1803,14 @@ public sealed partial class ChatViewModel
         OnPropertyChanged(nameof(ThreadManagementDeleteUnavailableText));
         OnPropertyChanged(nameof(ShowThreadManagementDeleteUnavailable));
         OnPropertyChanged(nameof(HasSelectedThread));
+        OnPropertyChanged(nameof(ShowHistoryDetails));
         OnPropertyChanged(nameof(ShowThreadRevertControls));
         OnPropertyChanged(nameof(ThreadArchiveActionText));
     }
 
     private void OnThreadManagementHistoryOpened()
     {
+        OnPropertyChanged(nameof(SelectedThreadListScope));
         _ = LoadThreadSectionsAsync();
     }
 
@@ -1830,6 +1831,7 @@ public sealed partial class ChatViewModel
         }
 
         OnPropertyChanged(nameof(HasSelectedThread));
+        OnPropertyChanged(nameof(ShowHistoryDetails));
         OnPropertyChanged(nameof(ShowThreadRevertControls));
         OnPropertyChanged(nameof(ThreadArchiveActionText));
         SelectedRevertTurnId = null;
