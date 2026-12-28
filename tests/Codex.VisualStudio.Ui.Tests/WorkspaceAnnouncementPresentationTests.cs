@@ -227,6 +227,45 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task GatewayWorkspaceAnnouncement_DoesNotApplyReadAfterWorkerBecomesUnusable()
+    {
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRead = new TaskCompletionSource<GatewayWorkspaceAnnouncementSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int reads = 0;
+        var bridge = new FakeWorkerBridge
+        {
+            GetGatewayAnnouncementHandler = (_, _) =>
+            {
+                Interlocked.Increment(ref reads);
+                readStarted.TrySetResult();
+                return releaseRead.Task;
+            },
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await readStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        #pragma warning disable VSTHRD003
+        Task refresh = Task.Run(async () => await RefreshGatewayAnnouncementAsync(viewModel, force: true));
+        #pragma warning restore VSTHRD003
+        await Task.Delay(50);
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Degraded });
+        releaseRead.TrySetResult(new GatewayWorkspaceAnnouncementSnapshot
+        {
+            ScopeId = "scope",
+            MessageId = "message",
+            Message = "A stale announcement",
+        });
+#pragma warning disable VSTHRD003
+        await refresh.WaitAsync(TimeSpan.FromSeconds(5));
+#pragma warning restore VSTHRD003
+
+        Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
+        Assert.IsNull(viewModel.WorkspaceAnnouncementMessage);
+        Assert.IsTrue(reads >= 1);
+    }
+    [TestMethod]
     public async Task GatewayWorkspaceAnnouncement_FailedDismissalRemainsRetryable()
     {
         int dismissCount = 0;
