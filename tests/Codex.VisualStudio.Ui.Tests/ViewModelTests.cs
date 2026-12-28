@@ -234,6 +234,64 @@ public sealed partial class ViewModelTests
         Assert.AreEqual("thread-1", viewModel.SelectedThread?.Id);
     }
 
+    [TestMethod]
+    public async Task ChatViewModel_IdenticalWorkspaceNotificationDuringPendingSwitchDoesNotInvalidateRevision()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), $"codex workspace duplicate notification {Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var initialBridge = new FakeWorkerBridge();
+            var replacementBridge = new FakeWorkerBridge();
+            var replacementConnectStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var releaseReplacementConnect = new TaskCompletionSource<WorkerStatus>(TaskCreationOptions.RunContinuationsAsynchronously);
+            replacementBridge.ConnectHandler = () =>
+            {
+                replacementConnectStarted.TrySetResult();
+#pragma warning disable VSTHRD003 // The test intentionally holds this simulated Worker connect until duplicate notifications are observed.
+                return releaseReplacementConnect.Task;
+#pragma warning restore VSTHRD003
+            };
+
+            int factoryCalls = 0;
+            using var viewModel = new ChatViewModel(
+                initialBridge,
+                autoConnect: false,
+                settingsStore: new MemorySettingsStore(new ExtensionSettings()),
+                bridgeFactory: () =>
+                {
+                    factoryCalls++;
+                    return replacementBridge;
+                });
+
+            string firstSolution = Path.Combine(directory, "sample.slnx");
+            string nextSolution = Path.Combine(directory, "another.slnx");
+            await viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(firstSolution, directory));
+
+            Task workspaceSwitch = viewModel.ObserveWorkspaceAsync(new WorkspaceIdentity(nextSolution, directory));
+            await replacementConnectStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            long pendingRevision = GetWorkspaceRevision(viewModel);
+
+            Task duplicateNotification = viewModel.ObserveWorkspaceAsync(
+                new WorkspaceIdentity(nextSolution.ToUpperInvariant(), directory));
+            long revisionAfterDuplicate = GetWorkspaceRevision(viewModel);
+
+            releaseReplacementConnect.TrySetResult(OwnerStatus("workspace-duplicate-owner", 1, 1));
+            await Task.WhenAll(workspaceSwitch, duplicateNotification).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.AreEqual(pendingRevision, revisionAfterDuplicate,
+                "A case-insensitive repeat of the announced workspace while its connect is pending must coalesce.");
+            Assert.AreEqual(1, factoryCalls,
+                "A duplicate open event must not schedule a second bridge replacement after the first connect completes.");
+            Assert.AreEqual(1, replacementBridge.ConnectCallCount);
+            Assert.AreEqual(directory, GetWorkingDirectory(viewModel));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     private static string? GetWorkingDirectory(ChatViewModel viewModel)
         => (string?)typeof(ChatViewModel).GetField("workingDirectory", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(viewModel);
 

@@ -51,9 +51,11 @@ public sealed partial class ChatViewModel
         _ = RefreshWorkspaceAsync(revision, path is null, token);
     }
 
+    // Compare against the pending announcement so duplicate opens cannot restart
+    // the refresh or its discovery timeout. A close still separates two opens.
     private bool IsDuplicateWorkspace(string? path)
-        => !WorkspaceChanging && path is not null
-            && string.Equals(path, observedWorkspace?.Path, StringComparison.OrdinalIgnoreCase);
+        => path is not null && string.Equals(
+            path, WorkspaceChanging ? announcedWorkspacePath : observedWorkspace?.Path, StringComparison.OrdinalIgnoreCase);
 
     private long BeginWorkspaceChange(string? path)
     {
