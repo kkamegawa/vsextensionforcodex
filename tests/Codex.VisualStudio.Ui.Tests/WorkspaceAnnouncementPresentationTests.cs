@@ -121,6 +121,42 @@ public sealed partial class ViewModelTests
     }
 
     [TestMethod]
+    public async Task GatewayWorkspaceAnnouncement_PeriodicallyRecoversFromAnEmptyRead()
+    {
+        int readCount = 0;
+        GatewayWorkspaceAnnouncementSnapshot snapshot = new();
+        var bridge = new FakeWorkerBridge
+        {
+            GetGatewayAnnouncementHandler = (_, _) =>
+            {
+                readCount++;
+                return Task.FromResult(snapshot);
+            },
+        };
+        using var viewModel = new ChatViewModel(bridge, autoConnect: false, settingsStore: new MemorySettingsStore(new ExtensionSettings()));
+        await bridge.PublishAccountAsync(new AccountStatus { State = AccountState.SignedIn });
+        await bridge.PublishStateAsync(new WorkerStatus { State = WorkerConnectionState.Ready });
+        await WaitForAnnouncementAsync(() => readCount > 0);
+        Assert.IsFalse(viewModel.HasWorkspaceAnnouncement);
+
+        snapshot = new GatewayWorkspaceAnnouncementSnapshot
+        {
+            ScopeId = "scope",
+            MessageId = "new-message",
+            Message = "New gateway notice",
+        };
+        System.Reflection.FieldInfo lastReadAt = typeof(ChatViewModel).GetField(
+            "gatewayAnnouncementLastReadAt",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            ?? throw new InvalidOperationException("Could not find the last gateway read timestamp.");
+        lastReadAt.SetValue(viewModel, DateTimeOffset.UtcNow - TimeSpan.FromMinutes(5));
+        await RefreshGatewayAnnouncementAsync(viewModel, periodic: true);
+
+        Assert.AreEqual(2, readCount);
+        Assert.AreEqual("New gateway notice", viewModel.WorkspaceAnnouncementMessage);
+    }
+
+    [TestMethod]
     public async Task GatewayWorkspaceAnnouncement_SameOwnerInvalidationAllowsImmediateRefresh()
     {
         int readCount = 0;
