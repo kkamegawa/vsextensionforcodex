@@ -10786,6 +10786,8 @@ public sealed partial class CodexSessionService : ICodexSessionService, IAsyncDi
         public WindowsSandboxBackendPreference SandboxBackend { get; set; }
         public bool ExperimentalApi { get; set; }
         public CodexFeatureTier FeatureTier { get; set; }
+        // 0 means unknown, 1 means supported, -1 means rejected, and 2 means the first probe is in flight.
+        public int ExcludeOriginsSupport;
         public CodexCliVersion? PeerVersion { get; set; }
         public long Generation { get; }
         public string? StatePartitionFingerprint { get; }

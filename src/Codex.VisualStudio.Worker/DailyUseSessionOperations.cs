@@ -818,18 +818,19 @@ public sealed partial class CodexSessionService
 
     // Reads the effective configuration and managed policy that decide the local backend. Either
     // read may fail; the result then reports the value as unknown, never guessed.
-    private static async Task ReadWindowsSandboxBackendDiagnosticsAsync(
+    private async Task ReadWindowsSandboxBackendDiagnosticsAsync(
         ConnectionContext context,
         WindowsSandboxReadinessResult result,
         CancellationToken cancellationToken)
     {
         try
         {
-            JsonElement config = await context.Connection.SendRequestAsync(
-                "config/read",
-                new { includeLayers = false },
-                TimeSpan.FromSeconds(10),
-                cancellationToken).ConfigureAwait(false);
+            JsonElement config = await ReadEffectiveConfigAsync(
+                context,
+                cwd: null,
+                timeout: TimeSpan.FromSeconds(10),
+                requireCredentialReady: false,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
             if (config.TryGetProperty("config", out JsonElement values) && values.ValueKind == JsonValueKind.Object)
             {
                 result.ConfigKnown = true;
