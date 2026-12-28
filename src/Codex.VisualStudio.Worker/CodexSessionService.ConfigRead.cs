@@ -108,7 +108,7 @@ public sealed partial class CodexSessionService
                 includeExcludeOrigins: true,
                 requireCredentialReady: requireCredentialReady,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
-            Volatile.Write(ref context.ExcludeOriginsSupport, 1);
+            Interlocked.CompareExchange(ref context.ExcludeOriginsSupport, 1, 2);
             return response;
         }
         catch (JsonRpcRemoteException exception) when (IsExplicitExcludeOriginsRejection(exception))

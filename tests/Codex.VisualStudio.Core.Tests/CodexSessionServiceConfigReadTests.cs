@@ -260,6 +260,50 @@ public sealed partial class CodexSessionServiceTests
     }
 
     [TestMethod]
+    public async Task LateOptimizedReadCannotReenableRejectedExcludeOriginsCapability()
+    {
+        int optimizedRequests = 0;
+        var lateSuccess = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = CurrentTargetConnection((method, _) => method == "config/read"
+            ? CreateReasoningConfigResponse(includeOrigins: true)
+            : null, "0.180.0");
+        await using var service = CreateService();
+        await service.InitializeAsync(connection, Options(), CancellationToken.None);
+
+        await service.ReadReasoningSummaryAsync(CancellationToken.None);
+        connection.AsyncHandler = (method, parameters, _) =>
+        {
+            if (method == "config/read" && ReadBooleanParameter(parameters, "excludeOrigins"))
+            {
+                if (Interlocked.Increment(ref optimizedRequests) == 1)
+                {
+                    return lateSuccess.Task;
+                }
+
+                throw new JsonRpcRemoteException(-32602, "Invalid params: unknown field 'excludeOrigins'.");
+            }
+
+            return Task.FromResult(connection.Handler(method, parameters));
+        };
+
+        Task<ReasoningSummarySettingResult> olderOptimizedRead = service.ReadReasoningSummaryAsync(CancellationToken.None);
+        Task<ReasoningSummarySettingResult> rejectingOptimizedRead = service.ReadReasoningSummaryAsync(CancellationToken.None);
+        await rejectingOptimizedRead.WaitAsync(TimeSpan.FromSeconds(5));
+        lateSuccess.SetResult(CreateReasoningConfigResponse(includeOrigins: true));
+        await olderOptimizedRead.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await service.ReadReasoningSummaryAsync(CancellationToken.None);
+
+        RecordedRequest[] configReads = connection.Requests.Where(static request => request.Method == "config/read").ToArray();
+        Assert.AreEqual(5, configReads.Length);
+        Assert.IsTrue(ReadHasParameter(configReads[1].Parameters, "excludeOrigins"));
+        Assert.IsTrue(ReadHasParameter(configReads[2].Parameters, "excludeOrigins"));
+        Assert.IsFalse(ReadHasParameter(configReads[3].Parameters, "excludeOrigins"));
+        Assert.IsFalse(ReadHasParameter(configReads[4].Parameters, "excludeOrigins"),
+            "A late success must not overwrite the rejection learned by a concurrent request.");
+    }
+
+    [TestMethod]
     public async Task GenericInvalidParamsDoesNotRetryOrDisableExcludeOrigins()
     {
         var connection = CurrentTargetConnection((method, parameters) => method == "config/read"
