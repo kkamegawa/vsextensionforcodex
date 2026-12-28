@@ -2557,13 +2557,17 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             // pages, so replaying a cached first page here would discard local changes.
             HistoryListMetrics metrics;
             bool cacheHit;
-            lock (threadHistoryStateGate)
+            lock (threadApprovalSelectionGate)
             {
-                int inputCount = Threads.Count;
-                ApplySolutionHistoryBoundaryUnderLock();
-                cacheHit = GetHistoryPage() is { } page && timeProvider.GetUtcNow() < page.ExpiresAt;
-                metrics = new HistoryListMetrics(selectedThreadListScopeId, inputCount, Threads.Count, ThreadRows.Count);
-                IsHistoryOpen = true;
+                ClearOutOfScopePreviewUnderSelectionLock();
+                lock (threadHistoryStateGate)
+                {
+                    int inputCount = Threads.Count;
+                    FilterSolutionHistoryRowsUnderLock();
+                    cacheHit = GetHistoryPage() is { } page && timeProvider.GetUtcNow() < page.ExpiresAt;
+                    metrics = new HistoryListMetrics(selectedThreadListScopeId, inputCount, Threads.Count, ThreadRows.Count);
+                    IsHistoryOpen = true;
+                }
             }
             LogHistoryTiming("history_open_presented", start, metrics, cacheHit ? "hit" : "miss");
             OnThreadManagementHistoryOpened();

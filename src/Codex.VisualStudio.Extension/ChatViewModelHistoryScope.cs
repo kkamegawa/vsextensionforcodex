@@ -73,32 +73,42 @@ public sealed partial class ChatViewModel
 
     private void ApplySolutionHistoryBoundary()
     {
-        lock (threadHistoryStateGate)
+        lock (threadApprovalSelectionGate)
         {
-            ApplySolutionHistoryBoundaryUnderLock();
+            ClearOutOfScopePreviewUnderSelectionLock();
+            lock (threadHistoryStateGate)
+            {
+                FilterSolutionHistoryRowsUnderLock();
+            }
         }
     }
 
-    private void ApplySolutionHistoryBoundaryUnderLock()
+    // SelectedThread takes the selection lock before the history lock. Finish the
+    // selection change before locking the rows, including when reopening History.
+    private void ClearOutOfScopePreviewUnderSelectionLock()
+    {
+        if (!IsSolutionScope || SelectedThread is not { } preview || BelongsToCurrentSolution(preview))
+        {
+            return;
+        }
+
+        if (!IsThreadJoined)
+        {
+            SelectedThread = null;
+            CanLoadOlderHistory = false;
+            IsHistoryStale = false;
+            HistoryStatusText = string.Empty;
+        }
+        ClearHistoryRowSelection();
+        ClearRelatedConversationsForHistoryReset();
+        ClearPendingThreadMutation();
+        IsHistoryDetailsExpanded = false;
+    }
+
+    private void FilterSolutionHistoryRowsUnderLock()
     {
         if (IsSolutionScope)
         {
-            // Do not expose the previous All page while a scoped refresh is pending or fails.
-            if (SelectedThread is { } preview && !BelongsToCurrentSolution(preview))
-            {
-                if (!IsThreadJoined)
-                {
-                    SelectedThread = null;
-                    CanLoadOlderHistory = false;
-                    IsHistoryStale = false;
-                    HistoryStatusText = string.Empty;
-                }
-                ClearHistoryRowSelection();
-                ClearRelatedConversationsForHistoryReset();
-                ClearPendingThreadMutation();
-                IsHistoryDetailsExpanded = false;
-            }
-
             if (Threads.Count > 0 && !Threads.Any(IsInHistoryScope))
             {
                 Threads.Clear();
