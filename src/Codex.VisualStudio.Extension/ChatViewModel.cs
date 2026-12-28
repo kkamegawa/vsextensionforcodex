@@ -316,6 +316,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             () => initialized && nextCursor is not null && !IsThreadListRequestActive);
         LoadOlderHistoryCommand = new AsyncCommand(LoadOlderHistoryAsync, () => SelectedThread is not null && canLoadOlderHistory && !isHistoryLoading && !historyIsStale);
         JoinThreadCommand = new AsyncCommand(JoinSelectedThreadAsync, CanJoinSelectedThread);
+        OriginNewCommand = new AsyncCommand(id => ResolveOriginConfirmationAsync(id, false),
+            () => !WorkspaceChanging && Status.State == WorkerConnectionState.Ready);
+        OriginJoinCommand = new AsyncCommand(id => ResolveOriginConfirmationAsync(id, true));
+        OriginCancelCommand = new AsyncCommand(id => ResolveOriginConfirmationAsync(id, null));
         RefreshHistoryCommand = new AsyncCommand(RefreshSelectedHistoryAsync, () => SelectedThread is not null && historyIsStale && !isHistoryLoading && Status.State == WorkerConnectionState.Ready);
         MarkSelectedThreadReadCommand = new AsyncCommand(
             () => UpdateSelectedThreadReadStateAsync(markRead: true),
@@ -2146,6 +2150,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         nextCursor = null;
         sessionOrigins.Clear();
         originHistoryRequested = false;
+        SetOriginConfirmation(null);
         ResetThreadListScope();
 
         CancellationTokenSource? previousWorktreeRequest;
@@ -2298,6 +2303,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
                 if (selectionChanged)
                 {
+                    SetOriginConfirmation(null);
                     // History selection never inherits the previous conversation's join.
                     IsThreadJoined = false;
                     InvalidateMcpCompletion();
@@ -2494,6 +2500,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 {
                     CloseOtherFlyouts(nameof(IsHistoryOpen));
                 }
+                else
+                {
+                    SetOriginConfirmation(null);
+                }
             }
         }
     }
@@ -2616,6 +2626,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (keep != nameof(IsHistoryOpen) && isHistoryOpen)
         {
             isHistoryOpen = false;
+            SetOriginConfirmation(null);
             Interlocked.Increment(ref historyFocusGeneration);
             ShouldFocusHistoryOpenButton = false;
             OnPropertyChanged(nameof(IsHistoryOpen));
@@ -3037,6 +3048,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         {
             if (SetProperty(ref field, value))
             {
+                NotifyOriginBanner();
                 RefreshInteractionProjection();
                 OnPropertyChanged(nameof(IsHistoryOnly));
                 NotifyThreadManagementCanExecuteChanged();
@@ -3981,7 +3993,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 }
                 OnPropertyChanged(nameof(PlanModeEnabled));
                 OnGoalThreadChanged(thread.Id);
+                SetOriginConfirmation(null);
                 IsThreadJoined = true;
+                NotifyOriginBanner();
                 OnPropertyChanged(nameof(SelectedThread));
                 NotifyModelProviderPresentationChanged();
                 ThreadReadStateStatusText = string.Empty;
@@ -4028,7 +4042,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
     private bool CanJoinSelectedThread()
     {
-        if (SelectedThread is not { } thread || IsThreadJoined || IsRecovering)
+        if (WorkspaceChanging || HasOriginConfirmation || SelectedThread is not { } thread || IsThreadJoined || IsRecovering)
         {
             return false;
         }
@@ -4053,13 +4067,46 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         }
 
         OwnerSnapshot owner = CaptureOwnerSnapshot();
+        long revision = Interlocked.Read(ref workspaceRevision);
+        if (!await VerifyWorkspaceForSendAsync().ConfigureAwait(false)
+            || !IsCurrentJoin(owner, selectionGeneration, revision, thread.Id) || !CanJoinSelectedThread())
+        {
+            return;
+        }
+
+        if (CurrentSolutionPath is { } current && MismatchedOrigin(thread) is { } origin)
+        {
+            await OnUiAsync(() =>
+            {
+                if (IsCurrentJoin(owner, selectionGeneration, revision, thread.Id) && CanJoinSelectedThread())
+                {
+                    SetOriginConfirmation(new OriginConfirmation(Guid.NewGuid().ToString("N"), owner,
+                        revision, selectionGeneration, thread.Id, OriginIdentity, SafeMarkdownService.ToSafeLiteralText(current), origin));
+                }
+            }).ConfigureAwait(false);
+            return;
+        }
+
+        await ResumeSelectedThreadAsync(thread, owner, selectionGeneration, revision).ConfigureAwait(false);
+    }
+
+    private async Task ResumeSelectedThreadAsync(
+        ThreadSummary thread, OwnerSnapshot owner, long selectionGeneration, long revision, string? confirmedOrigin = null)
+    {
+        bool StillSelected() => IsCurrentJoin(owner, selectionGeneration, revision, thread.Id)
+            && confirmedOrigin == MismatchedOrigin(thread);
+        IWorkerBridge source = bridge;
         ThreadSummary? resumed = null;
         Exception? resumeRejection = null;
         bool joined = await RunTrackedMutationAsync("Join conversation", owner, async () =>
         {
             try
             {
-                resumed = await bridge.ResumeThreadAsync(
+                if (!StillSelected() || !CanJoinSelectedThread())
+                {
+                    return;
+                }
+                resumed = await source.ResumeThreadAsync(
                     StampOwner(new ResumeThreadRequest
                     {
                         ThreadId = thread.Id,
@@ -4075,6 +4122,10 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 throw;
             }
         }).ConfigureAwait(false);
+        if (!StillSelected())
+        {
+            return;
+        }
         if (!joined && resumeRejection is not null)
         {
             string? providerErrorCode = GetProviderErrorCode(resumeRejection);
@@ -4101,16 +4152,14 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (!joined || resumed is null || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration))
+        if (!joined || resumed is null || resumed.Id != thread.Id || !StillSelected())
         {
             return;
         }
 
         await OnUiAsync(() =>
         {
-            if (!IsCurrentOwner(owner)
-                || selectionGeneration != Interlocked.Read(ref selectedThreadGeneration)
-                || !string.Equals(SelectedThread?.Id, thread.Id, StringComparison.Ordinal))
+            if (!StillSelected())
             {
                 return;
             }
@@ -4148,12 +4197,16 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
                 : $"Conversation joined. Sending and turn controls are enabled. {settingsNotice}";
         }).ConfigureAwait(false);
 
-        if (selectionGeneration != Interlocked.Read(ref selectedThreadGeneration) || !IsCurrentOwner(owner))
+        if (!StillSelected() || !IsThreadJoined)
         {
             return;
         }
 
         await RefreshThreadReadStateAfterLifecycleAsync(thread.Id, owner).ConfigureAwait(false);
+        if (!StillSelected() || !IsThreadJoined)
+        {
+            return;
+        }
         if (IsPermissionRecoveryHeld(thread.Id))
         {
             await ReadSelectedThreadHistoryAsync(thread, "Conversation history reconciled.", replaceTranscript: true, ownerFence: owner).ConfigureAwait(false);
@@ -4221,7 +4274,19 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
                 thread.Name = string.IsNullOrWhiteSpace(read.Thread.Name) ? thread.Name : read.Thread.Name;
                 thread.Preview = string.IsNullOrWhiteSpace(read.Thread.Preview) ? thread.Preview : read.Thread.Preview;
-                thread.Cwd = read.Thread.Cwd;
+                // A partial history read must not erase the list's cross-folder warning.
+                if (!string.IsNullOrWhiteSpace(read.Thread.Cwd) && thread.Cwd != read.Thread.Cwd)
+                {
+                    thread.Cwd = read.Thread.Cwd;
+                    if (originConfirmation is { } prompt && prompt.Origin != MismatchedOrigin(thread))
+                    {
+                        SetOriginConfirmation(null);
+                    }
+                    if (IsThreadJoined)
+                    {
+                        NotifyOriginBanner();
+                    }
+                }
                 thread.UpdatedAt = read.Thread.UpdatedAt;
                 lock (threadHistoryStateGate)
                 {
@@ -8786,7 +8851,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
             }
             OnPropertyChanged(nameof(PlanModeEnabled));
             OnGoalThreadChanged(thread.Id);
+            SetOriginConfirmation(null);
             IsThreadJoined = true;
+            NotifyOriginBanner();
             OnPropertyChanged(nameof(SelectedThread));
             NotifyModelProviderPresentationChanged();
             ThreadReadStateStatusText = string.Empty;
@@ -13854,6 +13921,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         // A connection generation change can clear an in-flight health check.
         CheckProfileHealthCommand?.RaiseCanExecuteChanged();
         JoinThreadCommand?.RaiseCanExecuteChanged();
+        OriginNewCommand?.RaiseCanExecuteChanged();
         OpenConversationTextCommand?.RaiseCanExecuteChanged();
         LoadOlderHistoryCommand?.RaiseCanExecuteChanged();
         RefreshHistoryCommand?.RaiseCanExecuteChanged();

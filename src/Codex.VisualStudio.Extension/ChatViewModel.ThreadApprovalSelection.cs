@@ -331,6 +331,11 @@ public sealed partial class ChatViewModel
             OnThreadApprovalAccountChangedCore(account);
         }
         RefreshOriginAccount(previousIdentity, account.State);
+        if (previousIdentity != OriginIdentity || account.State == AccountState.SignedOut)
+        {
+            SetOriginConfirmation(null);
+            NotifyOriginBanner();
+        }
     }
 
     private void OnThreadApprovalAccountChangedCore(AccountStatus account)
