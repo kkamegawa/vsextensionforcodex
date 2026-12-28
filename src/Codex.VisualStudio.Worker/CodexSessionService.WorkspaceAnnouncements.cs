@@ -41,6 +41,7 @@ public sealed partial class CodexSessionService
             return false;
         }
 
+        EnsureCurrent(context);
         await context.Connection.SendRequestAsync(
             "account/organizationMessages/dismiss",
             new { scopeId, messageId },
@@ -60,7 +61,7 @@ public sealed partial class CodexSessionService
         await EnsureCredentialReadyForProviderAsync(context, null, cancellationToken).ConfigureAwait(false);
         JsonElement response = await context.Connection.SendReadOnlyRequestAsync(
             "account/workspaceMessages/read",
-            new { },
+            null,
             TimeSpan.FromSeconds(10),
             cancellationToken).ConfigureAwait(false);
         EnsureCurrent(context);

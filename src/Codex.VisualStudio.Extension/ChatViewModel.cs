@@ -4440,6 +4440,9 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
         if (historyItem.ErrorReason is null && historyItem.Plan is null
             && historyItem.PromptKind == ThreadHistoryPromptKind.None
             && IsFallbackOnly(historyItem.Parts, historyItem.Text)
+            && !(historyItem.Type == "mcpToolCall"
+                && !historyItem.IsActiveMcpToolCall
+                && historyItem.Parts.FirstOrDefault(static part => part.Kind == ArtifactPartKind.Fallback)?.Text is { Length: > 0 })
             && (historyItem.Type != "agentMessage"
                 || (historyItem.AgentMessageDisplayDecision is null or { Mode: AgentMessageDisplayMode.Show }
                     && GetRestrictedAgentDisplayDecision(owner, threadId, historyItem.TurnId, historyItem.Id) is null)))
@@ -10554,6 +10557,7 @@ public sealed partial class ChatViewModel : ObservableObject, IDisposable
 
             if (value.Kind == ConversationEventKind.ThreadClosed)
             {
+                ClearMcpToolCallProgress(notification, value.ThreadId, turnId: null);
                 IsThreadJoined = false;
                 providerRejectedThreadId = null;
                 HistoryStatusText = "The conversation was closed by the app-server and is available to join again.";
