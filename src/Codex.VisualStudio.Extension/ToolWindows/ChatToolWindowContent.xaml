@@ -1216,6 +1216,15 @@
                        ToolTip="{Binding StatusAutomationHelpText}" />
           </Grid>
           <TextBlock Opacity="0.8" Text="{Binding StatusDetailText}" TextWrapping="Wrap" />
+          <Border Margin="0,4,0,0" Padding="6,4" CornerRadius="4" BorderThickness="1"
+                  BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
+                  Background="{DynamicResource {x:Static colors:EnvironmentColors.SystemButtonFaceBrushKey}}"
+                  Visibility="{Binding HasOriginBanner, Converter={StaticResource BoolToVis}}"
+                  AutomationProperties.Name="{Binding OriginBannerText}">
+            <TextBlock Text="{Binding OriginBannerText}" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                       MaxHeight="54" ToolTip="{Binding OriginBannerText}"
+                       AutomationProperties.LiveSetting="Polite" />
+          </Border>
           <TextBlock Margin="0,3,0,0" Text="{Binding RecoveryStatusText}" TextWrapping="Wrap"
                      Visibility="{Binding HasRecoveryStatus, Converter={StaticResource BoolToVis}}"
                      AutomationProperties.Name="Connection recovery status"
@@ -2241,14 +2250,29 @@
                     <ColumnDefinition Width="Auto" />
                     <ColumnDefinition Width="*" />
                   </Grid.ColumnDefinitions>
+                  <!-- Activate selection in the host when the panel and options are ready.
+                       Remote UI may deliver the selected IDs while the panel is still collapsed. -->
                   <ComboBox Grid.Column="0" Margin="0,0,4,0"
                             ItemsSource="{Binding ThreadListScopes}"
                             DisplayMemberPath="DisplayText"
                             SelectedValuePath="Id"
-                            SelectedValue="{Binding SelectedThreadListScopeId, Mode=TwoWay}"
                             ToolTip="{Binding ThreadListScopeToolTipText}"
                             AutomationProperties.Name="{Binding ThreadListScopeAutomationName}"
-                            AutomationProperties.HelpText="{Binding ThreadListScopeHelpText}" />
+                            AutomationProperties.HelpText="{Binding ThreadListScopeHelpText}">
+                    <ComboBox.Style>
+                      <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Static styles:VsResourceKeys.ComboBoxStyleKey}}">
+                        <Style.Triggers>
+                          <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                              <Condition Property="IsVisible" Value="True" />
+                              <Condition Property="HasItems" Value="True" />
+                            </MultiTrigger.Conditions>
+                            <Setter Property="SelectedValue" Value="{Binding SelectedThreadListScopeId, Mode=TwoWay}" />
+                          </MultiTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </ComboBox.Style>
+                  </ComboBox>
                   <CheckBox Grid.Column="1" Margin="4,0,8,0" VerticalAlignment="Center"
                             Content="{Binding ArchivedToggleText}"
                             IsChecked="{Binding ShowArchivedThreads, Mode=TwoWay}"
@@ -2257,9 +2281,22 @@
                             ItemsSource="{Binding ThreadSections}"
                             DisplayMemberPath="Name"
                             SelectedValuePath="Id"
-                            SelectedValue="{Binding SelectedThreadSectionId, Mode=TwoWay}"
                             ToolTip="{Binding SectionFilterToolTipText}"
-                            AutomationProperties.Name="{Binding ThreadSectionsAutomationName}" />
+                            AutomationProperties.Name="{Binding ThreadSectionsAutomationName}">
+                    <ComboBox.Style>
+                      <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Static styles:VsResourceKeys.ComboBoxStyleKey}}">
+                        <Style.Triggers>
+                          <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                              <Condition Property="IsVisible" Value="True" />
+                              <Condition Property="HasItems" Value="True" />
+                            </MultiTrigger.Conditions>
+                            <Setter Property="SelectedValue" Value="{Binding SelectedThreadSectionId, Mode=TwoWay}" />
+                          </MultiTrigger>
+                        </Style.Triggers>
+                      </Style>
+                    </ComboBox.Style>
+                  </ComboBox>
                 </Grid>
                 <vscontrols:SearchBox x:Name="HistorySearchInput"
                                       Text="{Binding HistorySearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
@@ -2346,6 +2383,13 @@
                                    Style="{StaticResource SelectableContentTextStyle}"
                                    Text="{Binding Cwd}"
                                    TextTrimming="CharacterEllipsis" />
+                        <TextBlock Margin="0,1,0,0" Opacity="0.8" FontSize="10"
+                                   Style="{StaticResource SelectableContentTextStyle}"
+                                   Text="{Binding OriginLabel}"
+                                   TextTrimming="CharacterEllipsis"
+                                   Visibility="{Binding HasOriginLabel, Converter={StaticResource BoolToVis}}"
+                                   ToolTip="{Binding OriginLabel}"
+                                   AutomationProperties.Name="{Binding OriginLabel}" />
                         <TextBlock Margin="0,2,0,0" Opacity="0.8" FontSize="10"
                                    Style="{StaticResource SelectableContentTextStyle}"
                                    Text="{Binding SectionName}"
@@ -2375,19 +2419,52 @@
                     </DataTemplate>
                   </ListBox.ItemTemplate>
                 </ListBox>
-              <WrapPanel Grid.Row="3">
-                <Button Margin="0,4,6,0" Content="Join conversation"
-                        Command="{Binding JoinThreadCommand}"
-                        Visibility="{Binding IsHistoryOnly, Converter={StaticResource BoolToVis}}"
-                        Style="{StaticResource SmallRoundButtonStyle}"
-                        AutomationProperties.Name="Join selected conversation" />
-                <Button Margin="0,4,0,0" Content="Load more conversations"
-                        Command="{Binding LoadMoreCommand}"
-                        Style="{StaticResource SmallRoundButtonStyle}"
-                        AutomationProperties.Name="Load more conversations" />
-              </WrapPanel>
+              <StackPanel Grid.Row="3">
+                <WrapPanel>
+                  <Button Margin="0,4,6,0" Content="Join conversation"
+                          Command="{Binding JoinThreadCommand}"
+                          Visibility="{Binding IsHistoryOnly, Converter={StaticResource BoolToVis}}"
+                          Style="{StaticResource SmallRoundButtonStyle}"
+                          AutomationProperties.Name="Join selected conversation" />
+                  <Button Margin="0,4,0,0" Content="Load more conversations"
+                          Command="{Binding LoadMoreCommand}"
+                          Style="{StaticResource SmallRoundButtonStyle}"
+                          AutomationProperties.Name="Load more conversations" />
+                </WrapPanel>
+                <Border Margin="0,6,0,0" Padding="8,6" CornerRadius="5" BorderThickness="1"
+                        BorderBrush="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBorderBrushKey}}"
+                        Background="{DynamicResource {x:Static colors:EnvironmentColors.ToolWindowBackgroundBrushKey}}"
+                        Visibility="{Binding HasOriginConfirmation, Converter={StaticResource BoolToVis}}"
+                        AutomationProperties.Name="{Binding OriginConfirmationText}">
+                  <StackPanel>
+                    <ScrollViewer MaxHeight="72" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                      <TextBlock Text="{Binding OriginConfirmationText}" TextWrapping="Wrap"
+                                 AutomationProperties.LiveSetting="Polite" />
+                    </ScrollViewer>
+                    <WrapPanel Margin="0,6,0,0">
+                      <Button Margin="0,0,6,4" Content="{Binding OriginNewText}"
+                              Command="{Binding OriginNewCommand}"
+                              CommandParameter="{Binding OriginConfirmationId}"
+                              Style="{StaticResource SmallRoundButtonStyle}"
+                              AutomationProperties.Name="{Binding OriginNewText}" />
+                      <Button Margin="0,0,6,4" Content="{Binding OriginJoinText}"
+                              Command="{Binding OriginJoinCommand}"
+                              CommandParameter="{Binding OriginConfirmationId}"
+                              Style="{StaticResource SmallRoundButtonStyle}"
+                              AutomationProperties.Name="{Binding OriginJoinText}" />
+                      <Button Margin="0,0,0,4" Content="{Binding OriginCancelText}"
+                              Command="{Binding OriginCancelCommand}"
+                              CommandParameter="{Binding OriginConfirmationId}"
+                              Style="{StaticResource SmallRoundButtonStyle}"
+                              AutomationProperties.Name="{Binding OriginCancelText}" />
+                    </WrapPanel>
+                  </StackPanel>
+                </Border>
+              </StackPanel>
               <Expander Grid.Row="4" Margin="0,6,0,0"
-                        Style="{StaticResource CommandOutputExpanderStyle}" Visibility="Visible"
+                        Style="{StaticResource CommandOutputExpanderStyle}"
+                        Visibility="{Binding ShowHistoryDetails, Converter={StaticResource BoolToVis}}"
                         IsExpanded="{Binding IsHistoryDetailsExpanded, Mode=TwoWay}"
                         Header="{Binding HistoryDetailsHeaderText}"
                         AutomationProperties.Name="{Binding HistoryDetailsHeaderText}">
